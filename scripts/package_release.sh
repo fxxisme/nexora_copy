@@ -138,10 +138,7 @@ done
 
 cat > "$RELEASE_DIR/config.example.json" <<'JSON'
 {
-  "server": {
-    "addr": ":3000",
-    "admin_key": "change-me"
-  }
+  "auth-key": "change-me"
 }
 JSON
 
