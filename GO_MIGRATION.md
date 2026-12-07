@@ -4,6 +4,7 @@
 
 ## 本次迁移范围
 
+- 部署参数统一由 `.env` 或启动环境提供，管理员密钥使用 `CHATGPT2API_AUTH_KEY`；`config.json` 仅保存管理页面维护的应用设置。旧 JSON 密钥首次启动时迁移到 `.env`，后续设置保存不修改 `.env` 或回写密钥。`start.sh` 和 `make run` 默认沿用部署配置，只有明确的启动参数覆盖对应值。Docker 应用设置保存在持久化目录 `data/config.json`。
 - 保留 `web/` Next.js 前端，生产环境由 Go 后端直接服务 `web_dist/`。
 - 默认使用 SQLite，支持通过 PostgreSQL `DATABASE_URL` 切换数据库。
 - 旧业务 JSON 文件首次启动时导入数据库，原件保留作备份；生成图片默认存放在 `data/images/`，可在系统设置中改为 WebDAV、Cloudflare R2 或双份保存。远端图片索引保存在 `data/image_index.json`，备份时需与 `config.json` 一起保留。

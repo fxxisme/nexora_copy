@@ -7,7 +7,7 @@ set -euo pipefail
 #   - Detect current OS/ARCH.
 #   - Download latest GitHub Release archive.
 #   - Install to ./nexora-install unless --dir is specified.
-#   - Preserve existing config.json and data/ when updating.
+#   - Preserve existing .env, config.json and data/ when updating.
 #   - If Release asset is unavailable, use --from-source to build from source.
 #
 # Examples:
@@ -18,7 +18,7 @@ set -euo pipefail
 
 REPO="${CHATGPT2API_INSTALL_REPO:-zoreAI/nexora}"
 INSTALL_DIR="${CHATGPT2API_INSTALL_DIR:-$PWD/nexora-install}"
-PORT="${CHATGPT2API_INSTALL_PORT:-3000}"
+PORT="${CHATGPT2API_INSTALL_PORT:-}"
 FROM_SOURCE=0
 BUILD_WEB=0
 SKIP_TESTS=0
@@ -32,7 +32,7 @@ Usage: scripts/install_latest.sh [options]
 Options:
   --repo OWNER/REPO      GitHub repository. Default: zoreAI/nexora
   --dir PATH            Install directory. Default: ./nexora-install
-  --port PORT           Port shown in final run command. Default: 3000
+  --port PORT           Explicitly override the deployment listening port.
   --from-source         Clone latest source and build locally if no release archive is used.
   --web                 Build frontend when using --from-source.
   --skip-tests          Skip go test ./... when using --from-source.
@@ -248,9 +248,13 @@ install_from_source() {
   cp bin/nexora "$INSTALL_DIR/bin/nexora"
   cp start.sh .env.example LICENSE VERSION GO_MIGRATION.md "$INSTALL_DIR"/ 2>/dev/null || true
   [[ -d web_dist ]] && cp -a web_dist "$INSTALL_DIR/web_dist"
-  if [[ -f config.json ]]; then
-    cp config.json "$INSTALL_DIR/config.example.json"
-  fi
+  cat > "$INSTALL_DIR/config.example.json" <<'JSON'
+{
+  "proxy": "",
+  "base_url": "",
+  "image_account_concurrency": 3
+}
+JSON
   restore_existing_state "$backup_dir"
   chmod +x "$INSTALL_DIR/start.sh" "$INSTALL_DIR/bin/nexora" 2>/dev/null || true
 }
@@ -269,16 +273,24 @@ main() {
 
   log "Install/update complete"
   if [[ -f "$INSTALL_DIR/config.json" ]]; then
-    log "Config: $INSTALL_DIR/config.json"
+    log "Application settings: $INSTALL_DIR/config.json"
   else
-    warn "config.json was not created; please create it before starting"
+    log "Application settings use defaults and will be saved by the management UI"
   fi
+  log "Deployment: configure CHATGPT2API_AUTH_KEY and database settings in '$INSTALL_DIR/.env' or the process environment"
   log "Data dir: $INSTALL_DIR/data"
-  log "Run: cd '$INSTALL_DIR' && ./start.sh --port '$PORT'"
+  if [[ -n "$PORT" ]]; then
+    log "Run: cd '$INSTALL_DIR' && ./start.sh --port '$PORT'"
+  else
+    log "Run: cd '$INSTALL_DIR' && ./start.sh"
+  fi
 
   if [[ "$START_AFTER_INSTALL" -eq 1 ]]; then
     cd "$INSTALL_DIR"
-    exec ./start.sh --port "$PORT"
+    if [[ -n "$PORT" ]]; then
+      exec ./start.sh --port "$PORT"
+    fi
+    exec ./start.sh
   fi
 }
 

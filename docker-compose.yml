@@ -5,12 +5,11 @@ services:
     restart: unless-stopped
     ports:
       - "3000:80"
+    env_file:
+      - .env
     volumes:
       - ./data:/app/data
-      - ./config.json:/app/config.json
     environment:
-      # 根密钥由挂载的 config.json 提供，也可设置 CHATGPT2API_AUTH_KEY 覆盖。
-      # 传输模式: tls-client（默认）| curl-impersonate
-      CHATGPT2API_UPSTREAM_TRANSPORT: tls-client
-      # 默认 SQLite 数据库位于 /app/data/chatgpt2api.db。
-      # DATABASE_URL: postgresql://user:password@host:5432/dbname
+      # 容器内部使用 80；密钥、数据库、任务并发和传输方式从 .env 读取。
+      CHATGPT2API_ADDR: ":80"
+      # 应用设置自动保存到持久化目录 data/config.json。

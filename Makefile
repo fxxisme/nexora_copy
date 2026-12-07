@@ -4,7 +4,7 @@ build:
 	go build -o bin/nexora ./cmd/server
 
 run:
-	CHATGPT2API_ADDR=:3000 go run ./cmd/server
+	go run ./cmd/server
 
 test:
 	go test ./...

@@ -117,7 +117,7 @@ Nexora 的目标是把 ChatGPT 网页端能力封装成可自托管的 API 服�
 
 ### 权限和配额
 
-- 支持全局 `auth-key`。
+- 支持通过 `CHATGPT2API_AUTH_KEY` 配置全局管理员密钥。
 - 支持用户级密钥。
 - 支持 admin / user 权限区分。
 - 支持普通用户和高级用户等级。
@@ -270,7 +270,7 @@ curl -fsSL https://raw.githubusercontent.com/zoreAI/nexora/main/scripts/install_
 bash scripts/install_latest.sh
 ```
 
-脚本会保留已安装目录中的 `.env`、`config.json` 和 `data/`。首次安装后先设置 `config.json` 中的 `auth-key`，或导出 `CHATGPT2API_AUTH_KEY`，再按提示运行：
+脚本会保留已安装目录中的 `.env`、`config.json` 和 `data/`。首次安装只需复制 `.env.example` 为 `.env`，填写 `CHATGPT2API_AUTH_KEY`，使用 PostgreSQL 时同时填写 `DATABASE_URL`，再按提示运行。应用设置使用默认值，后续在管理页面修改并自动保存到 `config.json`：
 
 ```bash
 cd ./nexora-install
@@ -282,13 +282,12 @@ cd ./nexora-install
 ```bash
 tar -xzf nexora-v1.3.2-linux-amd64.tar.gz
 cd nexora-v1.3.2-linux-amd64
-cp config.example.json config.json
+cp .env.example .env
+# 编辑 .env，填写管理员密钥及数据库连接
 ./start.sh --port 3000
 ```
 
-启动前请编辑 `config.json`，设置 `auth-key`。
-
-使用 PostgreSQL 或其他环境变量配置时，先执行 `cp .env.example .env`，编辑 `.env` 中的 `DATABASE_URL` 和认证配置后再启动。升级时沿用已有 `.env`。发布包附带 `.env.example`，本机实际 `.env` 不进入发布包。
+`config.json` 可不提供，程序使用默认应用设置；管理页面保存设置时会自动创建。发布包中的 `config.example.json` 仅作应用设置示例，不含管理员密钥。升级时沿用已有 `.env`。发布包附带 `.env.example`，本机实际 `.env` 不进入发布包。
 
 访问地址：
 
@@ -306,11 +305,13 @@ docker run --rm \
   nexora
 ```
 
-镜像不包含本地 `config.json`。也可以将配置文件挂载到 `/app/config.json`；绑定的 `data/` 目录需要允许容器内非 root 用户写入。使用 `docker-compose.yml` 时需先准备根目录 `config.json`，再运行 `docker compose up -d --build`。
+镜像不包含本地 `.env` 或 `config.json`。部署参数通过环境变量传入，应用设置自动写入持久化目录 `/app/data/config.json`；绑定的 `data/` 目录需要允许容器内非 root 用户写入。使用 `docker-compose.yml` 时只需准备 `.env`，再运行 `docker compose up -d --build`。容器内部固定监听 `80`，宿主机映射端口为 `3000`。
+
+旧 Compose 部署曾单独挂载根目录 `config.json`。升级前执行 `mkdir -p data`，并在 `data/config.json` 尚不存在时将旧文件复制进去，保留原有应用设置；之后由 `data/` 卷统一持久化，不再单独绑定 JSON 文件。
 
 ## 部署与升级
 
-源码部署需要 `go.mod` 指定的 Go 版本和 Node.js 22。首次部署先设置 `config.json` 中的 `auth-key`，或设置环境变量 `CHATGPT2API_AUTH_KEY`，然后执行：
+源码部署需要 `go.mod` 指定的 Go 版本和 Node.js 22。首次部署复制 `.env.example` 为 `.env` 并填写 `CHATGPT2API_AUTH_KEY`，然后执行：
 
 ```bash
 make web
@@ -433,17 +434,23 @@ release/nexora-v1.3.2-linux-amd64.tar.gz
 
 ## 配置
 
-配置文件路径：
+配置分为两个独立职责：
 
-```text
-config.json
-```
+| 位置 | 职责 | 修改方式 |
+| --- | --- | --- |
+| `.env` 或启动环境 | 管理员密钥、监听地址、数据库连接、任务 worker/队列、上游传输方式等部署参数 | 部署时填写，修改后重启 |
+| `config.json` | 代理、单账号图片并发、额度刷新间隔、图片存储与保留等应用设置 | 在管理页面维护，支持的设置保存后生效 |
+
+同一部署参数不再从 JSON 读取，管理页面拒绝写入部署参数，也不会把环境变量或管理员密钥保存回 JSON。进程环境变量优先于 `.env`；`start.sh --port`、`--curl` 和 `--tls` 只在明确指定时覆盖对应项，不再用脚本默认值覆盖 `.env`。
+
+旧版 `config.json` 中的 `auth-key` 在首次升级启动时处理：已有环境密钥时使用环境密钥并清除旧字段；否则先把原密钥安全写入 `.env`（保留原文件内容，权限 `0600`），再移除 JSON 旧字段。迁移失败会保留原记录并报错，迁移成功后的普通启动和后台设置保存都不修改 `.env`。配置只读导致旧字段无法清理时会记录日志，运行时仍只采用部署密钥并忽略 JSON 旧值。
+
+直接部署的应用设置位于根目录 `config.json`；Docker 镜像通过链接写入持久化目录 `data/config.json`。
 
 常用字段：
 
 ```json
 {
-  "auth-key": "change-me",
   "proxy": "",
   "base_url": "",
   "refresh_account_interval_minute": 5,
@@ -506,7 +513,7 @@ config.json
 
 | 变量 | 说明 |
 |---|---|
-| `CHATGPT2API_AUTH_KEY` | 覆盖 `config.json` 中的 `auth-key` |
+| `CHATGPT2API_AUTH_KEY` | 必填的管理员密钥，仅从启动环境或 `.env` 获取 |
 | `CHATGPT2API_ADDR` | 服务监听地址，例如 `:3000` |
 | `DATABASE_URL` | PostgreSQL 连接串，或 `sqlite:///绝对路径/数据库文件.db`；不设置时使用 `data/chatgpt2api.db` |
 | `STORAGE_BACKEND` | 可选 `sqlite` 或 `postgres`；设置 `DATABASE_URL` 时会按 URL 自动选择 |

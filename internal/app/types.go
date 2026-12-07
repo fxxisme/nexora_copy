@@ -3,7 +3,7 @@ package app
 import "time"
 
 type Config struct {
-	AuthKey                       string         `json:"auth-key"`
+	AuthKey                       string         `json:"-"`
 	RefreshAccountIntervalMinute  int            `json:"refresh_account_interval_minute"`
 	ImageRetentionDays            int            `json:"image_retention_days"`
 	ImagePollTimeoutSecs          int            `json:"image_poll_timeout_secs"`

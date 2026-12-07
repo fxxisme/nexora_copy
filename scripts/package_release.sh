@@ -138,7 +138,9 @@ done
 
 cat > "$RELEASE_DIR/config.example.json" <<'JSON'
 {
-  "auth-key": "change-me"
+  "proxy": "",
+  "base_url": "",
+  "image_account_concurrency": 3
 }
 JSON
 

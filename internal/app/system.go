@@ -32,6 +32,12 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if !readBody(w, r, &body) {
 			return
 		}
+		for key := range body {
+			if isDeploymentConfigKey(key) {
+				writeErr(w, http.StatusBadRequest, "部署参数 "+key+" 请在 .env 或启动环境中配置")
+				return
+			}
+		}
 		if raw, ok := body["image_storage"]; ok {
 			settings, err := parseImageStorageSettings(raw)
 			if err != nil {
@@ -98,7 +104,10 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if v, ok := body["auto_remove_rate_limited_accounts"]; ok {
 			s.cfg.AutoRemoveRateLimitedAccounts = boolAny(v, false)
 		}
-		_ = s.saveConfig()
+		if err := s.saveConfig(); err != nil {
+			writeErr(w, http.StatusInternalServerError, "保存应用设置失败")
+			return
+		}
 		writeJSON(w, 200, map[string]any{"config": s.configMap(false)})
 	default:
 		writeErr(w, 405, "method not allowed")

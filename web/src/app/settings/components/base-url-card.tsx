@@ -28,7 +28,7 @@ export function BaseUrlCard() {
             </div>
             <div>
               <h2 className="text-lg font-semibold tracking-tight">基础地址</h2>
-              <p className="text-sm text-stone-500">设置 `CHATGPT2API_BASE_URL` 的本地配置值，保存后立即生效。</p>
+              <p className="text-sm text-stone-500">设置图片链接使用的公开基础地址，保存到应用设置后立即生效。</p>
             </div>
           </div>
           <Badge variant={baseUrl.trim() ? "success" : "secondary"} className="w-fit rounded-md px-2.5 py-1">
@@ -50,7 +50,7 @@ export function BaseUrlCard() {
                 placeholder="https://example.com"
                 className="h-11 rounded-xl border-stone-200 bg-white"
               />
-              <p className="text-sm text-stone-500">留空则使用环境变量或默认值，保存时会自动去掉首尾空格。</p>
+              <p className="text-sm text-stone-500">留空时使用当前请求地址，保存时会自动去掉首尾空格。</p>
             </div>
 
             <div className="flex justify-end">

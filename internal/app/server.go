@@ -58,11 +58,8 @@ func NewServer(root string) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	if env := strings.TrimSpace(os.Getenv("CHATGPT2API_AUTH_KEY")); env != "" {
-		cfg.AuthKey = env
-	}
-	if strings.TrimSpace(cfg.AuthKey) == "" {
-		return nil, errors.New("auth-key 未设置")
+	if err := prepareDeploymentConfig(root, &cfg); err != nil {
+		return nil, err
 	}
 	if raw, ok := cfg.Extra["image_storage"]; ok {
 		if _, err := parseImageStorageSettings(raw); err != nil {
@@ -148,23 +145,26 @@ func loadConfig(path string) (Config, error) {
 		}
 	}
 	cfg.Extra = raw
+	cfg.AuthKey, err = readDeploymentAuthKey(filepath.Dir(path))
+	if err != nil {
+		return Config{}, err
+	}
 	return cfg, nil
 }
 
 func (s *Server) saveConfig() error {
 	m := s.configMap(true)
-	return writeJSONFile(filepath.Join(s.root, "config.json"), m)
+	return writeBusinessConfig(filepath.Join(s.root, "config.json"), m)
 }
 
-func (s *Server) configMap(includeAuth bool) map[string]any {
+func (s *Server) configMap(includeSecrets bool) map[string]any {
 	m := map[string]any{}
 	for k, v := range s.cfg.Extra {
-		m[k] = v
+		if !isDeploymentConfigKey(k) {
+			m[k] = v
+		}
 	}
-	if includeAuth {
-		m["auth-key"] = s.cfg.AuthKey
-	} else {
-		delete(m, "auth-key")
+	if !includeSecrets {
 		delete(m, "sentinel_solver_key")
 	}
 	m["refresh_account_interval_minute"] = s.cfg.RefreshAccountIntervalMinute
