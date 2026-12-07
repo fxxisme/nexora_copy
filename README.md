@@ -423,7 +423,7 @@ nexora-v1.3.2-linux-amd64/
 └── VERSION
 ```
 
-主程序只保留 `bin/nexora` 一份。解压后在发布目录运行 `./start.sh --port 3000`；直接运行可使用 `./bin/nexora`，工作目录同样保持在发布目录。
+主程序只保留 `bin/nexora` 一份。解压后可运行 `./start.sh --port 3000`，也可直接执行 `bin/nexora` 的绝对路径。程序会根据发布目录中的 `bin/` 布局自动定位根目录，从该目录读取 `.env`、`config.json`、`web_dist/` 并写入 `data/`，无需依赖面板设置的工作目录。直接执行二进制时，通过环境变量 `CHATGPT2API_ADDR=:3000` 设置监听端口；启动日志会显示实际使用的根目录。`go run ./cmd/server` 继续使用当前工作目录。
 
 发布包会生成到：
 

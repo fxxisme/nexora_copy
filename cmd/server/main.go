@@ -11,7 +11,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/joho/godotenv"
 	"github.com/zoreAI/nexora/internal/app"
 )
 
@@ -22,12 +21,13 @@ func main() {
 }
 
 func run() error {
-	if err := godotenv.Load(".env"); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("load .env: %w", err)
-	}
-	srv, err := app.NewServer(".")
+	root, err := prepareRuntime()
 	if err != nil {
 		return err
+	}
+	srv, err := app.NewServer(root)
+	if err != nil {
+		return fmt.Errorf("initialize Nexora (root=%s): %w", root, err)
 	}
 	defer app.CloseSentinelSolvers()
 	defer func() {
