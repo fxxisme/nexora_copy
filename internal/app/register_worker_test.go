@@ -719,6 +719,52 @@ func TestRegisterStartIsIdempotentWhenRunning(t *testing.T) {
 	}
 }
 
+func TestRegisterJobCannotOverwriteNewerJobAfterCancellation(t *testing.T) {
+	svc := newRegisterService(t.TempDir())
+	svc.mu.Lock()
+	svc.cfg.Enabled = true
+	svc.cfg.Threads = 1
+	svc.cfg.Stats.JobID = "old-job"
+	probeEntered := make(chan struct{})
+	svc.passwordStepProbe = func(ctx context.Context, _ RegisterConfig) error {
+		close(probeEntered)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	svc.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		svc.runRegisterJob(ctx)
+		close(done)
+	}()
+
+	select {
+	case <-probeEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("old register job did not enter the probe")
+	}
+	// The worker has captured the old job; replace its state with a newer job
+	// before allowing the old context to finish.
+	svc.mu.Lock()
+	svc.cfg.Enabled = true
+	svc.cfg.Stats = RegisterStats{JobID: "new-job", Success: 7, Running: 2, Threads: 10}
+	svc.cancel = func() {}
+	svc.mu.Unlock()
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("old register job did not finish")
+	}
+	got := svc.snapshot()
+	if got.Stats.JobID != "new-job" || got.Stats.Success != 7 || got.Stats.Running != 2 || !got.Enabled || svc.cancel == nil {
+		t.Fatalf("newer register job state was overwritten: enabled=%t cancel=%v stats=%+v", got.Enabled, svc.cancel != nil, got.Stats)
+	}
+}
+
 func TestCreateProviderSupportsRegisterUIProviderTypes(t *testing.T) {
 	svc := &registerService{path: t.TempDir() + "/register.json", cfg: defaultRegisterConfig()}
 	types := []string{
@@ -758,11 +804,32 @@ func TestRandomBirthdateAgeRange(t *testing.T) {
 			t.Fatalf("birthdate %q parse error: %v", birthdate, err)
 		}
 		age := now.Year() - parsed.Year()
-		if now.YearDay() < parsed.YearDay() {
+		if now.Month() < parsed.Month() || (now.Month() == parsed.Month() && now.Day() < parsed.Day()) {
 			age--
 		}
-		if age < 18 || age > 30 {
-			t.Fatalf("birthdate %q age = %d, want 18..30", birthdate, age)
+		if age < 18 || age > 40 {
+			t.Fatalf("birthdate %q age = %d, want 18..40", birthdate, age)
+		}
+	}
+}
+
+func TestRegisterProfileAgeBounds(t *testing.T) {
+	now := time.Date(2026, 11, 6, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		birthdate string
+		age       int
+		valid     bool
+	}{
+		{"2008-11-06", 18, true},
+		{"2008-11-07", 0, false},
+		{"1986-11-06", 40, true},
+		{"1985-11-07", 40, true},
+		{"1985-11-06", 0, false},
+		{"2000-02-30", 0, false},
+	} {
+		age, err := registerProfileAge(tc.birthdate, now)
+		if (err == nil) != tc.valid || age != tc.age {
+			t.Fatalf("age boundary %s: age=%d err=%v", tc.birthdate, age, err)
 		}
 	}
 }
@@ -1008,13 +1075,73 @@ func TestContinueURLFromCreateAccountResponse(t *testing.T) {
 	}
 }
 
+func TestOAuthContinueURLFromNestedPayload(t *testing.T) {
+	payload := map[string]any{
+		"page": map[string]any{
+			"type": "external_url",
+			"payload": map[string]any{
+				"url": "https://chatgpt.com/api/auth/callback/openai?code=nested-code&state=state",
+			},
+		},
+	}
+	gotURL, gotCode := oauthContinueURLFromPayload(payload)
+	if gotURL == "" || gotCode != "nested-code" {
+		t.Fatalf("nested callback = %q, %q", gotURL, gotCode)
+	}
+	if got := parseContinueCode("https://chatgpt.com/api/auth/callback/openai#code=fragment-code&state=state"); got != "fragment-code" {
+		t.Fatalf("fragment callback code = %q", got)
+	}
+	if got := parseContinueCode("https://auth.openai.com/continue?callback_url=https%3A%2F%2Fchatgpt.com%2Fapi%2Fauth%2Fcallback%2Fopenai%3Fcode%3Dwrapped-code%26state%3Dstate"); got != "wrapped-code" {
+		t.Fatalf("wrapped callback code = %q", got)
+	}
+	if got := parseContinueCode(`{"url":"https://chatgpt.com/api/auth/callback/openai?code=json-code"}`); got != "json-code" {
+		t.Fatalf("JSON callback code = %q", got)
+	}
+	if got := parseContinueCode("https://chatgpt.com/api/auth/callback/openai#https%3A%2F%2Fchatgpt.com%2Fapi%2Fauth%2Fcallback%2Fopenai%3Fcode%3Dfragment-url-code"); got != "fragment-url-code" {
+		t.Fatalf("fragment URL callback code = %q", got)
+	}
+	if gotURL, gotCode := oauthContinueURLFromPayload(map[string]any{
+		"continue_url": map[string]any{
+			"url": "https://chatgpt.com/api/auth/callback/openai?code=nested-object-code&scope=openid",
+		},
+		"page": map[string]any{"type": "external_url", "payload": map[string]any{
+			"url": map[string]any{"url": "https://chatgpt.com/api/auth/callback/openai?code=payload-object-code"},
+		}},
+	}); gotCode != "nested-object-code" || gotURL == "" {
+		t.Fatalf("object callback = %q, %q", gotURL, gotCode)
+	}
+}
+
+func TestExchangeTokensRetriesTransientTimeout(t *testing.T) {
+	attempts := 0
+	session := &registerSession{client: &http.Client{Transport: mfaRoundTripper(func(req *http.Request) (*http.Response, error) {
+		attempts++
+		if req.URL.Path != "/api/accounts/oauth/token" {
+			t.Fatalf("unexpected path: %s", req.URL.Path)
+		}
+		if attempts == 1 {
+			return nil, context.DeadlineExceeded
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(`{"access_token":"access","refresh_token":"refresh"}`)),
+			Request:    req,
+		}, nil
+	})}}
+	got, err := session.exchangeTokens(context.Background(), "verifier", "code")
+	if err != nil || attempts != 2 || strAny(got["access_token"], "") != "access" {
+		t.Fatalf("exchange retry: attempts=%d result=%#v err=%v", attempts, got, err)
+	}
+}
+
 func TestIdentityVerificationIsReportedWithoutMissingCallback(t *testing.T) {
 	for _, body := range []string{
 		`{"continue_url":"https://auth.openai.com/verify-your-identity?private=secret"}`,
 		`{"page":{"type":"identity_verification"}}`,
 	} {
 		got, err := continueURLFromResponse(&http.Response{Header: make(http.Header)}, body)
-		if got != "" || err == nil || !strings.Contains(err.Error(), "需要手动完成身份验证") || strings.Contains(err.Error(), "secret") {
+		if got != "" || err == nil || !strings.Contains(err.Error(), "当前授权流程返回身份验证步骤") || strings.Contains(err.Error(), "手动") || strings.Contains(err.Error(), "secret") {
 			t.Fatalf("invalid identity-verification result: %q %v", got, err)
 		}
 	}

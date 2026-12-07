@@ -1,0 +1,64 @@
+import type { AccountImportRecord } from "./api";
+
+function object(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+export function normalizeAccountImportRecord(value: unknown): AccountImportRecord | null {
+  const record = object(value);
+  if (!record) return null;
+
+  // Preserve normal CPA/Nexora fields; only flatten credential fields from
+  // Sub2API exports. Never treat remote groups or proxies as local assignments.
+  const result: AccountImportRecord = { ...record };
+  const credentials = object(record.credentials) ?? object(record.credential);
+  const tokens = object(record.tokens);
+  const auth = object(record.auth);
+  const fields = ["access_token", "refresh_token", "id_token", "email", "client_id", "expires_at", "chatgpt_account_id", "chatgpt_user_id", "plan_type", "auth_mode", "password", "mfa_secret", "password_status", "mfa_status"];
+  for (const key of fields) {
+    const value = [
+      record[key],
+      key === "access_token" ? record.accessToken : undefined,
+      key === "access_token" ? record.token : undefined,
+      credentials?.[key],
+      tokens?.[key],
+      auth?.[key],
+      key === "access_token" ? credentials?.token : undefined,
+      key === "access_token" ? tokens?.token : undefined,
+      key === "access_token" ? auth?.token : undefined,
+    ]
+      .find(item => typeof item === "string" && item.trim());
+    if (typeof value === "string") result[key] = value.trim();
+  }
+  if (typeof result.access_token !== "string" || !result.access_token.trim()) return null;
+  if (!result.source_type && (result.auth_mode === "web" || result.auth_mode === "codex")) {
+    result.source_type = result.auth_mode;
+  }
+  if (!result.user_id && result.chatgpt_user_id) result.user_id = result.chatgpt_user_id;
+  if (!result.email && typeof result.name === "string" && result.name.includes("@")) {
+    result.email = result.name.trim();
+  }
+  return result;
+}
+
+export function parseAccountImportJSON(value: unknown, fileName: string) {
+  const payload = object(value);
+  const data = object(payload?.data);
+  const items = Array.isArray(value)
+    ? value
+    : Array.isArray(payload?.accounts)
+      ? payload.accounts
+      : Array.isArray(data?.accounts)
+        ? data.accounts
+        : [value];
+  const records: AccountImportRecord[] = [];
+  let rejected = 0;
+  for (const item of items) {
+    const record = normalizeAccountImportRecord(item);
+    if (record) records.push({ ...record, cpa_file_name: fileName });
+    else rejected++;
+  }
+  return { records, rejected };
+}

@@ -8,7 +8,10 @@
 - 保留 `web/` Next.js 前端，生产环境由 Go 后端直接服务 `web_dist/`。
 - 默认使用 SQLite，支持通过 PostgreSQL `DATABASE_URL` 切换数据库。
 - 旧业务 JSON 文件首次启动时导入数据库，原件保留作备份；生成图片默认存放在 `data/images/`，可在系统设置中改为 WebDAV、Cloudflare R2 或双份保存。远端图片索引保存在 `data/image_index.json`，备份时需与 `config.json` 一起保留。
-- 注册任务、邮箱 provider 和账号 2FA 已接入；注册成功后账号与密码、2FA 状态存入数据库。启动前需在管理面板配置可用的邮箱 provider。
+- 生成 PNG 上传 WebDAV/R2 前执行 `pngquant --quality=65-85 --speed=6 --skip-if-larger`，历史图片同步也执行压缩；参考图原样上传。发布包不内置 `pngquant`，请在服务运行环境安装并用 `pngquant --version` 确认可用。压缩不可用、失败或未变小时保留原图；URL、Base64 和新保存图片使用同一份数据。
+- 注册任务、邮箱 provider、异常账号修复、密码登录、邮箱验证码登录和账号 2FA 已统一接入注册模块；注册或修复成功后账号与密码、2FA 状态存入数据库。启动前需在管理面板配置可用的邮箱 provider。账号修复入口为 `POST /api/register/repair`；账号管理只保留异常/封号统计和 Token 刷新。
+- 2FA 的 `/enroll` 明确返回 HTTP 401 时，使用原任务代理和已确认密码重新授权一次，核对同邮箱并保存新令牌后重试一次；激活请求失败不触发此重试，也不重复注册。未携带明确令牌失效错误码的单独 MFA 401 不直接将正常账号判为异常。
+- 2FA 密钥与激活 `session_id` 在激活前保存至 `app_documents`，按邮箱隔离，激活中断后接续原会话。历史记录只有密钥时先通过密码登录和原密钥核对是否已启用；登录没有验证原密钥时，再读取 `/backend-api/accounts/mfa_info`。仅明确返回 `mfa_enabled=false` 且 `factors.totp=[]` 时允许重新申请完整激活会话；状态未知、请求失败或存在 TOTP 时保留原密钥。激活完成或删除账号会清除对应私有会话；无需新增 SQL 表或迁移。
 - 移除 Cloudflare R2 备份真实逻辑，备份接口返回 disabled/空列表。
 - 保留管理面板核心端点：账号、用户密钥、设置、日志、图片管理、画廊、图片任务、聊天会话。
 - 保留 OpenAI/Anthropic 兼容端点：`/v1/models`、`/v1/images/*`、`/v1/chat/completions`、`/v1/responses`、`/v1/messages`。

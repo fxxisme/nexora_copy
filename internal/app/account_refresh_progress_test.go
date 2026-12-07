@@ -13,9 +13,9 @@ import (
 	"time"
 )
 
-func TestSelectAccountsForRefreshOnlyIncludesRequestedTokens(t *testing.T) {
-	accounts := []Account{{AccessToken: "first"}, {AccessToken: "second"}, {AccessToken: "third"}}
-	selected, missing := selectAccountsForRefresh(accounts, []string{" second ", "missing", "second"})
+func TestSelectAccountsForRefreshOnlyIncludesRequestedEmails(t *testing.T) {
+	accounts := []Account{{AccessToken: "first", Email: emailIdentityTestPtr("first@example.com")}, {AccessToken: "second", Email: emailIdentityTestPtr("second@example.com")}, {AccessToken: "third", Email: emailIdentityTestPtr("third@example.com")}}
+	selected, missing := selectAccountsForRefresh(accounts, []string{" SECOND@example.com ", "missing@example.com", "second@example.com"})
 	if len(selected) != 1 || selected[0].AccessToken != "second" || missing != 1 {
 		t.Fatalf("selected=%+v missing=%d", selected, missing)
 	}
@@ -31,17 +31,17 @@ func TestSelectAccountsForRefreshOnlyIncludesRequestedTokens(t *testing.T) {
 
 func TestRefreshAllExcludesAbnormalAndBannedAccounts(t *testing.T) {
 	accounts := []Account{
-		{AccessToken: "normal", Status: "正常"},
-		{AccessToken: "abnormal", Status: "异常"},
-		{AccessToken: "banned", Status: "封号"},
-		{AccessToken: "limited", Status: "限流"},
-		{AccessToken: "disabled", Status: "禁用"},
+		{AccessToken: "normal", Email: emailIdentityTestPtr("normal@example.com"), Status: "正常"},
+		{AccessToken: "abnormal", Email: emailIdentityTestPtr("abnormal@example.com"), Status: "异常"},
+		{AccessToken: "banned", Email: emailIdentityTestPtr("banned@example.com"), Status: "封号"},
+		{AccessToken: "limited", Email: emailIdentityTestPtr("limited@example.com"), Status: "限流"},
+		{AccessToken: "disabled", Email: emailIdentityTestPtr("disabled@example.com"), Status: "禁用"},
 	}
 	selected, missing := selectAccountsForRefresh(accounts, nil)
 	if missing != 0 || len(selected) != 3 || selected[0].AccessToken != "normal" || selected[1].AccessToken != "limited" || selected[2].AccessToken != "disabled" {
 		t.Fatalf("unexpected refresh-all selection: %+v missing=%d", selected, missing)
 	}
-	selected, missing = selectAccountsForRefresh(accounts, []string{"abnormal", "banned"})
+	selected, missing = selectAccountsForRefresh(accounts, []string{"abnormal@example.com", "banned@example.com"})
 	if missing != 0 || len(selected) != 2 {
 		t.Fatal("explicit refresh selection was changed by refresh-all filtering")
 	}
@@ -50,7 +50,7 @@ func TestRefreshAllExcludesAbnormalAndBannedAccounts(t *testing.T) {
 func TestRefreshAllRoutesSkipPoolContainingOnlyAbnormalAccounts(t *testing.T) {
 	s := &Server{cfg: Config{AuthKey: "admin-key"}, store: NewStore(t.TempDir())}
 	defer s.store.Close()
-	accounts := []Account{{AccessToken: "abnormal", Status: "异常"}, {AccessToken: "banned", Status: "封号"}}
+	accounts := []Account{{AccessToken: "abnormal", Email: emailIdentityTestPtr("abnormal@example.com"), Status: "异常"}, {AccessToken: "banned", Email: emailIdentityTestPtr("banned@example.com"), Status: "封号"}}
 	if err := s.store.SaveAccounts(accounts); err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +63,7 @@ func TestRefreshAllRoutesSkipPoolContainingOnlyAbnormalAccounts(t *testing.T) {
 		{"async", s.handleAccountsRefreshStart, http.StatusBadRequest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodPost, "/api/accounts/refresh", strings.NewReader(`{"access_tokens":[]}`))
+			req := httptest.NewRequest(http.MethodPost, "/api/accounts/refresh", strings.NewReader(`{"emails":[]}`))
 			req.Header.Set("Authorization", "Bearer admin-key")
 			rec := httptest.NewRecorder()
 			tc.handler(rec, req)
@@ -126,7 +126,7 @@ func TestAccountRefreshProgressRoutesRequireAdmin(t *testing.T) {
 	s := &Server{cfg: Config{AuthKey: "admin-key"}, store: NewStore(t.TempDir()), mux: http.NewServeMux()}
 	s.routes()
 	start := func(auth string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodPost, "/api/accounts/refresh/start", strings.NewReader(`{"access_tokens":["deleted-token"]}`))
+		req := httptest.NewRequest(http.MethodPost, "/api/accounts/refresh/start", strings.NewReader(`{"emails":["deleted-token@example.com"]}`))
 		if auth != "" {
 			req.Header.Set("Authorization", "Bearer "+auth)
 		}
@@ -186,15 +186,15 @@ func TestAccountRefreshProgressRoutesRequireAdmin(t *testing.T) {
 func TestAccountRefreshRejectsInvalidExplicitSelection(t *testing.T) {
 	s := &Server{cfg: Config{AuthKey: "admin-key"}, store: NewStore(t.TempDir())}
 	defer s.store.Close()
-	if err := s.store.SaveAccounts([]Account{{AccessToken: "existing-token", Status: "正常"}}); err != nil {
+	if err := s.store.SaveAccounts([]Account{{AccessToken: "existing-token", Email: emailIdentityTestPtr("existing-token@example.com"), Status: "正常"}}); err != nil {
 		t.Fatal(err)
 	}
 	for _, test := range []struct {
 		name, path, body string
 		handler          http.HandlerFunc
 	}{
-		{name: "start blank selection", path: "/api/accounts/refresh/start", body: `{"access_tokens":[" "]}`, handler: s.handleAccountsRefreshStart},
-		{name: "sync blank selection", path: "/api/accounts/refresh", body: `{"access_tokens":[" "]}`, handler: s.handleAccountsRefresh},
+		{name: "start blank selection", path: "/api/accounts/refresh/start", body: `{"emails":[" "]}`, handler: s.handleAccountsRefreshStart},
+		{name: "sync blank selection", path: "/api/accounts/refresh", body: `{"emails":[" "]}`, handler: s.handleAccountsRefresh},
 		{name: "sync malformed body", path: "/api/accounts/refresh", body: `{broken`, handler: s.handleAccountsRefresh},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -212,7 +212,7 @@ func TestAccountRefreshRejectsInvalidExplicitSelection(t *testing.T) {
 func TestSynchronousAccountRefreshReportsMissingTokens(t *testing.T) {
 	s := &Server{store: NewStore(t.TempDir())}
 	defer s.store.Close()
-	if err := s.store.SaveAccounts([]Account{{AccessToken: "existing-token", Status: "正常"}}); err != nil {
+	if err := s.store.SaveAccounts([]Account{{AccessToken: "existing-token", Email: emailIdentityTestPtr("existing-token@example.com"), Status: "正常"}}); err != nil {
 		t.Fatal(err)
 	}
 	refreshed, failures := s.refreshAccountInfos(context.Background(), []string{"missing-token", " missing-token "})

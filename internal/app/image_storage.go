@@ -143,13 +143,6 @@ func (s *Server) imageURLForEntry(baseURL, rel string, entry imageStorageEntry) 
 	return strings.TrimRight(baseURL, "/") + "/images/" + rel
 }
 
-func (s *Server) imageThumbnailURLForEntry(baseURL, rel string, entry imageStorageEntry) string {
-	if prefix := s.imageStorageSettings().R2PublicURL; entry.R2ThumbnailKey != "" && prefix != "" {
-		return prefix + "/" + entry.R2ThumbnailKey
-	}
-	return strings.TrimRight(baseURL, "/") + "/image-thumbnails/" + rel
-}
-
 func (settings imageStorageSettings) r2Client() *s3.Client {
 	return s3.New(s3.Options{
 		Region:       "auto",
@@ -161,10 +154,6 @@ func (settings imageStorageSettings) r2Client() *s3.Client {
 
 func (settings imageStorageSettings) r2Key(rel string) string {
 	return strings.Trim(settings.R2Prefix+"/"+rel, "/")
-}
-
-func (settings imageStorageSettings) r2ThumbnailKey(rel string) string {
-	return settings.r2Key("thumbnails/" + rel + ".jpg")
 }
 
 func (settings imageStorageSettings) r2Put(ctx context.Context, rel string, payload []byte) error {
@@ -344,16 +333,20 @@ func (s *Server) deleteStoredImage(ctx context.Context, rel string) error {
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	_ = os.Remove(s.thumbnailPath(rel))
+	_ = os.Remove(filepath.Join(s.dataDir, "image_thumbnails", filepath.FromSlash(rel)+".jpg"))
 	return s.updateImageIndex(rel, nil)
 }
 
 func (s *Server) handleStoredImage(w http.ResponseWriter, r *http.Request) {
+	s.serveStoredImage(w, r, strings.TrimPrefix(r.URL.Path, "/images/"))
+}
+
+func (s *Server) serveStoredImage(w http.ResponseWriter, r *http.Request, rel string) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	rel, err := safeImageRel(strings.TrimPrefix(r.URL.Path, "/images/"))
+	rel, err := safeImageRel(rel)
 	if err != nil {
 		http.NotFound(w, r)
 		return
@@ -454,7 +447,6 @@ func (s *Server) handleImageStorageSync(w http.ResponseWriter, r *http.Request) 
 	result := map[string]int{"uploaded": 0, "skipped": 0, "failed": 0, "thumbnails_uploaded": 0, "thumbnails_failed": 0}
 	indexed := s.imageIndex()
 	uploaded := map[string]imageStorageEntry{}
-	newUploads := map[string]bool{}
 	_ = filepath.WalkDir(s.imagesDir, func(path string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !isImageFile(path) {
 			return nil
@@ -476,6 +468,7 @@ func (s *Server) handleImageStorageSync(w http.ResponseWriter, r *http.Request) 
 		}
 		payload, err := os.ReadFile(path)
 		if err == nil {
+			payload = compressPNGForUpload(r.Context(), payload)
 			if settings.Mode == "r2" || settings.Mode == "r2_both" {
 				err = settings.r2Put(r.Context(), rel, payload)
 			} else {
@@ -497,7 +490,6 @@ func (s *Server) handleImageStorageSync(w http.ResponseWriter, r *http.Request) 
 					entry.R2Key = settings.r2Key(rel)
 				}
 				uploaded[rel] = entry
-				newUploads[rel] = true
 			}
 		}
 		if err != nil {
@@ -507,45 +499,6 @@ func (s *Server) handleImageStorageSync(w http.ResponseWriter, r *http.Request) 
 		}
 		return nil
 	})
-	if settings.Mode == "r2" || settings.Mode == "r2_both" {
-		for rel, entry := range indexed {
-			if _, ok := uploaded[rel]; ok {
-				continue
-			}
-			uploaded[rel] = entry
-		}
-		for rel, entry := range uploaded {
-			if !entry.R2 || entry.R2ThumbnailKey != "" {
-				delete(uploaded, rel)
-				continue
-			}
-			thumbnail, err := os.ReadFile(s.thumbnailPath(rel))
-			if err != nil {
-				var original []byte
-				if newUploads[rel] {
-					original, err = settings.r2Get(r.Context(), entry.R2Key)
-				} else {
-					original, err = s.readStoredImage(r.Context(), rel)
-				}
-				if err == nil {
-					thumbnail, err = encodeImageThumbnail(original)
-				}
-			}
-			if err == nil {
-				err = settings.r2Put(r.Context(), "thumbnails/"+rel+".jpg", thumbnail)
-			}
-			if err != nil {
-				result["thumbnails_failed"]++
-				if !newUploads[rel] {
-					delete(uploaded, rel)
-				}
-				continue
-			}
-			entry.R2ThumbnailKey = settings.r2ThumbnailKey(rel)
-			uploaded[rel] = entry
-			result["thumbnails_uploaded"]++
-		}
-	}
 	if len(uploaded) > 0 {
 		s.imageStorageMu.Lock()
 		current := s.store.LoadImageIndex()
@@ -557,8 +510,6 @@ func (s *Server) handleImageStorageSync(w http.ResponseWriter, r *http.Request) 
 		if err != nil {
 			result["failed"] += result["uploaded"]
 			result["uploaded"] = 0
-			result["thumbnails_failed"] += result["thumbnails_uploaded"]
-			result["thumbnails_uploaded"] = 0
 		}
 	}
 	writeJSON(w, 200, map[string]any{"result": result})

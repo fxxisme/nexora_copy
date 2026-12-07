@@ -23,22 +23,97 @@ type pendingRegisterAccount struct {
 	RecoveryHint   string `json:"recovery_hint"`
 }
 
+func pendingRegisterStatus(state string) string {
+	current, _, _ := strings.Cut(state, "；此前 Platform 接续失败:")
+	if strings.Contains(current, "/verify-your-identity") || strings.Contains(current, "account_deactivated") {
+		return "封号"
+	}
+	return "待接续"
+}
+
 // Older records only have an error string. Use the final attempt's evidence,
 // excluding the earlier Platform error included for diagnostics. A Platform
 // rejection alone does not describe the result of Web continuation.
 func pendingRegisterRecoveryInfo(state string) (string, string) {
 	current, _, _ := strings.Cut(state, "；此前 Platform 接续失败:")
+	if strings.Contains(current, "account_deactivated") {
+		return "account_deactivated", "上游明确返回账号已停用，已标记为封号并停止自动修复。"
+	}
 	if strings.Contains(current, "/verify-your-identity") {
-		return "identity_verification", "上游要求身份验证，请在官方页面手动完成，再重新检查或导入账号。"
+		if strings.Contains(current, "ChatGPT Web") {
+			return "identity_verification", "ChatGPT Web 页面要求身份验证，请在官方页面完成后重新检查。"
+		}
+		return "pending", "此前授权返回身份验证步骤，尚未确认 Web 页面是否有同样要求；保留待修复记录，可重新检查。"
 	}
 	if strings.Contains(current, "ChatGPT Web") && strings.Contains(current, "registration_disallowed") {
 		return "registration_disallowed", "上游拒绝创建账号，请先在官方页面确认原因；处理后可重新检查。"
 	}
-	return "pending", "尚未取得登录令牌，完成注册、密码和 2FA 后才可用。"
+	if strings.Contains(current, "重新授权需要 2FA，账号未保存密钥") {
+		return "mfa_secret_missing", "上游要求验证已启用的 2FA，但本地没有原密钥；请补录原 2FA 密钥后重新修复。"
+	}
+	return "pending", "尚未取得登录令牌；取得并保存令牌后即可入池，密码和 2FA 可继续补全。"
 }
 
 func (s *Server) pendingRegisterAccounts() []pendingRegisterAccount {
 	return s.pendingRegisterAccountsFrom(s.store.LoadAccounts())
+}
+
+// Registration writes a recovery checkpoint before the account has finished
+// profile, password, token, and MFA steps. Keep that in-flight checkpoint out
+// of the repair list until the registration worker returns; a failed or
+// cancelled worker removes the marker and the same record becomes repairable.
+func (s *registerService) markRegistrationActive(email string) {
+	key := strings.ToLower(strings.TrimSpace(email))
+	if s == nil || key == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.activeRegistrations == nil {
+		s.activeRegistrations = map[string]struct{}{}
+	}
+	s.activeRegistrations[key] = struct{}{}
+}
+
+func (s *registerService) markRegistrationInactive(email string) {
+	key := strings.ToLower(strings.TrimSpace(email))
+	if s == nil || key == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.activeRegistrations, key)
+}
+
+func (s *registerService) registrationActive(email string) bool {
+	key := strings.ToLower(strings.TrimSpace(email))
+	if s == nil || key == "" {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, ok := s.activeRegistrations[key]
+	return ok
+}
+
+func (s *Server) pendingRepairCount() int {
+	if s == nil || s.store == nil || s.register == nil {
+		return 0
+	}
+	accounts := s.store.LoadAccounts()
+	count := 0
+	for _, account := range accounts {
+		if (account.Status == "正常" || account.Status == "异常") && s.incompleteRegisterRecovery(account) &&
+			!s.register.registrationActive(ptrString(account.Email)) {
+			count++
+		}
+	}
+	for _, item := range s.pendingRegisterAccountsFrom(accounts) {
+		if item.Status != "封号" {
+			count++
+		}
+	}
+	return count
 }
 
 func (s *Server) pendingRegisterAccountsFrom(accounts []Account) []pendingRegisterAccount {
@@ -55,19 +130,20 @@ func (s *Server) pendingRegisterAccountsFrom(accounts []Account) []pendingRegist
 	add := func(email, state, updated string, password bool) {
 		email = strings.TrimSpace(email)
 		key := strings.ToLower(email)
-		if email == "" || existing[key] {
+		if email == "" || existing[key] || s.register.registrationActive(email) {
 			return
 		}
 		if idx, ok := positions[key]; ok {
 			if state != "" {
 				out[idx].State = state
 				out[idx].UpdatedAt = updated
+				out[idx].Status = pendingRegisterStatus(state)
 			}
 			out[idx].PasswordSaved = out[idx].PasswordSaved || password
 			return
 		}
 		positions[key] = len(out)
-		out = append(out, pendingRegisterAccount{Email: email, Status: "异常", State: state, UpdatedAt: updated, PasswordSaved: password, PasswordStatus: "unverified"})
+		out = append(out, pendingRegisterAccount{Email: email, Status: pendingRegisterStatus(state), State: state, UpdatedAt: updated, PasswordSaved: password, PasswordStatus: "unverified"})
 	}
 	for _, p := range cfg.PendingPasswords {
 		add(p.Email, p.State, p.UpdatedAt, strings.TrimSpace(p.Password) != "")
@@ -85,14 +161,17 @@ func (s *Server) pendingRegisterAccountsFrom(accounts []Account) []pendingRegist
 }
 
 func (s *Server) selectPendingRegisterEmails(emails []string, retryBlocked ...bool) []string {
-	includeBlocked := len(retryBlocked) > 0 && retryBlocked[0]
 	want := map[string]bool{}
 	for _, email := range emails {
 		want[strings.ToLower(strings.TrimSpace(email))] = true
 	}
 	out := []string{}
 	for _, pending := range s.pendingRegisterAccounts() {
-		if want[strings.ToLower(pending.Email)] && (pending.RecoveryStatus == "pending" || includeBlocked) {
+		// Identity verification is a terminal account result. Keep the mailbox
+		// and candidate password for audit/manual handling, but never submit it
+		// to the automatic repair coordinator again. Keep the variadic argument
+		// for API/test compatibility with older callers.
+		if pending.Status != "封号" && want[strings.ToLower(pending.Email)] {
 			out = append(out, pending.Email)
 		}
 	}
@@ -130,51 +209,72 @@ func (s *Server) hasRegisterRecovery(account Account) bool {
 }
 
 func (s *Server) incompleteRegisterRecovery(account Account) bool {
-	return s.hasRegisterRecovery(account) && !registerCredentialsComplete(account)
+	return (s.hasRegisterRecovery(account) || account.RegistrationCompleted) && !registerCredentialsComplete(account)
 }
 
 func registerCredentialsComplete(account Account) bool {
 	return strings.TrimSpace(ptrString(account.Password)) != "" && account.PasswordStatus == "confirmed" && account.MFAStatus == "enabled" && strings.TrimSpace(ptrString(account.MFASecret)) != ""
 }
 
+type registerRecoveryState struct {
+	blocked bool
+}
+
 // Snapshot before entering Store.UpdateAccounts: register saves acquire the
 // service mutex before the store mutex, so never reverse that order in a callback.
-func (s *Server) registerRecoveryEmailSet() map[string]bool {
-	emails := map[string]bool{}
+func (s *Server) registerRecoveryStates() map[string]registerRecoveryState {
+	emails := map[string]registerRecoveryState{}
 	if s.register == nil {
 		return emails
 	}
+	add := func(email, step string) {
+		key := normalizeAccountEmail(email)
+		state := emails[key]
+		failure := errors.New(step)
+		state.blocked = state.blocked || isInvalidTokenErrorText(failure) ||
+			isAccountDeactivatedError(failure) || isIdentityVerificationError(failure) ||
+			pendingRegisterStatus(step) == "封号"
+		emails[key] = state
+	}
 	cfg := s.register.snapshot()
 	for _, p := range cfg.PendingPasswords {
-		emails[strings.ToLower(strings.TrimSpace(p.Email))] = true
+		add(p.Email, p.State)
 	}
 	for _, p := range cfg.RecoveryEmails {
-		emails[strings.ToLower(strings.TrimSpace(p.Email))] = true
+		add(p.Email, p.Step)
 	}
 	delete(emails, "")
 	return emails
 }
 
-func markIncompleteRegisterAccounts(accounts []Account, recovery map[string]bool) []Account {
+func markRegisteredRecoveryAccounts(accounts []Account, recovery map[string]registerRecoveryState) []Account {
 	for i := range accounts {
-		if accounts[i].Status == "正常" && recovery[strings.ToLower(strings.TrimSpace(ptrString(accounts[i].Email)))] && !registerCredentialsComplete(accounts[i]) {
-			accounts[i].Status = "异常"
+		state, recovering := recovery[accountEmailKey(accounts[i].Email)]
+		if !recovering || strings.TrimSpace(accounts[i].AccessToken) == "" || accounts[i].RegistrationCompleted {
+			continue
+		}
+		// Upgrade legacy token-bearing checkpoints once. Credentials are
+		// optional for serving; subsequent token failures must stay abnormal.
+		accounts[i].RegistrationCompleted = true
+		if accounts[i].Status == "异常" && !state.blocked && !registerCredentialsComplete(accounts[i]) {
+			accounts[i].Status = "正常"
 		}
 	}
 	return accounts
 }
 
 func (s *Server) reconcileRegisterRecoveryAccounts() error {
-	recovery := s.registerRecoveryEmailSet()
+	recovery := s.registerRecoveryStates()
 	if len(recovery) == 0 {
 		return nil
 	}
 	return s.store.UpdateAccounts(func(accounts []Account) []Account {
-		return markIncompleteRegisterAccounts(accounts, recovery)
+		return markRegisteredRecoveryAccounts(accounts, recovery)
 	})
 }
 
 func (s *Server) repairPendingRegistration(ctx context.Context, email string, taskIndexes ...int) error {
+	ctx = context.WithValue(ctx, registerCredentialRepairKey{}, true)
 	if s.register == nil {
 		return errors.New("注册服务不可用")
 	}
@@ -198,6 +298,21 @@ func (s *Server) repairPendingRegistration(ctx context.Context, email string, ta
 			}
 			return errors.New("该邮箱已进入号池且状态已变化，请刷新列表")
 		}
+	}
+	// A queued task may start after the user removed this email.
+	present := false
+	for _, item := range cfg.PendingPasswords {
+		if normalizeAccountEmail(item.Email) == normalizeAccountEmail(email) {
+			present = true
+		}
+	}
+	for _, item := range cfg.RecoveryEmails {
+		if normalizeAccountEmail(item.Email) == normalizeAccountEmail(email) {
+			present = true
+		}
+	}
+	if !present {
+		return errors.New("待修复账号已删除")
 	}
 	var pending registerPendingPassword
 	for _, item := range cfg.PendingPasswords {
@@ -252,6 +367,7 @@ func (s *Server) repairPendingRegistration(ctx context.Context, email string, ta
 	if err != nil {
 		return err
 	}
+	defer route.releaseUnlessShared(ctx)
 	mailConfig := cfg.Mail
 	mailConfig.Providers = entries
 	provider, err := svc.createProviderWithProxy(mailConfig, route.URL)
@@ -272,6 +388,7 @@ func (s *Server) repairPendingRegistration(ctx context.Context, email string, ta
 		provider = &recoverySessionProvider{registerProvider: provider, session: session}
 	}
 	session.proxyRoute = route
+	svc.bindRegisterNetworkRetry(session)
 	releaseMFA, err := s.accountMFALocks.acquire(ctx, accountOperationKey(email, ""))
 	if err != nil {
 		return err
@@ -282,20 +399,7 @@ func (s *Server) repairPendingRegistration(ctx context.Context, email string, ta
 		index = taskIndexes[0]
 	}
 	err = svc.resumePendingRegisterAccount(ctx, provider, &mailbox, pending.Password, index)
-	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			return err
-		}
-		message := err.Error()
-		for _, secret := range []string{pending.Password, mailbox.Password, mailbox.Token, mailbox.RefreshToken, route.URL} {
-			if secret != "" {
-				message = strings.ReplaceAll(message, secret, "[redacted]")
-			}
-		}
-		_ = svc.recordRecoveryEmail(email, truncateText(message, 500))
-		return errors.New(message)
-	}
-	return nil
+	return svc.recordRegistrationContinuationFailure(&mailbox, pending.Password, route.URL, err)
 }
 
 type recoverySessionProvider struct {
@@ -340,9 +444,9 @@ func (s *Server) repairAbnormalAccountLocked(ctx context.Context, account Accoun
 		return errors.New("账号已删除或令牌已变化")
 	}
 	if s.incompleteRegisterRecovery(account) {
-		// Legacy imports may have a token but no completion flags or password.
-		// Persist a candidate before any upstream work and keep this account out
-		// of the serving pool until both password and MFA have been completed.
+		// Preserve a candidate for credentials supplementation. New registrations
+		// have already saved a working token; only legacy incomplete records
+		// retain the old serving restriction.
 		candidate := firstNonEmpty(ptrString(account.Password), s.register.pendingPasswordForEmail(ptrString(account.Email)))
 		if candidate == "" {
 			candidate = randomPassword()
@@ -357,7 +461,9 @@ func (s *Server) repairAbnormalAccountLocked(ctx context.Context, account Accoun
 					items[i].Password = &candidate
 					items[i].PasswordStatus = "unverified"
 				}
-				items[i].Status = "异常"
+				if !items[i].RegistrationCompleted {
+					items[i].Status = "异常"
+				}
 				if items[i].MFAStatus != "enabled" {
 					items[i].MFAStatus = "pending"
 				}
@@ -377,7 +483,7 @@ func (s *Server) repairAbnormalAccountLocked(ctx context.Context, account Accoun
 	if s.incompleteRegisterRecovery(account) && account.SourceType != "codex" {
 		valid, err := s.validateRecoverySession(ctx, account)
 		if err != nil {
-			if isAccountDeactivatedError(err) {
+			if isAccountDeactivatedError(err) || isIdentityVerificationError(err) {
 				_ = s.recordReLoginFailure(account.AccessToken, err)
 			}
 			return err
@@ -402,7 +508,7 @@ func (s *Server) repairAbnormalAccountLocked(ctx context.Context, account Accoun
 				if browserErr == nil {
 					browserRecovered = &recovered
 				} else {
-					if isAccountDeactivatedError(browserErr) {
+					if isAccountDeactivatedError(browserErr) || isIdentityVerificationError(browserErr) {
 						_ = s.recordReLoginFailure(account.AccessToken, browserErr)
 					}
 					return fmt.Errorf("浏览器回退失败: %w；直接授权失败: %s", browserErr, truncateText(message, 200))
@@ -439,22 +545,46 @@ func (s *Server) repairAbnormalAccountLocked(ctx context.Context, account Accoun
 // registration. Only expired/revoked tokens fall back to reauthorization;
 // transport failures and identity mismatches must not start another OTP flow.
 func (s *Server) validateRecoverySession(ctx context.Context, account Account) (bool, error) {
+	return s.validateRecoverySessionWithAttemptTimeout(ctx, account, 45*time.Second)
+}
+
+func (s *Server) validateRecoverySessionWithAttemptTimeout(ctx context.Context, account Account, attemptTimeout time.Duration) (bool, error) {
 	reportAccountRepairProgress(ctx, "校验现有登录会话")
 	route, err := s.register.accountRepairProxyRoute(ctx)
 	if err != nil {
 		return false, err
 	}
-	session, err := s.newAccountLoginSession(route.URL, 25)
+	defer route.releaseUnlessShared(ctx)
+	session, err := s.newAccountLoginSession(route.URL, maxInt(int(attemptTimeout/time.Second), 1))
 	if err != nil {
 		return false, err
 	}
 	defer session.close()
-	checkCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
-	defer cancel()
-	body, err := session.requestText(checkCtx, http.MethodGet, "https://chatgpt.com/backend-api/me", map[string]string{
-		"Authorization": "Bearer " + account.AccessToken,
-		"Accept":        "application/json", "Referer": "https://chatgpt.com/",
-	}, nil, http.StatusOK)
+	session.proxyRoute = route
+	var body string
+	err = runAccountNetworkRetry(ctx, "校验现有登录会话", func() error {
+		// A stalled attempt must not cancel the remaining attempts. Keep the
+		// deadline through reading the body, and retain the parent's deadline.
+		checkCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
+		defer cancel()
+		checkCtx = context.WithValue(checkCtx, registerRequestRetryManagedKey{}, true)
+		var requestErr error
+		body, requestErr = session.requestText(checkCtx, http.MethodGet, "https://chatgpt.com/backend-api/me", map[string]string{
+			"Authorization": "Bearer " + account.AccessToken,
+			"Accept":        "application/json", "Referer": "https://chatgpt.com/",
+		}, nil, http.StatusOK)
+		return requestErr
+	}, nil, func(ctx context.Context) error {
+		session.client.CloseIdleConnections()
+		if session.networkRetryProxy != nil && session.networkProxyRotationsRemaining > 0 {
+			session.networkProxyRotationsRemaining--
+			return session.networkRetryProxy(ctx)
+		}
+		if session.proxyRoute.lease != nil {
+			return errors.New("住宅代理重试换 IP 次数已耗尽，保留当前进度")
+		}
+		return nil
+	})
 	if err != nil {
 		if !isAccountDeactivatedError(err) && isInvalidTokenErrorText(err) {
 			return false, nil
@@ -483,7 +613,7 @@ func (s *Server) completeRecoveredAccount(ctx context.Context, current Account) 
 		}
 		if err := s.store.UpdateAccounts(func(items []Account) []Account {
 			for i := range items {
-				if items[i].AccessToken == current.AccessToken {
+				if items[i].AccessToken == current.AccessToken && !items[i].RegistrationCompleted {
 					items[i].Status = "异常"
 				}
 			}
@@ -495,6 +625,7 @@ func (s *Server) completeRecoveredAccount(ctx context.Context, current Account) 
 		if err != nil {
 			return err
 		}
+		defer route.releaseUnlessShared(ctx)
 		session, err := s.newAccountLoginSession(route.URL, 60)
 		if err != nil {
 			return err
@@ -529,7 +660,7 @@ func (s *Server) completeRecoveredAccount(ctx context.Context, current Account) 
 	}
 	if err := s.store.UpdateAccounts(func(items []Account) []Account {
 		for i := range items {
-			if items[i].AccessToken == current.AccessToken {
+			if items[i].AccessToken == current.AccessToken && !items[i].RegistrationCompleted {
 				items[i].Status = "异常"
 			}
 		}
@@ -544,10 +675,11 @@ func (s *Server) completeRecoveredAccount(ctx context.Context, current Account) 
 	if err != nil {
 		return err
 	}
+	defer route.releaseUnlessShared(ctx)
 	factory := s.register.mfaSessionFactory
 	if factory == nil {
 		factory = func(proxy string) (*registerSession, error) {
-			return newRegisterSession(proxy, 45, s.ensureCurlImpersonateBinary)
+			return s.register.newRegisterTaskSession(proxy, 45, s.ensureCurlImpersonateBinary)
 		}
 	}
 	session, err := factory(route.URL)
@@ -557,7 +689,7 @@ func (s *Server) completeRecoveredAccount(ctx context.Context, current Account) 
 	defer session.close()
 	session.proxyRoute = route
 	reportAccountRepairProgress(ctx, "激活并保存 2FA")
-	if err := s.register.enableRegisterMFAWithFailover(ctx, session, current.AccessToken, uuid4()); err != nil {
+	if err := s.register.completeRegisterMFA(ctx, session, current, uuid4()); err != nil {
 		return fmt.Errorf("2FA 未完成: %w", err)
 	}
 	s.clearCompletedRegisterRecovery(s.store.LoadAccounts())

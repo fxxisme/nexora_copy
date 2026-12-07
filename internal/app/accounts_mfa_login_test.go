@@ -23,9 +23,9 @@ func TestAccountMFALoginRequiresAdminAndEligibleAccount(t *testing.T) {
 	if err := s.store.SaveAccounts([]Account{{AccessToken: "token", Status: "正常", MFAStatus: "enabled", MFASecret: &secret, Password: &password, Email: &email}}); err != nil {
 		t.Fatal(err)
 	}
-	request := func(token string, admin bool) int {
+	request := func(email string, admin bool) int {
 		t.Helper()
-		req := httptest.NewRequest(http.MethodPost, "/api/accounts/mfa/login", strings.NewReader(`{"access_token":"`+token+`"}`))
+		req := httptest.NewRequest(http.MethodPost, "/api/accounts/mfa/login", strings.NewReader(`{"email":"`+email+`"}`))
 		if admin {
 			req.Header.Set("Authorization", "Bearer admin-key")
 		}
@@ -33,13 +33,13 @@ func TestAccountMFALoginRequiresAdminAndEligibleAccount(t *testing.T) {
 		s.Handler().ServeHTTP(rec, req)
 		return rec.Code
 	}
-	if got := request("token", false); got != http.StatusUnauthorized {
+	if got := request("test@example.com", false); got != http.StatusUnauthorized {
 		t.Fatalf("anonymous status = %d", got)
 	}
-	if got := request("missing", true); got != http.StatusNotFound {
+	if got := request("missing@example.com", true); got != http.StatusNotFound {
 		t.Fatalf("missing status = %d", got)
 	}
-	if got := request("token", true); got != http.StatusBadRequest {
+	if got := request("test@example.com", true); got != http.StatusBadRequest {
 		t.Fatalf("normal account status = %d", got)
 	}
 }

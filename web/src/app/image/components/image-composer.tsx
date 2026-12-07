@@ -34,6 +34,12 @@ const RESOLUTION_OPTIONS: ResolutionOption[] = [
   { value: "2k", label: "2K", desc: "约 2048px" },
   { value: "4k", label: "4K", desc: "尽量超清" },
 ];
+const QUALITY_OPTIONS = [
+  { value: "auto", label: "自动", desc: "由上游决定" },
+  { value: "low", label: "低", desc: "速度优先" },
+  { value: "medium", label: "中", desc: "速度与细节平衡" },
+  { value: "high", label: "高", desc: "细节优先" },
+] as const;
 
 const TEXTAREA_MIN_HEIGHT = 96;
 const TEXTAREA_MAX_HEIGHT = 360;
@@ -50,6 +56,7 @@ type ImageComposerProps = {
   imageModels: string[];
   imageSize: string;
   imageResolution: string;
+  imageQuality: string;
   canUseHighResolution: boolean;
   availableQuota: string;
   activeTaskCount: number;
@@ -63,6 +70,7 @@ type ImageComposerProps = {
   onImageModelChange: (value: string) => void;
   onImageSizeChange: (value: string) => void;
   onImageResolutionChange: (value: string) => void;
+  onImageQualityChange: (value: string) => void;
   onSubmit: () => void | Promise<void>;
   onPickReferenceImage: () => void;
   onOpenPromptLibrary: () => void;
@@ -77,6 +85,7 @@ export function ImageComposer({
   imageModels,
   imageSize,
   imageResolution,
+  imageQuality,
   canUseHighResolution,
   availableQuota,
   activeTaskCount,
@@ -90,6 +99,7 @@ export function ImageComposer({
   onImageModelChange,
   onImageSizeChange,
   onImageResolutionChange,
+  onImageQualityChange,
   onSubmit,
   onPickReferenceImage,
   onOpenPromptLibrary,
@@ -101,6 +111,8 @@ export function ImageComposer({
   const [isSizeMenuOpen, setIsSizeMenuOpen] = useState(false);
   const [sizeMenuPos, setSizeMenuPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
   const [isResolutionMenuOpen, setIsResolutionMenuOpen] = useState(false);
+  const [isQualityMenuOpen, setIsQualityMenuOpen] = useState(false);
+  const [qualityMenuPos, setQualityMenuPos] = useState({ top: 0, left: 0 });
   const [resolutionMenuPos, setResolutionMenuPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
   const [isCountMenuOpen, setIsCountMenuOpen] = useState(false);
   const [countMenuPos, setCountMenuPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
@@ -110,6 +122,7 @@ export function ImageComposer({
   const sizeMenuBtnRef = useRef<HTMLButtonElement>(null);
   const resolutionMenuRef = useRef<HTMLDivElement>(null);
   const resolutionMenuBtnRef = useRef<HTMLButtonElement>(null);
+  const qualityMenuBtnRef = useRef<HTMLButtonElement>(null);
   const countMenuRef = useRef<HTMLDivElement>(null);
   const countMenuBtnRef = useRef<HTMLButtonElement>(null);
   const lightboxImages = useMemo(
@@ -118,6 +131,7 @@ export function ImageComposer({
   );
   const selectedSize = SIZE_OPTIONS.find((option) => option.value === imageSize) ?? SIZE_OPTIONS[0];
   const selectedResolution = RESOLUTION_OPTIONS.find((option) => option.value === imageResolution) ?? RESOLUTION_OPTIONS[0];
+  const selectedQuality = QUALITY_OPTIONS.find((option) => option.value === imageQuality) ?? QUALITY_OPTIONS[0];
   const parsedCount = Math.max(1, Math.min(8, Number(imageCount) || 1));
   const isResolutionDisabled = (value: string) => !canUseHighResolution && (value === "2k" || value === "4k");
 
@@ -417,6 +431,43 @@ export function ImageComposer({
                       <span className="font-data tabular-nums text-stone-900">{availableQuota}</span>
                     )}
                   </span>
+                  <div className="relative shrink-0">
+                    <button
+                      ref={qualityMenuBtnRef}
+                      type="button"
+                      className={cn(
+                        "inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-full px-3 text-[12px] font-medium transition sm:h-10 sm:gap-2 sm:px-4 sm:text-[13px]",
+                        isQualityMenuOpen ? "bg-stone-900 text-white" : "bg-stone-100 text-stone-700 hover:bg-stone-200",
+                      )}
+                      onClick={() => {
+                        if (!isQualityMenuOpen && qualityMenuBtnRef.current) {
+                          const rect = qualityMenuBtnRef.current.getBoundingClientRect();
+                          setQualityMenuPos({ top: rect.top - 8, left: Math.max(16, Math.min(rect.left, window.innerWidth - 236)) });
+                        }
+                        setIsQualityMenuOpen((open) => !open);
+                      }}
+                    >
+                      <span className={cn("hidden sm:inline", isQualityMenuOpen ? "text-white/70" : "text-stone-500")}>质量</span>
+                      <span className="font-data tabular-nums">{selectedQuality.label}</span>
+                      <ChevronDown className={cn("size-3.5 shrink-0 opacity-60 transition", isQualityMenuOpen && "rotate-180")} />
+                    </button>
+                    {isQualityMenuOpen ? (
+                      <div className="fixed z-[80] w-[220px] -translate-y-full rounded-2xl border border-stone-200/70 bg-white p-1.5 shadow-[0_2px_4px_rgba(15,23,42,0.04),0_24px_48px_-16px_rgba(15,23,42,0.18)]" style={{ top: qualityMenuPos.top, left: qualityMenuPos.left }}>
+                        <div className="mb-1 px-2 pt-1 text-[11px] font-medium text-stone-400">图片质量</div>
+                        {QUALITY_OPTIONS.map((option) => {
+                          const active = option.value === imageQuality;
+                          return (
+                            <button key={option.value} type="button" className={cn("flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left transition", active ? "bg-stone-900 text-white" : "text-stone-700 hover:bg-stone-100")} onClick={() => { onImageQualityChange(option.value); setIsQualityMenuOpen(false); }}>
+                              <span className={cn("flex h-8 w-10 shrink-0 items-center justify-center rounded-md text-[12px] font-semibold", active ? "bg-white/10 text-white" : "bg-stone-100 text-stone-700")}>{option.label}</span>
+                              <span className="flex min-w-0 flex-1 flex-col"><span className="text-[13px] font-semibold">{option.label}</span><span className={cn("truncate text-[11px]", active ? "text-white/70" : "text-stone-400")}>{option.desc}</span></span>
+                              {active ? <Check className="size-3.5 shrink-0" /> : null}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : null}
+                  </div>
+
                   <div className="relative shrink-0">
                     <button
                       ref={countMenuBtnRef}

@@ -228,6 +228,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/auth/users", s.handleAuthUsers)
 	s.mux.HandleFunc("/api/auth/users/", s.handleAuthUserID)
 	s.mux.HandleFunc("/api/accounts", s.handleAccounts)
+	s.mux.HandleFunc("/api/accounts/import", s.handleAccountsImport)
+	s.mux.HandleFunc("/api/accounts/sends", s.handleRegistrationDelivery)
+	// Compatibility alias for clients that already target Sub2API's admin
+	// batch-import endpoint. It returns the same Nexora import response.
+	s.mux.HandleFunc("/api/v1/admin/accounts/data", s.handleAccountsImport)
 	s.mux.HandleFunc("/api/accounts/refresh", s.handleAccountsRefresh)
 	s.mux.HandleFunc("/api/accounts/refresh/start", s.handleAccountsRefreshStart)
 	s.mux.HandleFunc("/api/accounts/refresh/progress/", s.handleAccountsRefreshProgress)
@@ -235,6 +240,10 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/accounts/repair/progress/", s.handleAccountsRepairProgress)
 	s.mux.HandleFunc("/api/codex-auth/batch/start", s.handleCodexAuthBatchStart)
 	s.mux.HandleFunc("/api/codex-auth/batch/", func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/import") {
+			s.handleWebAuthBatchImport(w, r)
+			return
+		}
 		if strings.HasSuffix(r.URL.Path, "/export") {
 			s.handleCodexAuthBatchExport(w, r)
 			return
@@ -300,6 +309,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/register/start", s.handleRegisterStart)
 	s.mux.HandleFunc("/api/register/stop", s.handleRegisterStop)
 	s.mux.HandleFunc("/api/register/reset", s.handleRegisterReset)
+	// Registration owns the complete recovery flow as well: password login,
+	// email OTP fallback, and MFA completion. Keep the old path as a
+	// compatibility alias for older clients, but expose the canonical action
+	// under the registration API.
+	s.mux.HandleFunc("/api/register/repair", s.handleRegisterRepairAbnormal)
 	s.mux.HandleFunc("/api/register/repair-abnormal", s.handleRegisterRepairAbnormal)
 	s.mux.HandleFunc("/api/register/outlook-pool/reset", s.handleRegisterOutlookPoolReset)
 	s.mux.HandleFunc("/api/register/events", s.handleRegisterEvents)

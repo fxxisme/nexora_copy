@@ -29,20 +29,67 @@ func resetPendingRegisterPassword(ctx context.Context, provider registerProvider
 // production. A stored candidate password is not trusted until this flow
 // receives the provider's successful password response.
 func (s *registerService) resetPendingRegisterPasswordForRepair(ctx context.Context, provider registerProvider, mailbox *registerMailbox, password, proxyURL string) (map[string]any, error) {
-	if s != nil && s.passwordResetBrowserFactory != nil {
-		return s.passwordResetBrowserFactory(ctx, provider, mailbox, password, proxyURL)
+	session, ok := provider.Session().(*registerSession)
+	if !ok {
+		return nil, errors.New("注册会话不可用于浏览器密码重置")
 	}
-	return resetPendingRegisterPassword(ctx, provider, mailbox, password, proxyURL)
+	var prepare func(context.Context) error
+	if s != nil {
+		rotate := s.accountNetworkRetryProxy(session)
+		prepare = func(ctx context.Context) error {
+			if err := rotate(ctx); err != nil {
+				return err
+			}
+			proxyURL = session.proxyRoute.URL
+			return nil
+		}
+	}
+	var tokens map[string]any
+	err := runAccountNetworkRetry(ctx, "打开密码重置浏览器", func() error {
+		var err error
+		if s != nil && s.passwordResetBrowserFactory != nil {
+			tokens, err = s.passwordResetBrowserFactory(ctx, provider, mailbox, password, proxyURL)
+		} else {
+			tokens, err = resetPendingRegisterPassword(ctx, provider, mailbox, password, proxyURL)
+		}
+		return err
+	}, isPasswordBrowserOpenNetworkError, prepare)
+	return tokens, err
+}
+
+// This error can only originate before authorization/OTP/password submission.
+type passwordBrowserOpenError struct {
+	operation string
+	cause     error
+}
+
+func (e *passwordBrowserOpenError) Error() string { return e.operation + ": " + e.cause.Error() }
+func (e *passwordBrowserOpenError) Unwrap() error { return e.cause }
+
+func isPasswordBrowserOpenNetworkError(err error) bool {
+	var opening *passwordBrowserOpenError
+	return errors.As(err, &opening) && isAccountTransportError(opening.cause)
 }
 
 func setRegisterPasswordInBrowser(ctx context.Context, session *registerSession, mailbox *registerMailbox, password, proxyURL string, add bool, waitCode func(context.Context, time.Time) (string, error)) (map[string]any, error) {
 	if waitCode == nil {
 		return nil, errors.New("没有可用的邮箱验证码读取方式，无法设置密码")
 	}
-	solver := &browserSentinelSolver{proxy: proxyURL, userAgent: session.userAgent}
+	solver := &browserSentinelSolver{userAgent: session.userAgent}
 	defer solver.close()
-	if err := solver.ensurePage(ctx); err != nil {
-		return nil, fmt.Errorf("打开密码重置浏览器: %w", err)
+	flowName, operation := "reset_password", "打开密码重置浏览器"
+	if add {
+		flowName, operation = "add_password", "打开添加密码浏览器"
+	}
+	if err := runRegisterBrowserStep(ctx, flowName, "open_browser", func() error {
+		browserProxy, err := session.registerBrowserProxyURL(ctx, proxyURL)
+		if err != nil {
+			return err
+		}
+		solver.proxy = browserProxy
+		return session.diagnoseProxyError(solver.ensurePage(ctx))
+	}); err != nil {
+		return nil, &passwordBrowserOpenError{operation: operation, cause: err}
 	}
 	runCtx, done := solver.runContext(ctx, 6*time.Minute)
 	defer done()

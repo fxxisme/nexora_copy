@@ -83,7 +83,7 @@ func TestLivePasswordDelivery(t *testing.T) {
 		for _, g := range groups.Groups {
 			if g.ID == id && g.Enabled {
 				for _, n := range g.Nodes {
-					if n.Enabled {
+					if n.Enabled && allowRegisterProxyNode(n) {
 						proxyURL = n.URL
 						break
 					}

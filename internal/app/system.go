@@ -485,7 +485,7 @@ func (s *Server) testProxyURL(r *http.Request, raw string) map[string]any {
 	if err == nil {
 		defer resp.Body.Close()
 		result["status"] = resp.StatusCode
-		result["ok"] = resp.StatusCode > 0 && resp.StatusCode < 500
+		result["ok"] = resp.StatusCode > 0 && resp.StatusCode < 500 && resp.StatusCode != http.StatusProxyAuthRequired
 		result["message"] = resp.Status
 		if !result["ok"].(bool) {
 			result["error"] = resp.Status
@@ -518,11 +518,12 @@ func (s *Server) testProxyURL(r *http.Request, raw string) map[string]any {
 }
 
 func diagnoseProxyFailure(ctx context.Context, client *http.Client, upstreamErr error, proxyURL string) string {
-	message := upstreamErr.Error()
-	if parsed, err := url.Parse(proxyURL); err == nil && parsed.User != nil {
-		message = strings.ReplaceAll(message, parsed.User.String()+"@", "***@")
-		message = strings.ReplaceAll(message, parsed.User.String(), "***")
+	diagnosed := diagnoseProxyTransportError(upstreamErr, proxyURL)
+	var proxyErr *proxyTransportError
+	if errors.As(diagnosed, &proxyErr) {
+		return diagnosed.Error()
 	}
+	message := diagnosed.Error()
 	if strings.Contains(message, "407") || strings.Contains(strings.ToLower(message), "proxy authentication required") {
 		return "代理认证失败（HTTP 407）"
 	}

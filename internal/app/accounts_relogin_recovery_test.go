@@ -213,6 +213,44 @@ func TestNormalReLoginDoesNotCreateAccountOnSignupLanding(t *testing.T) {
 	}
 }
 
+func TestNormalReLoginRetriesWhenPasswordVerifyOmitsOAuthCode(t *testing.T) {
+	jar, _ := cookiejar.New(nil)
+	authorizeCalls, verifyCalls, tokenCalls := 0, 0, 0
+	session := &registerSession{client: &http.Client{Jar: jar, Transport: mfaRoundTripper(func(req *http.Request) (*http.Response, error) {
+		status, body := http.StatusOK, `{}`
+		headers := make(http.Header)
+		switch req.URL.Path {
+		case "/api/accounts/authorize":
+			authorizeCalls++
+			status = http.StatusFound
+			headers.Set("Location", registerAuthBase+"/log-in/password")
+		case "/log-in/password":
+			body = "<html></html>"
+		case "/backend-api/sentinel/req":
+			body = `{"token":"sentinel-token"}`
+		case "/api/accounts/password/verify":
+			verifyCalls++
+			if verifyCalls == 2 {
+				body = `{"continue_url":"https://platform.openai.com/auth/callback?code=oauth-code"}`
+			}
+		case "/api/accounts/oauth/token":
+			tokenCalls++
+			body = `{"access_token":"new-token"}`
+		default:
+			t.Errorf("unexpected request: %s", req.URL.Path)
+			status = http.StatusBadRequest
+		}
+		return &http.Response{StatusCode: status, Header: headers, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+	})}}
+	tokens, err := session.loginWithPasswordContinuation(context.Background(), "existing@icloud.com", "saved-password", "", nil)
+	if err != nil {
+		t.Fatalf("password callback retry failed: %v", err)
+	}
+	if strAny(tokens["access_token"], "") != "new-token" || authorizeCalls != 2 || verifyCalls != 2 || tokenCalls != 1 {
+		t.Fatalf("unexpected retry flow: tokens=%v authorize=%d verify=%d token=%d", tokens, authorizeCalls, verifyCalls, tokenCalls)
+	}
+}
+
 func TestCandidatePasswordFallbackDoesNotConfirmPassword(t *testing.T) {
 	for _, failure := range []string{"invalid_password", "invalid_username_or_password", "invalid_state", "account_deactivated"} {
 		t.Run(failure, func(t *testing.T) {

@@ -184,3 +184,69 @@ func TestVerifyPasswordLoginMFA(t *testing.T) {
 		t.Fatalf("unexpected call sequence: %v", calls)
 	}
 }
+
+func TestPasswordThenMFAThenOAuthToken(t *testing.T) {
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+	var calls []string
+	session := &registerSession{accessFlowID: "flow-id", client: &http.Client{Jar: jar, Transport: mfaRoundTripper(func(req *http.Request) (*http.Response, error) {
+		calls = append(calls, req.URL.Path)
+		status, response := http.StatusOK, `{}`
+		headers := make(http.Header)
+		switch req.URL.Path {
+		case "/api/accounts/authorize":
+			status = http.StatusFound
+			headers.Set("Location", registerAuthBase+"/log-in/password")
+		case "/log-in/password":
+			response = "<html></html>"
+		case "/backend-api/sentinel/req":
+			response = `{"token":"sentinel-token"}`
+		case "/api/accounts/password/verify":
+			response = `{"continue_url":{"url":"https://auth.openai.com/mfa-challenge/factor-id"},"page":{"type":"mfa_challenge","payload":{"factor_id":"factor-id","factors":[{"id":"factor-id","factor_type":"totp"}]}}}`
+		case "/api/accounts/mfa/issue_challenge":
+		case "/api/accounts/mfa/verify":
+			response = `{"continue_url":{"url":"https://chatgpt.com/api/auth/callback/openai?code=nested-oauth-code&scope=openid"},"page":{"type":"external_url","payload":{"url":{"url":"https://chatgpt.com/api/auth/callback/openai?code=nested-oauth-code&scope=openid"}}}}`
+		case "/api/accounts/oauth/token":
+			var body map[string]any
+			if err := json.NewDecoder(req.Body).Decode(&body); err != nil || body["code"] != "nested-oauth-code" {
+				t.Fatalf("OAuth token body = %v, err = %v", body, err)
+			}
+			response = `{"access_token":"access-token","refresh_token":"refresh-token"}`
+		default:
+			t.Fatalf("unexpected request: %s", req.URL.Path)
+		}
+		return &http.Response{StatusCode: status, Header: headers, Body: io.NopCloser(strings.NewReader(response)), Request: req}, nil
+	})}}
+	tokens, err := session.loginWithPassword(context.Background(), "user@example.com", "password", secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strAny(tokens["access_token"], "") != "access-token" {
+		t.Fatalf("tokens = %#v", tokens)
+	}
+	want := "/api/accounts/authorize,/log-in/password,/backend-api/sentinel/req,/api/accounts/password/verify,/api/accounts/mfa/issue_challenge,/backend-api/sentinel/req,/api/accounts/mfa/verify,/api/accounts/oauth/token"
+	if got := strings.Join(calls, ","); got != want {
+		t.Fatalf("requests = %s, want %s", got, want)
+	}
+}
+
+func TestResolveOAuthSessionManifest(t *testing.T) {
+	session := &registerSession{client: &http.Client{Transport: mfaRoundTripper(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path != "/api/auth/session-manifest-sync" {
+			t.Fatalf("unexpected path: %s", req.URL.Path)
+		}
+		return &http.Response{
+			StatusCode: http.StatusSeeOther,
+			Header:     http.Header{"Location": []string{"https://platform.openai.com/auth/callback?code=manifest-code&state=state"}},
+			Body:       io.NopCloser(strings.NewReader("")),
+			Request:    req,
+		}, nil
+	})}}
+	callback, err := session.resolveOAuthContinueURL(context.Background(), "https://chatgpt.com/api/auth/session-manifest-sync?handoff=opaque&manifest=opaque")
+	if err != nil || parseContinueCode(callback) != "manifest-code" {
+		t.Fatalf("callback=%q err=%v", callback, err)
+	}
+}

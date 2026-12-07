@@ -76,6 +76,14 @@ func observeRegisterBrowserPaths(ctx context.Context, email string, accountPath 
 			}
 			if path := accountPath(event.Request.URL); path != "" {
 				trace.begin(event.RequestID, path)
+				if path == "/api/accounts/create_account" {
+					readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+					body, readErr := chromedp.Call(readCtx, network.GetRequestPostData, network.GetRequestPostDataParams{RequestID: event.RequestID})
+					cancel()
+					if readErr == nil {
+						reportAccountRepairProgress(ctx, "资料提交字段检查："+registerProfileRequestSummary(body.PostData))
+					}
+				}
 			}
 		}
 	}()
@@ -109,6 +117,21 @@ func observeRegisterBrowserPaths(ctx context.Context, email string, accountPath 
 		}
 	}()
 	return trace, nil
+}
+
+// Inspect only the expected profile fields; never retain or log the request
+// body, names, dates of birth, or unrelated fields.
+func registerProfileRequestSummary(body []byte) string {
+	var profile struct {
+		Name      string `json:"name"`
+		Birthdate string `json:"birthdate"`
+	}
+	if json.Unmarshal(body, &profile) != nil {
+		return "json_valid=false"
+	}
+	_, err := time.Parse("2006-01-02", profile.Birthdate)
+	_, ageErr := registerProfileAge(profile.Birthdate, time.Now().UTC())
+	return fmt.Sprintf("json_valid=true name_present=%t birthdate_valid=%t age_range_valid=%t", strings.TrimSpace(profile.Name) != "", err == nil, ageErr == nil)
 }
 
 func registerBrowserAccountPath(rawURL string) string {
@@ -204,9 +227,25 @@ func (t *registerBrowserTrace) diagnostic(after int) string {
 }
 
 func authorizeRegisterBrowser(ctx context.Context, email, passwordFlow string) error {
+	rawURL, err := requestRegisterBrowserAuthorization(ctx, email, passwordFlow, chatGPTBaseURL)
+	if err != nil {
+		return fmt.Errorf("建立授权: %w", err)
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Scheme != "https" || u.Hostname() != "auth.openai.com" || u.Path != "/oauth/authorize" || (passwordFlow != "" && u.Query().Get(passwordFlow) != "true") {
+		return errors.New("浏览器授权地址无效")
+	}
+	return chromedp.Do(ctx, chromedp.Navigate(rawURL))
+}
+
+func requestRegisterBrowserAuthorization(ctx context.Context, email, passwordFlow, origin string) (string, error) {
+	authCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
 	emailJSON, _ := json.Marshal(email)
 	flowJSON, _ := json.Marshal(passwordFlow)
+	originJSON, _ := json.Marshal(origin)
 	script := fmt.Sprintf(`(async()=>{
+ if(location.origin!==%s)throw Error('authorization origin mismatch');
  const c=await fetch('/api/auth/csrf',{credentials:'include'});
  if(!c.ok)throw Error('csrf HTTP '+c.status);
  const csrf=(await c.json()).csrfToken;
@@ -217,16 +256,72 @@ func authorizeRegisterBrowser(ctx context.Context, email, passwordFlow string) e
  const r=await fetch('/api/auth/signin/openai?'+q,{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded'},credentials:'include',body});
  if(!r.ok)throw Error('signin HTTP '+r.status);
  return (await r.json()).url||'';
- })()`, flowJSON, emailJSON)
-	rawURL, err := chromedp.Run(ctx, chromedp.Evaluate[string](script, chromedp.EvalAwaitPromise))
-	if err != nil {
-		return fmt.Errorf("建立授权: %w", err)
+ })()`, originJSON, flowJSON, emailJSON)
+	for attempt := 1; attempt <= 3; attempt++ {
+		if err := waitRegisterBrowserDocument(authCtx, origin); err != nil {
+			return "", err
+		}
+		rawURL, err := chromedp.Run(authCtx, chromedp.Evaluate[string](script, chromedp.EvalAwaitPromise))
+		if err == nil {
+			return rawURL, nil
+		}
+		if authCtx.Err() != nil {
+			return "", authCtx.Err()
+		}
+		if attempt == 3 || !isRegisterBrowserNavigationError(err) {
+			return "", err
+		}
+		reportAccountRepairProgress(ctx, fmt.Sprintf("授权准备被页面导航中断，等待页面稳定后重试（%d/2）", attempt))
 	}
-	u, err := url.Parse(rawURL)
-	if err != nil || u.Scheme != "https" || u.Hostname() != "auth.openai.com" || u.Path != "/oauth/authorize" || (passwordFlow != "" && u.Query().Get(passwordFlow) != "true") {
-		return errors.New("浏览器授权地址无效")
+	return "", errors.New("浏览器授权准备未完成")
+}
+
+func isRegisterBrowserNavigationError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
 	}
-	return chromedp.Do(ctx, chromedp.Navigate(rawURL))
+	text := strings.ToLower(err.Error())
+	return strings.Contains(text, "inspected target navigated or closed") ||
+		strings.Contains(text, "execution context was destroyed") ||
+		strings.Contains(text, "cannot find context with specified id")
+}
+
+// A new ChatGPT page can still reload after DOM readiness. Observe the same
+// document for a short interval before starting the CSRF-bound request. Never
+// continue on another origin or replace an authentication/verification page.
+func waitRegisterBrowserDocument(ctx context.Context, origin string) error {
+	readyCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	lastURL := ""
+	stableSince := time.Now()
+	for readyCtx.Err() == nil {
+		state, err := chromedp.Run(readyCtx, chromedp.Evaluate[struct {
+			Origin string `json:"origin"`
+			URL    string `json:"url"`
+			Ready  bool   `json:"ready"`
+		}](`({origin:location.origin,url:location.href,ready:document.readyState==='complete'})`))
+		if err != nil {
+			if !isRegisterBrowserNavigationError(err) {
+				return err
+			}
+			lastURL = ""
+		} else if state.Ready {
+			if state.Origin != origin {
+				return errors.New("浏览器已离开授权准备页面，保留当前验证步骤")
+			}
+			if state.URL != lastURL {
+				lastURL, stableSince = state.URL, time.Now()
+			} else if time.Since(stableSince) >= 500*time.Millisecond {
+				return nil
+			}
+		} else {
+			lastURL = ""
+		}
+		if !sleepContext(readyCtx, 100*time.Millisecond) {
+			break
+		}
+	}
+	return fmt.Errorf("等待授权准备页面稳定失败: %w", readyCtx.Err())
 }
 
 // Mark the visible field and its own form. A hidden honeypot or another form's

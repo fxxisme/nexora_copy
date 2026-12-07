@@ -137,6 +137,7 @@ export type Account = {
   mailbox?: Record<string, unknown> | null;
   password?: string | null;
   password_status?: "confirmed" | "unverified";
+  registration_completed?: boolean;
   refresh_token?: string | null;
   id_token?: string | null;
   created_at?: string | null;
@@ -149,12 +150,12 @@ export type AccountImportRecord = Record<string, unknown> & {
 
 export type PendingRegisterAccount = {
   email: string;
-  status: "异常";
+  status: "待接续" | "封号";
   state: string;
   updated_at: string;
   password_saved: boolean;
   password_status?: "confirmed" | "unverified";
-  recovery_status?: "pending" | "identity_verification" | "registration_disallowed";
+  recovery_status?: "pending" | "identity_verification" | "registration_disallowed" | "mfa_secret_missing";
   recovery_hint?: string;
 };
 
@@ -174,6 +175,7 @@ export type ModelListResponse = {
 
 type AccountMutationResponse = {
   items: Account[];
+  pending_registrations?: PendingRegisterAccount[];
   added?: number;
   skipped?: number;
   merged?: number;
@@ -186,7 +188,7 @@ type AccountMutationResponse = {
 type AccountRefreshResponse = {
   items: Account[];
   refreshed: number;
-  errors: Array<{ access_token: string; error: string }>;
+  errors: Array<{ email: string; error: string }>;
 };
 
 export type AccountRefreshProgress = {
@@ -385,6 +387,7 @@ export type ImageTask = {
   model?: ImageModel;
   size?: string;
   resolution?: string;
+  quality?: string;
   stage_code?: string;
   stage_label?: string;
   requested_count?: number;
@@ -502,6 +505,13 @@ export type RegisterConfig = {
     providers: Array<Record<string, unknown>>;
   };
   proxy: string;
+  proxy_api?: {
+    enabled: boolean;
+    mode?: "api" | "session" | "rotating";
+    url: string;
+    protocol: string;
+    template?: string;
+  };
   total: number;
   threads: number;
   mode: "total" | "quota" | "available";
@@ -516,6 +526,8 @@ export type RegisterConfig = {
     fail: number;
     done: number;
     running: number;
+    queued?: number;
+    pending_repair_count?: number;
     threads: number;
     elapsed_seconds?: number;
     avg_seconds?: number;
@@ -540,6 +552,9 @@ export type RegisterConfig = {
   pending_passwords?: Array<{
     email: string;
     password: string;
+    password_status?: "confirmed" | "unverified";
+    mfa_secret?: string;
+    mfa_status?: "enabled" | "pending" | "failed";
     state: string;
     updated_at: string;
   }>;
@@ -570,68 +585,43 @@ export async function fetchModels() {
   return httpRequest<ModelListResponse>("/v1/models");
 }
 
-export async function fetchAccountMFACode(accessToken: string) {
+export async function fetchAccountMFACode(email: string) {
   return httpRequest<{ code: string; expires_in: number }>("/api/accounts/mfa/code", {
     method: "POST",
-    body: { access_token: accessToken },
-  });
-}
-
-export async function loginAbnormalAccountWithMFA(accessToken: string) {
-  return httpRequest<{ ok: boolean }>("/api/accounts/mfa/login", {
-    method: "POST",
-    body: { access_token: accessToken },
-  });
-}
-
-export async function setupAccountMFA(accessToken: string) {
-  return httpRequest<{ ok: boolean }>("/api/accounts/mfa/setup", {
-    method: "POST",
-    body: { access_token: accessToken },
+    body: { email },
   });
 }
 
 export async function createAccounts(tokens: string[], sourceType = "web", accountRecords: AccountImportRecord[] = []) {
-  return httpRequest<AccountMutationResponse>("/api/accounts", {
+  return httpRequest<AccountMutationResponse>("/api/accounts/import", {
     method: "POST",
     body: { tokens, source_type: sourceType, account_records: accountRecords },
   });
 }
 
-export async function deleteAccounts(tokens: string[]) {
+export async function deleteAccounts(emails: string[]) {
   return httpRequest<AccountMutationResponse>("/api/accounts", {
     method: "DELETE",
-    body: { tokens },
+    body: { emails },
   });
 }
 
-export async function refreshAccounts(accessTokens: string[]) {
+export async function refreshAccounts(emails: string[]) {
   return httpRequest<AccountRefreshResponse>("/api/accounts/refresh", {
     method: "POST",
-    body: { access_tokens: accessTokens },
+    body: { emails },
   });
 }
 
-export async function startAccountRefresh(accessTokens: string[]) {
+export async function startAccountRefresh(emails: string[]) {
   return httpRequest<{ progress_id: string; total: number }>("/api/accounts/refresh/start", {
     method: "POST",
-    body: { access_tokens: accessTokens },
+    body: { emails },
   });
 }
 
 export async function fetchAccountRefreshProgress(progressId: string) {
   return httpRequest<AccountRefreshProgress>(`/api/accounts/refresh/progress/${encodeURIComponent(progressId)}`);
-}
-
-export async function startAccountRepair(accessTokens: string[], recoveryEmails: string[] = [], retryBlocked = false) {
-  return httpRequest<{ progress_id: string; total: number; skipped?: number }>("/api/accounts/repair/start", {
-    method: "POST",
-    body: { access_tokens: accessTokens, recovery_emails: recoveryEmails, retry_blocked: retryBlocked },
-  });
-}
-
-export async function fetchAccountRepairProgress(progressId: string) {
-  return httpRequest<AccountRefreshProgress>(`/api/accounts/repair/progress/${encodeURIComponent(progressId)}`);
 }
 
 export type CodexAuthCredential = {
@@ -671,12 +661,18 @@ export async function fetchCodexAuthBatchProgress(progressId: string) {
   return httpRequest<CodexAuthBatchProgress>(`/api/codex-auth/batch/${encodeURIComponent(progressId)}`);
 }
 
+export async function importWebAuthBatch(progressId: string) {
+  return httpRequest<{ added: number; updated: number; total: number }>(`/api/codex-auth/batch/${encodeURIComponent(progressId)}/import`, {
+    method: "POST",
+  });
+}
+
 export function getCodexAuthBatchExportUrl(progressId: string) {
   return `/api/codex-auth/batch/${encodeURIComponent(progressId)}/export`;
 }
 
 export async function updateAccount(
-  accessToken: string,
+  email: string,
   updates: {
     type?: AccountType;
     status?: AccountStatus;
@@ -690,16 +686,16 @@ export async function updateAccount(
   return httpRequest<AccountUpdateResponse>("/api/accounts/update", {
     method: "POST",
     body: {
-      access_token: accessToken,
+      email,
       ...updates,
     },
   });
 }
 
-export async function updateAccountsGroup(accessTokens: string[], groupID: string) {
+export async function updateAccountsGroup(emails: string[], groupID: string) {
   return httpRequest<{ updated: number; items: Account[] }>("/api/accounts/update", {
     method: "POST",
-    body: { access_tokens: accessTokens, group_id: groupID },
+    body: { emails, group_id: groupID },
   });
 }
 
@@ -724,14 +720,14 @@ export async function deleteAccountGroup(id: string) {
   return httpRequest<{ deleted_id: string }>(`/api/account-groups/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
-export async function updateAccountsStatus(accessTokens: string[], status: "正常" | "禁用") {
+export async function updateAccountsStatus(emails: string[], status: "正常" | "禁用") {
   return httpRequest<{ updated: number; items: Account[] }>("/api/accounts/update", {
     method: "POST",
-    body: { access_tokens: accessTokens, status },
+    body: { emails, status },
   });
 }
 
-export async function generateImage(prompt: string, model?: ImageModel, size?: string, resolution?: string) {
+export async function generateImage(prompt: string, model?: ImageModel, size?: string, resolution?: string, quality?: string) {
   return httpRequest<ImageResponse>(
     "/v1/images/generations",
     {
@@ -741,6 +737,7 @@ export async function generateImage(prompt: string, model?: ImageModel, size?: s
         ...(model ? { model } : {}),
         ...(size ? { size } : {}),
         ...(resolution ? { resolution } : {}),
+        ...(quality ? { quality } : {}),
         n: 1,
         response_format: "b64_json",
       },
@@ -748,7 +745,7 @@ export async function generateImage(prompt: string, model?: ImageModel, size?: s
   );
 }
 
-export async function editImage(files: File | File[], prompt: string, model?: ImageModel, size?: string, resolution?: string) {
+export async function editImage(files: File | File[], prompt: string, model?: ImageModel, size?: string, resolution?: string, quality?: string) {
   const formData = new FormData();
   const uploadFiles = Array.isArray(files) ? files : [files];
 
@@ -764,6 +761,9 @@ export async function editImage(files: File | File[], prompt: string, model?: Im
   }
   if (resolution) {
     formData.append("resolution", resolution);
+  }
+  if (quality) {
+    formData.append("quality", quality);
   }
   formData.append("n", "1");
 
@@ -782,6 +782,7 @@ export async function createImageGenerationTask(
   model?: ImageModel,
   size?: string,
   resolution?: string,
+  quality?: string,
 ) {
   return httpRequest<ImageTask>("/api/image-tasks/generations", {
     method: "POST",
@@ -791,6 +792,7 @@ export async function createImageGenerationTask(
       ...(model ? { model } : {}),
       ...(size ? { size } : {}),
       ...(resolution ? { resolution } : {}),
+      ...(quality ? { quality } : {}),
     },
   });
 }
@@ -802,6 +804,7 @@ export async function createImageEditTask(
   model?: ImageModel,
   size?: string,
   resolution?: string,
+  quality?: string,
 ) {
   const formData = new FormData();
   const uploadFiles = Array.isArray(files) ? files : [files];
@@ -819,6 +822,9 @@ export async function createImageEditTask(
   }
   if (resolution) {
     formData.append("resolution", resolution);
+  }
+  if (quality) {
+    formData.append("quality", quality);
   }
 
   return httpRequest<ImageTask>("/api/image-tasks/edits", {
@@ -1116,8 +1122,8 @@ export async function resetRegister() {
   return httpRequest<{ register: RegisterConfig }>("/api/register/reset", { method: "POST" });
 }
 
-export async function repairAbnormalAccounts() {
-  return httpRequest<{ register: RegisterConfig }>("/api/register/repair-abnormal", { method: "POST" });
+export async function startRegisterRepair() {
+  return httpRequest<{ register: RegisterConfig }>("/api/register/repair", { method: "POST" });
 }
 
 // ── CPA (CLIProxyAPI) ──────────────────────────────────────────────
@@ -1393,7 +1399,7 @@ export async function testProxyGroup(payload: { id?: string; node_id?: string; u
   }>("/api/proxy/groups/test", { method: "POST", body: payload });
 }
 
-export async function importProxyNodes(payload: { text: string; existing_urls: string[] }) {
+export async function importProxyNodes(payload: { residential?: boolean; text: string; existing_urls: string[] }) {
   return httpRequest<ProxyNodeImportResult>("/api/proxy/nodes/import", { method: "POST", body: payload });
 }
 

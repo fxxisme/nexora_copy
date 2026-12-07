@@ -40,6 +40,18 @@ func TestAccountDeactivatedIsBannedButOther403IsNot(t *testing.T) {
 	}
 }
 
+func TestIdentityVerificationIsBanned(t *testing.T) {
+	account := Account{Status: "正常", Quota: 5}
+	err := errors.New("当前授权流程返回身份验证步骤（/verify-your-identity），账号标记为封号")
+	if !isIdentityVerificationError(err) {
+		t.Fatal("identity verification must be recognized")
+	}
+	applyAccountFailureState(&account, err, "2026-11-07T00:00:00Z")
+	if account.Status != "封号" || account.Quota != 0 {
+		t.Fatalf("identity verification state: %+v", account)
+	}
+}
+
 func TestBannedAccountIsNotSelectedFromPool(t *testing.T) {
 	cfg := Config{ImageAccountConcurrency: 1}
 	accounts := []Account{

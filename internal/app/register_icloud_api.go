@@ -132,6 +132,8 @@ func (p *iCloudAPIRegisterProvider) MarkFailed(mailbox *registerMailbox, reason 
 	}
 }
 
+var errICloudNoCodeAtDeadline = errors.New("等待邮箱验证码超时")
+
 func (p *iCloudAPIRegisterProvider) WaitForCode(ctx context.Context, mailbox *registerMailbox) (string, error) {
 	if mailbox == nil || strings.TrimSpace(mailbox.Address) == "" {
 		return "", errors.New("iCloud Privacy Mail 缺少邮箱地址")
@@ -195,6 +197,9 @@ func (p *iCloudAPIRegisterProvider) WaitForCode(ctx context.Context, mailbox *re
 		cause := error(context.DeadlineExceeded)
 		if ctx.Err() != nil {
 			cause = ctx.Err()
+		}
+		if errors.Is(cause, context.DeadlineExceeded) && requests > 0 && emptyResponses == requests {
+			return "", fmt.Errorf("%w（取码请求%d次，无新验证码%d次，最近结果：no_code）: %w", errICloudNoCodeAtDeadline, requests, emptyResponses, cause)
 		}
 		return "", fmt.Errorf("iCloud Privacy Mail 等待验证码未完成（取码请求%d次，无新验证码%d次，最近结果：%s）: %w", requests, emptyResponses, lastResult, cause)
 	}

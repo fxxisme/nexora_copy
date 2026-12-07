@@ -46,7 +46,12 @@ type ChatUpload = {
   id: string;
   name: string;
   dataUrl: string;
+  type: string;
 };
+
+function isImageUpload(upload: ChatUpload): boolean {
+  return upload.type.startsWith("image/") || upload.dataUrl.startsWith("data:image/") || /\.(png|jpe?g|webp|gif)$/i.test(upload.name);
+}
 
 const CHAT_ACCOUNT_TYPE_AUTO = "__auto__";
 const CHAT_MODEL_STORAGE_KEY = "chatgpt2api:chat_last_model";
@@ -587,7 +592,7 @@ function ChatPageContent() {
     if (!files?.length) return;
     const readers = Array.from(files).slice(0, 5).map((file) => new Promise<ChatUpload>((resolve, reject) => {
       const reader = new FileReader();
-      reader.onload = () => resolve({ id: createId(), name: file.name, dataUrl: String(reader.result || "") });
+      reader.onload = () => resolve({ id: createId(), name: file.name, dataUrl: String(reader.result || ""), type: file.type });
       reader.onerror = () => reject(new Error(`读取文件失败: ${file.name}`));
       reader.readAsDataURL(file);
     }));
@@ -624,7 +629,7 @@ function ChatPageContent() {
     const currentContent: ChatStreamMessage["content"] = attachedUploads.length > 0
       ? [
           { type: "text", text: requestPrompt },
-          ...attachedUploads.map((item) => isImagePrompt
+          ...attachedUploads.map((item) => isImageUpload(item)
             ? { type: "input_image", image_url: item.dataUrl }
             : { type: "input_file", file_name: item.name, file_data: item.dataUrl }),
         ]
@@ -968,7 +973,7 @@ function ChatPageContent() {
           <input
             ref={fileInputRef}
             type="file"
-            accept="*"
+            accept="image/*,.pdf,.txt,.md,.markdown"
             multiple
             className="hidden"
             onChange={(event) => {
@@ -980,7 +985,11 @@ function ChatPageContent() {
             <div className="flex gap-2 overflow-x-auto px-2 pb-2">
               {uploads.map((upload) => (
                 <div key={upload.id} className="relative size-14 shrink-0 overflow-hidden rounded-md border border-border">
-                  <img src={upload.dataUrl} alt={upload.name} className="size-full object-cover" />
+                  {isImageUpload(upload) ? (
+                    <img src={upload.dataUrl} alt={upload.name} className="size-full object-cover" />
+                  ) : (
+                    <span className="flex size-full items-center justify-center px-1 text-center text-[10px] break-all text-muted-foreground">{upload.name}</span>
+                  )}
                   <button
                     type="button"
                     aria-label={`移除 ${upload.name}`}
@@ -1004,7 +1013,7 @@ function ChatPageContent() {
           />
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
             <div className="flex min-w-0 flex-1 items-center gap-2 overflow-x-auto pb-0.5">
-              <Button variant="outline" size="icon" className="size-9 shrink-0 rounded-lg" title="添加参考图" aria-label="添加参考图" disabled={isStreaming || uploads.length >= 5} onClick={() => fileInputRef.current?.click()}>
+              <Button variant="outline" size="icon" className="size-9 shrink-0 rounded-lg" title="添加附件" aria-label="添加附件" disabled={isStreaming || uploads.length >= 5} onClick={() => fileInputRef.current?.click()}>
                 <Paperclip className="size-4" />
               </Button>
               <Select value={selectedModel} onValueChange={setSelectedModel} disabled={isStreaming}>

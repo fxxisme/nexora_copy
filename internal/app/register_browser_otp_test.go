@@ -38,7 +38,7 @@ func TestBrowserOTPSendRequiresBoundMailboxAndVerificationStep(t *testing.T) {
 }
 
 func TestBrowserOTPResendsOnceAndUsesNewMailBoundary(t *testing.T) {
-	for _, tc := range []string{"immediate", "resend-success", "resend-no-code", "resend-error", "resend-invalid-response", "provider-error", "cancelled"} {
+	for _, tc := range []string{"immediate", "resend-success", "resend-no-code", "resend-error", "resend-rate-limit", "resend-invalid-response", "provider-error", "cancelled"} {
 		t.Run(tc, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
@@ -75,6 +75,9 @@ func TestBrowserOTPResendsOnceAndUsesNewMailBoundary(t *testing.T) {
 				if tc == "resend-error" {
 					return time.Time{}, errors.New("resend button disabled")
 				}
+				if tc == "resend-rate-limit" {
+					return newCutoff, errors.New("验证码发送请求未被接受: HTTP 429 code=rate_limit_exceeded")
+				}
 				if tc == "resend-invalid-response" {
 					return newCutoff, errors.New("resend response did not include page metadata")
 				}
@@ -87,6 +90,9 @@ func TestBrowserOTPResendsOnceAndUsesNewMailBoundary(t *testing.T) {
 			success := tc == "immediate" || tc == "resend-success" || tc == "resend-invalid-response"
 			if success != (err == nil && code != "") {
 				t.Fatalf("unexpected result: %v", err)
+			}
+			if tc == "resend-rate-limit" && (err == nil || !strings.Contains(err.Error(), "页面重发被上游限流")) {
+				t.Fatalf("rate limit should stop immediately: %v", err)
 			}
 		})
 	}

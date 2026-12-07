@@ -115,7 +115,7 @@ func TestImageStorageWebDAVModes(t *testing.T) {
 				t.Fatalf("remote list: %+v", items)
 			}
 			response = httptest.NewRecorder()
-			s.serveThumbnail(response, httptest.NewRequest(http.MethodGet, "/image-thumbnails/"+rel, nil), rel)
+			s.handleThumbnail(response, httptest.NewRequest(http.MethodGet, "/image-thumbnails/"+rel, nil))
 			if response.Code != 200 || response.Body.Len() == 0 {
 				t.Fatalf("remote thumbnail: %d", response.Code)
 			}
@@ -308,8 +308,8 @@ func TestImageStorageR2Lifecycle(t *testing.T) {
 			if !bytes.Equal(objects["images/"+rel], payload) || !entry.R2 || imageURL != "https://cdn.example.test/images/"+rel {
 				t.Fatalf("R2 upload or index failed: %q", imageURL)
 			}
-			if entry.R2ThumbnailKey != "images/thumbnails/"+rel+".jpg" || len(objects[entry.R2ThumbnailKey]) == 0 {
-				t.Fatalf("R2 thumbnail was not stored: %+v", entry)
+			if entry.R2ThumbnailKey != "" || len(objects) != 1 {
+				t.Fatalf("unexpected R2 thumbnail: %+v", entry)
 			}
 			path, _ := s.imagePath(rel)
 			if mode == "r2_both" {
@@ -325,12 +325,12 @@ func TestImageStorageR2Lifecycle(t *testing.T) {
 			if len(items) != 1 || items[0]["storage"] != "r2" {
 				t.Fatalf("R2 list: %+v", items)
 			}
-			if items[0]["thumbnail_url"] != "https://cdn.example.test/"+entry.R2ThumbnailKey {
+			if items[0]["thumbnail_url"] != imageURL {
 				t.Fatalf("R2 thumbnail URL: %v", items[0]["thumbnail_url"])
 			}
 			response := httptest.NewRecorder()
-			s.serveThumbnail(response, httptest.NewRequest(http.MethodGet, "/image-thumbnails/"+rel, nil), rel)
-			if response.Code != 200 || !bytes.Equal(response.Body.Bytes(), objects[entry.R2ThumbnailKey]) {
+			s.handleThumbnail(response, httptest.NewRequest(http.MethodGet, "/image-thumbnails/"+rel, nil))
+			if response.Code != 200 || !bytes.Equal(response.Body.Bytes(), payload) {
 				t.Fatalf("R2 thumbnail read: %d", response.Code)
 			}
 			if err := s.deleteStoredImage(context.Background(), rel); err != nil || len(objects) != 0 || len(s.imageIndex()) != 0 {
@@ -379,7 +379,7 @@ func TestImageStorageR2ConnectionAndSync(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer admin-key")
 	response = httptest.NewRecorder()
 	s.handleImageStorageSync(response, req)
-	if response.Code != 200 || !strings.Contains(response.Body.String(), `"uploaded":1`) || !strings.Contains(response.Body.String(), `"thumbnails_uploaded":1`) || !bytes.Equal(objects["images/"+rel], payload) || len(objects[s.imageIndex()[rel].R2ThumbnailKey]) == 0 {
+	if response.Code != 200 || !strings.Contains(response.Body.String(), `"uploaded":1`) || !strings.Contains(response.Body.String(), `"thumbnails_uploaded":0`) || !bytes.Equal(objects["images/"+rel], payload) || len(objects) != 1 || !s.imageIndex()[rel].R2 {
 		t.Fatalf("R2 history sync: %d %s", response.Code, response.Body.String())
 	}
 }
@@ -399,17 +399,11 @@ func TestImageStorageR2SyncMissingThumbnail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	entry := s.imageIndex()[rel]
-	delete(objects, entry.R2ThumbnailKey)
-	entry.R2ThumbnailKey = ""
-	if err := s.updateImageIndex(rel, &entry); err != nil {
-		t.Fatal(err)
-	}
 	req := httptest.NewRequest(http.MethodPost, "/api/image-storage/sync", strings.NewReader("{}"))
 	req.Header.Set("Authorization", "Bearer admin-key")
 	response := httptest.NewRecorder()
 	s.handleImageStorageSync(response, req)
-	if response.Code != 200 || !strings.Contains(response.Body.String(), `"thumbnails_uploaded":1`) || len(objects[s.imageIndex()[rel].R2ThumbnailKey]) == 0 {
+	if response.Code != 200 || !strings.Contains(response.Body.String(), `"thumbnails_uploaded":0`) || len(objects) != 1 || !s.imageIndex()[rel].R2 {
 		t.Fatalf("R2 thumbnail backfill: %d %s", response.Code, response.Body.String())
 	}
 }

@@ -103,13 +103,11 @@ func (s *Server) handleAccountsRefreshStart(w http.ResponseWriter, r *http.Reque
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	var body struct {
-		AccessTokens []string `json:"access_tokens"`
-	}
-	if !readBody(w, r, &body) {
+	selection, ok := readAccountEmailSelection(w, r, true)
+	if !ok {
 		return
 	}
-	selected, missing := selectAccountsForRefresh(s.store.LoadAccounts(), body.AccessTokens)
+	selected, missing := selectAccountsForRefresh(s.store.LoadAccounts(), selection.Emails)
 	if len(selected) == 0 && missing == 0 {
 		writeErr(w, http.StatusBadRequest, "no accounts to refresh")
 		return
@@ -127,22 +125,27 @@ func (s *Server) handleAccountsRefreshStart(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusAccepted, map[string]any{"progress_id": id, "total": len(selected) + missing})
 }
 
-func selectAccountsForRefresh(accounts []Account, tokens []string) ([]Account, int) {
+func selectAccountsForRefresh(accounts []Account, emails []string) ([]Account, int) {
 	want := map[string]bool{}
-	for _, token := range tokens {
-		if token = strings.TrimSpace(token); token != "" {
-			want[token] = true
+	for _, email := range emails {
+		if email = normalizeAccountEmail(email); email != "" {
+			want[email] = true
 		}
 	}
-	all := len(tokens) == 0
+	all := len(emails) == 0
 	selected := []Account{}
+	seen := map[string]bool{}
 	for _, account := range accounts {
-		if all && isAbnormalAccountStatus(account.Status) {
+		if seen[accountEmailKey(account.Email)] {
 			continue
 		}
-		if all || want[account.AccessToken] {
+		if accountEmailKey(account.Email) == "" || (all && isAbnormalAccountStatus(account.Status)) {
+			continue
+		}
+		if all || want[accountEmailKey(account.Email)] {
 			selected = append(selected, account)
-			delete(want, account.AccessToken)
+			seen[accountEmailKey(account.Email)] = true
+			delete(want, accountEmailKey(account.Email))
 		}
 	}
 	return selected, len(want)
@@ -150,7 +153,7 @@ func selectAccountsForRefresh(accounts []Account, tokens []string) ([]Account, i
 
 func (s *Server) runAccountRefreshJob(ctx context.Context, id string, accounts []Account) {
 	defer s.accountRefreshJobs.finish(id)
-	runAccountRefreshBatchReport(ctx, accounts, s.refreshAccountInfo, func(index int, err error) {
+	runAccountRefreshBatchReport(ctx, accounts, s.refreshAccountByEmail, func(index int, err error) {
 		if err == nil {
 			s.accountRefreshJobs.record(id, nil)
 			return

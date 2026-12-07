@@ -17,15 +17,13 @@ func (s *Server) handleAccountMFALogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	var body struct {
-		AccessToken string `json:"access_token"`
-	}
-	if !readBody(w, r, &body) {
+	email, ok := readAccountEmail(w, r)
+	if !ok {
 		return
 	}
 	var account *Account
 	for _, item := range s.store.LoadAccounts() {
-		if item.AccessToken == strings.TrimSpace(body.AccessToken) {
+		if accountEmailKey(item.Email) == email {
 			account = &item
 			break
 		}
@@ -69,10 +67,26 @@ func (s *Server) reLoginAccountWithPassword(ctx context.Context, old Account) (A
 }
 
 func (s *Server) newAccountLoginSession(proxy string, timeout int) (*registerSession, error) {
+	var session *registerSession
+	var err error
 	if s.accountLoginSessionFactory != nil {
-		return s.accountLoginSessionFactory(proxy, timeout)
+		session, err = s.accountLoginSessionFactory(proxy, timeout)
+	} else {
+		session, err = s.register.newRegisterTaskSession(proxy, timeout, s.ensureCurlImpersonateBinary)
 	}
-	return newRegisterSession(proxy, timeout, s.ensureCurlImpersonateBinary)
+	if err == nil {
+		s.register.bindRegisterNetworkRetry(session)
+		if session != nil && session.networkRetryProxy != nil {
+			prepare := session.networkRetryProxy
+			session.networkRetryProxy = func(ctx context.Context) error {
+				if _, repairing := ctx.Value(accountRepairProxyKey{}).(accountRepairProxy); !repairing {
+					return nil
+				}
+				return prepare(ctx)
+			}
+		}
+	}
+	return session, err
 }
 
 func (s *Server) reLoginAccountWithPasswordSecret(ctx context.Context, old Account, mfaSecret string) (Account, error) {
@@ -80,6 +94,10 @@ func (s *Server) reLoginAccountWithPasswordSecret(ctx context.Context, old Accou
 	password := ptrString(old.Password)
 	if email == "" || password == "" {
 		return Account{}, errors.New("账号缺少邮箱或密码")
+	}
+	mfaSecret = firstNonEmpty(strings.TrimSpace(mfaSecret), strings.TrimSpace(ptrString(old.MFASecret)))
+	if mfaSecret == "" && s.register != nil {
+		mfaSecret, _ = s.register.pendingMFAForEmail(email)
 	}
 	route, err := s.accountLoginProxyRoute(ctx, old)
 	if err != nil {
@@ -105,6 +123,11 @@ func (s *Server) reLoginAccountWithPasswordSecret(ctx context.Context, old Accou
 		cfg := s.register.snapshot()
 		profile = &registerProfileConfig{Name: cfg.ProfileName, Birthdate: cfg.ProfileBirthdate}
 	}
+	if supplementing, _ := ctx.Value(accountMFARetryKey{}).(bool); supplementing {
+		// This account has already registered. An MFA authorization retry must
+		// never submit another signup/profile request.
+		profile = nil
+	}
 	tokens, err := session.loginWithPasswordContinuation(ctx, email, password, mfaSecret, profile, func(ctx context.Context, codeNotBefore time.Time) (string, error) {
 		if !s.canReadAccountEmailCode(old) {
 			return "", errors.New("账号没有可用的邮箱验证码读取方式，请检查原邮箱 provider 配置")
@@ -122,6 +145,10 @@ func (s *Server) reLoginAccountWithPasswordSecret(ctx context.Context, old Accou
 	idToken := strings.TrimSpace(strAny(tokens["id_token"], ""))
 	now := nowISO()
 	next := old
+	if session.loginMFAConfirmed {
+		next.MFASecret = &session.loginMFASecret
+		next.MFAStatus = "enabled"
+	}
 	if session.passwordConfirmed {
 		next.PasswordStatus = "confirmed"
 	} else {
@@ -131,7 +158,7 @@ func (s *Server) reLoginAccountWithPasswordSecret(ctx context.Context, old Accou
 	}
 	next.AccessToken = accessToken
 	next.Status = "正常"
-	if _, repairing := ctx.Value(accountRepairProxyKey{}).(accountRepairProxy); repairing && next.PasswordStatus != "confirmed" {
+	if _, repairing := ctx.Value(accountRepairProxyKey{}).(accountRepairProxy); repairing && next.PasswordStatus != "confirmed" && !next.RegistrationCompleted {
 		next.Status = "异常"
 	}
 	next.SourceType = firstNonEmpty(strings.TrimSpace(next.SourceType), "password")
@@ -475,7 +502,7 @@ func (s *Server) persistReLoginAccount(oldToken string, next Account) error {
 			}
 			current.AccessToken = next.AccessToken
 			current.Status = next.Status
-			if next.Status == "正常" && (current.MFAStatus == "pending" || current.MFAStatus == "failed") {
+			if next.Status == "正常" && (current.MFAStatus == "pending" || current.MFAStatus == "failed") && !current.RegistrationCompleted {
 				current.Status = "异常"
 			}
 			current.SourceType = next.SourceType

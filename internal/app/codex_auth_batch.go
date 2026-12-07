@@ -12,8 +12,8 @@ import (
 	"time"
 )
 
-// CodexAuthCredential is deliberately independent from Account. It is used
-// for one-shot OAuth acquisition and is not persisted in the account pool.
+// CodexAuthCredential is deliberately independent from Account. Successful
+// results stay in memory for download or explicit addition to the pool.
 type CodexAuthCredential struct {
 	Email     string `json:"email"`
 	Password  string `json:"password"`
@@ -33,6 +33,8 @@ type codexAuthExport struct {
 	AuthMode         string            `json:"auth_mode"`
 	Name             string            `json:"name,omitempty"`
 	Email            string            `json:"email,omitempty"`
+	Password         string            `json:"password,omitempty"`
+	MFASecret        string            `json:"mfa_secret,omitempty"`
 	PlanType         string            `json:"plan_type,omitempty"`
 	ChatGPTAccountID string            `json:"chatgpt_account_id,omitempty"`
 	ChatGPTUserID    string            `json:"chatgpt_user_id,omitempty"`
@@ -41,12 +43,13 @@ type codexAuthExport struct {
 }
 
 type codexAuthBatchItem struct {
-	Index  int              `json:"index"`
-	Email  string           `json:"email"`
-	Name   string           `json:"name,omitempty"`
-	Status string           `json:"status"`
-	Error  string           `json:"error,omitempty"`
-	Export *codexAuthExport `json:"-"`
+	Index      int                  `json:"index"`
+	Email      string               `json:"email"`
+	Name       string               `json:"name,omitempty"`
+	Status     string               `json:"status"`
+	Error      string               `json:"error,omitempty"`
+	Export     *codexAuthExport     `json:"-"`
+	Credential *CodexAuthCredential `json:"-"`
 }
 
 type codexAuthBatchProgress struct {
@@ -127,6 +130,7 @@ func (j *codexAuthBatchJobs) get(id string) (codexAuthBatchProgress, bool) {
 	copy.Items = append([]codexAuthBatchItem(nil), p.Items...)
 	for i := range copy.Items {
 		copy.Items[i].Export = nil
+		copy.Items[i].Credential = nil
 	}
 	return copy, true
 }
@@ -220,11 +224,21 @@ func (s *Server) handleCodexAuthBatchExport(w http.ResponseWriter, r *http.Reque
 	}
 	accounts := make([]codexAuthExport, 0, p.Succeeded)
 	for _, item := range p.Items {
-		if item.Export != nil {
-			accounts = append(accounts, *item.Export)
+		if item.Status == "success" && item.Export != nil {
+			account := *item.Export
+			if item.Credential != nil {
+				account.Password = item.Credential.Password
+				account.MFASecret = item.Credential.MFASecret
+			}
+			accounts = append(accounts, account)
 		}
 	}
-	w.Header().Set("Content-Disposition", `attachment; filename="codex-sub2api.json"`)
+	fileName := fmt.Sprintf("codex-sub2api-%d.json", time.Now().UnixMilli())
+	if p.Mode == string(authBatchModeWeb) {
+		fileName = "web-sub2api.json"
+	}
+	w.Header().Set("Content-Disposition", `attachment; filename="`+fileName+`"`)
+	w.Header().Set("Cache-Control", "no-store")
 	// Sub2API's Codex session importer accepts a JSON array as its content.
 	writeJSON(w, http.StatusOK, accounts)
 }
@@ -233,7 +247,7 @@ func (j *codexAuthBatchJobs) getRaw(id string) (codexAuthBatchProgress, bool) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	p := j.items[id]
-	if p == nil {
+	if p == nil || (p.Done && time.Since(p.updatedAt) >= 30*time.Minute) {
 		return codexAuthBatchProgress{}, false
 	}
 	copy := *p
@@ -255,6 +269,7 @@ func (s *Server) runCodexAuthBatch(ctx context.Context, id string, accounts []Co
 				if err == nil {
 					result.Status = "success"
 					result.Export = &export
+					result.Credential = &item
 				} else {
 					result.Error = redactCodexAuthError(err, item)
 				}
@@ -339,6 +354,8 @@ func (s *Server) loginStandaloneCodex(ctx context.Context, item CodexAuthCredent
 
 func codexTokenMetadata(accessToken, idToken string) map[string]string {
 	out := map[string]string{}
+	// The ID token identifies the authorized workspace. Prefer its account
+	// and plan claims while retaining the access token's expiry for callers.
 	for _, token := range []string{idToken, accessToken} {
 		parts := strings.Split(token, ".")
 		if len(parts) < 2 {
@@ -358,10 +375,14 @@ func codexTokenMetadata(accessToken, idToken string) map[string]string {
 		if out["chatgpt_user_id"] == "" {
 			out["chatgpt_user_id"] = strAny(claims["sub"], "")
 		}
-		if exp := intAny(claims["exp"], 0); exp > 0 && out["expires_at"] == "" {
+		if exp := intAny(claims["exp"], 0); exp > 0 && (out["expires_at"] == "" || token == accessToken) {
 			out["expires_at"] = time.Unix(int64(exp), 0).UTC().Format(time.RFC3339)
 		}
 		if auth, ok := claims["https://api.openai.com/auth"].(map[string]any); ok {
+			accountID := strings.TrimSpace(strAny(auth["chatgpt_account_id"], ""))
+			if selected := out["chatgpt_account_id"]; selected != "" && accountID != "" && selected != accountID {
+				continue
+			}
 			for dst, src := range map[string]string{"chatgpt_account_id": "chatgpt_account_id", "chatgpt_user_id": "chatgpt_user_id", "plan_type": "chatgpt_plan_type"} {
 				if out[dst] == "" {
 					out[dst] = strAny(auth[src], "")

@@ -48,33 +48,48 @@ var (
 )
 
 type registerSession struct {
-	client                    *stdhttp.Client
-	curl                      upstreamHTTPDoer
-	proxyRoute                proxyRoute
-	userAgent                 string
-	acceptLanguage            string
-	secCHUA                   string
-	secCHUAArch               string
-	secCHUAPlatform           string
-	secCHUAPlatformVer        string
-	accessFlowID              string
-	sentinelSOToken           string
-	browser                   string
-	lastAuthorizeLanding      string
-	registerOTPURL            string
-	lastAuthorizeDebug        registerFlowDebug
-	lastValidateOTPDebug      registerFlowDebug
-	lastCreateDebug           registerFlowDebug
-	passwordConfirmed         bool
-	passwordLoginRejected     bool
-	allowPasswordlessFallback bool
-	loginMFASecret            string
-	onPasswordAccepted        func() error
-	oauthClientID             string
+	client                         *stdhttp.Client
+	curl                           upstreamHTTPDoer
+	proxyRoute                     proxyRoute
+	proxyURL                       string
+	systemProxyURL                 string
+	proxyRelay                     *proxyChainRelay
+	browserAuthProxy               *browserAuthProxyRelay
+	ownsProxyLease                 bool
+	rotateProxy                    func(context.Context) error
+	proxyRotationsRemaining        int
+	networkRetryProxy              func(context.Context) error
+	networkProxyRotationsRemaining int
+	networkRetryProgress           func(string)
+	userAgent                      string
+	acceptLanguage                 string
+	secCHUA                        string
+	secCHUAArch                    string
+	secCHUAPlatform                string
+	secCHUAPlatformVer             string
+	accessFlowID                   string
+	documentNavigationID           string
+	sentinelSOToken                string
+	browser                        string
+	lastAuthorizeLanding           string
+	registerOTPURL                 string
+	lastAuthorizeDebug             registerFlowDebug
+	lastValidateOTPDebug           registerFlowDebug
+	lastCreateDebug                registerFlowDebug
+	passwordConfirmed              bool
+	passwordLoginRejected          bool
+	allowPasswordlessFallback      bool
+	loginMFASecret                 string
+	loginMFAConfirmed              bool
+	onPasswordAccepted             func() error
+	oauthClientID                  string
+	oauthWorkspaceID               string
 }
 
 type registerAuthRetryKey struct{}
 type registerCallbackRetryKey struct{}
+
+var errRegisterMFASecretMissing = errors.New("重新授权需要 2FA，账号未保存密钥；请补录原 2FA 密钥后重试")
 
 func resetRegisterAuthSession(s *registerSession) error {
 	if s == nil || s.client == nil {
@@ -86,6 +101,7 @@ func resetRegisterAuthSession(s *registerSession) error {
 	}
 	s.client.Jar = jar
 	s.accessFlowID = uuid4()
+	s.documentNavigationID = uuid4()
 	s.lastAuthorizeLanding = ""
 	s.registerOTPURL = ""
 	s.lastAuthorizeDebug = registerFlowDebug{}
@@ -93,6 +109,7 @@ func resetRegisterAuthSession(s *registerSession) error {
 	s.lastCreateDebug = registerFlowDebug{}
 	s.passwordConfirmed = false
 	s.passwordLoginRejected = false
+	s.oauthWorkspaceID = ""
 	return nil
 }
 
@@ -165,6 +182,14 @@ type registerProvider interface {
 }
 
 func newRegisterSession(proxy string, timeout int, binGetter func() (string, error)) (*registerSession, error) {
+	proxy = strings.TrimSpace(proxy)
+	if proxy != "" {
+		normalized, err := normalizeProxyURL(proxy)
+		if err != nil {
+			return nil, err
+		}
+		proxy = normalized
+	}
 	jar, err := cookiejar.New(nil)
 	if err != nil {
 		return nil, err
@@ -190,17 +215,19 @@ func newRegisterSession(proxy string, timeout int, binGetter func() (string, err
 		}
 	}
 	return &registerSession{
-		client:             client,
-		curl:               curl,
-		userAgent:          fp.userAgent,
-		acceptLanguage:     fp.acceptLanguage,
-		secCHUA:            fp.secCHUA,
-		secCHUAArch:        fp.secCHUAArch,
-		secCHUAPlatform:    fp.secCHUAPlatform,
-		secCHUAPlatformVer: fp.secCHUAPlatformVer,
-		accessFlowID:       uuid4(),
-		sentinelSOToken:    strings.TrimSpace(os.Getenv("CHATGPT2API_REGISTER_SENTINEL_SO_TOKEN")),
-		browser:            fp.browser,
+		client:               client,
+		curl:                 curl,
+		proxyURL:             proxy,
+		userAgent:            fp.userAgent,
+		acceptLanguage:       fp.acceptLanguage,
+		secCHUA:              fp.secCHUA,
+		secCHUAArch:          fp.secCHUAArch,
+		secCHUAPlatform:      fp.secCHUAPlatform,
+		secCHUAPlatformVer:   fp.secCHUAPlatformVer,
+		accessFlowID:         uuid4(),
+		documentNavigationID: uuid4(),
+		sentinelSOToken:      strings.TrimSpace(os.Getenv("CHATGPT2API_REGISTER_SENTINEL_SO_TOKEN")),
+		browser:              fp.browser,
 	}, nil
 }
 
@@ -219,6 +246,12 @@ func newProxyHTTPTransport(rawProxy string) (*stdhttp.Transport, error) {
 	}
 	if proxyURL.Scheme != "socks5" && proxyURL.Scheme != "socks5h" {
 		transport.Proxy = stdhttp.ProxyURL(proxyURL)
+		transport.OnProxyConnectResponse = func(_ context.Context, _ *url.URL, _ *stdhttp.Request, resp *stdhttp.Response) error {
+			if resp.StatusCode != stdhttp.StatusOK {
+				return proxyTunnelRejection(resp.StatusCode, nil)
+			}
+			return nil
+		}
 		return transport, nil
 	}
 	var auth *proxy.Auth
@@ -378,7 +411,24 @@ func (s *registerSession) setRegisterClientHintHeaders(headers stdhttp.Header) {
 func (s *registerSession) close() {
 	if s != nil && s.client != nil {
 		s.client.CloseIdleConnections()
+		s.browserAuthProxy.close()
+		s.proxyRelay.close()
+		if s.ownsProxyLease {
+			s.proxyRoute.release()
+		}
 	}
+}
+
+func (s *registerSession) diagnoseProxyError(err error) error {
+	if err != nil && s.proxyRelay != nil {
+		if cause := s.proxyRelay.connectionError(); cause != nil {
+			return &proxyTransportError{
+				message: "系统代理到住宅网关连接失败：" + cause.Error(),
+				cause:   errors.Join(err, cause),
+			}
+		}
+	}
+	return diagnoseProxyTransportError(err, s.proxyURL)
 }
 
 func (s *registerSession) do(ctx context.Context, method, rawURL string, headers map[string]string, body any) (*stdhttp.Response, error) {
@@ -396,19 +446,52 @@ func (s *registerSession) do(ctx context.Context, method, rawURL string, headers
 }
 
 func (s *registerSession) doBytes(ctx context.Context, method, rawURL string, headers map[string]string, bodyBytes []byte, stdBody io.Reader) (*stdhttp.Response, error) {
+	return s.requestWithNetworkRetry(ctx, method, rawURL, stdBody == nil || len(bodyBytes) > 0, func() (*stdhttp.Response, error) {
+		return s.requestWithProxyRotation(ctx, rawURL, func() (*stdhttp.Response, error) {
+			rdr := stdBody
+			if len(bodyBytes) > 0 {
+				rdr = bytes.NewReader(bodyBytes)
+			}
+			return s.doBytesOnce(ctx, method, rawURL, headers, bodyBytes, rdr)
+		})
+	})
+}
+
+func (s *registerSession) doBytesOnce(ctx context.Context, method, rawURL string, headers map[string]string, bodyBytes []byte, stdBody io.Reader) (*stdhttp.Response, error) {
+	if err := s.ensureRegisterProxyLease(ctx); err != nil {
+		return nil, err
+	}
 	if s.curl != nil {
 		resp, err := s.doCurl(ctx, method, rawURL, headers, bodyBytes)
 		if err == nil {
 			return resp, nil
 		}
+		err = s.diagnoseProxyError(err)
+		var proxyErr *proxyTransportError
+		if errors.As(err, &proxyErr) || ctx.Err() != nil {
+			return nil, err
+		}
+		classified := registerCurlFailedBeforeWrite(err)
+		var notSent *registerRequestNotSentError
+		if errors.As(classified, &notSent) {
+			return nil, classified
+		}
 		if shouldDisableRegisterCurlImpersonate(err) {
 			s.curl = nil
+			var startup *curlStartupError
+			text := strings.ToLower(err.Error())
+			if !errors.As(err, &startup) && !strings.Contains(text, "libidn2") && !strings.Contains(text, "error while loading shared libraries") {
+				return nil, err
+			}
+		} else {
+			return nil, err
 		}
 	}
 	if stdBody == nil && len(bodyBytes) > 0 {
 		stdBody = bytes.NewReader(bodyBytes)
 	}
-	req, err := stdhttp.NewRequestWithContext(ctx, method, rawURL, stdBody)
+	requestCtx, written := registerRequestWriteTrace(ctx)
+	req, err := stdhttp.NewRequestWithContext(requestCtx, method, rawURL, stdBody)
 	if err != nil {
 		return nil, err
 	}
@@ -433,7 +516,7 @@ func (s *registerSession) doBytes(ctx context.Context, method, rawURL string, he
 	removeRegisterInternalHeaders(req.Header)
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, s.diagnoseProxyError(registerDialFailedBeforeWrite(err, written.Load()))
 	}
 	finalRequest := resp.Request
 	if finalRequest == nil {
@@ -450,6 +533,17 @@ func (s *registerSession) doBytes(ctx context.Context, method, rawURL string, he
 }
 
 func (s *registerSession) doNoRedirect(ctx context.Context, method, rawURL string, headers map[string]string, body any) (*stdhttp.Response, error) {
+	return s.requestWithNetworkRetry(ctx, method, rawURL, true, func() (*stdhttp.Response, error) {
+		return s.requestWithProxyRotation(ctx, rawURL, func() (*stdhttp.Response, error) {
+			return s.doNoRedirectOnce(ctx, method, rawURL, headers, body)
+		})
+	})
+}
+
+func (s *registerSession) doNoRedirectOnce(ctx context.Context, method, rawURL string, headers map[string]string, body any) (*stdhttp.Response, error) {
+	if err := s.ensureRegisterProxyLease(ctx); err != nil {
+		return nil, err
+	}
 	var rdr io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -458,7 +552,8 @@ func (s *registerSession) doNoRedirect(ctx context.Context, method, rawURL strin
 		}
 		rdr = bytes.NewReader(b)
 	}
-	req, err := stdhttp.NewRequestWithContext(ctx, method, rawURL, rdr)
+	requestCtx, written := registerRequestWriteTrace(ctx)
+	req, err := stdhttp.NewRequestWithContext(requestCtx, method, rawURL, rdr)
 	if err != nil {
 		return nil, err
 	}
@@ -486,7 +581,7 @@ func (s *registerSession) doNoRedirect(ctx context.Context, method, rawURL strin
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, s.diagnoseProxyError(registerDialFailedBeforeWrite(err, written.Load()))
 	}
 	finalRequest := resp.Request
 	if finalRequest == nil {
@@ -815,10 +910,16 @@ func shouldDisableRegisterCurlImpersonate(err error) bool {
 	if err == nil {
 		return false
 	}
+	var startup *curlStartupError
+	if errors.As(err, &startup) {
+		return true
+	}
 	text := strings.ToLower(err.Error())
 	return strings.Contains(text, "abort trap") ||
 		strings.Contains(text, "libidn2") ||
-		strings.Contains(text, "curl-impersonate failed")
+		strings.Contains(text, "error while loading shared libraries") ||
+		strings.Contains(text, "executable file not found") ||
+		strings.Contains(text, "exec format error")
 }
 
 func isRegisterCloudflareChallenge(status int, lowerBody string) bool {
@@ -1069,7 +1170,8 @@ func (s *registerSession) platformAuthorizeWithHint(ctx context.Context, deviceI
 func (s *registerSession) platformAuthorizeRetry(ctx context.Context, deviceID, email, screenHint string, includeLoginHint bool) (string, error) {
 	for attempt := 0; attempt < 2; attempt++ {
 		verifier, err := s.platformAuthorizeOnce(ctx, deviceID, email, screenHint, includeLoginHint)
-		if err == nil || attempt == 1 || (!errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF)) {
+		var exhausted *accountNetworkRetryExhaustedError
+		if err == nil || errors.As(err, &exhausted) || attempt == 1 || (!errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF)) {
 			return verifier, err
 		}
 		s.client.CloseIdleConnections()
@@ -1091,16 +1193,14 @@ func (s *registerSession) platformAuthorizeOnce(ctx context.Context, deviceID, e
 	if err != nil {
 		return "", err
 	}
+	s.oauthWorkspaceID = ""
 	if u, err := url.Parse(registerAuthBase); err == nil {
 		s.client.Jar.SetCookies(u, []*stdhttp.Cookie{{Name: "oai-did", Value: deviceID, Path: "/"}})
 	}
 	params := url.Values{}
-	params.Set("issuer", registerAuthBase)
-	clientID := "app_2SKx67EdpoN0G6j64rFvigXD"
-	redirectURI := registerPlatformURL + "/auth/callback"
-	params.Set("client_id", clientID)
-	params.Set("audience", "https://api.openai.com/v1")
-	params.Set("redirect_uri", redirectURI)
+	oauth := s.oauthConfig()
+	params.Set("client_id", oauth.clientID)
+	params.Set("redirect_uri", oauth.redirectURI)
 	params.Set("device_id", deviceID)
 	params.Set("screen_hint", firstNonEmpty(strings.TrimSpace(screenHint), "signup"))
 	params.Set("max_age", "0")
@@ -1114,19 +1214,27 @@ func (s *registerSession) platformAuthorizeOnce(ctx context.Context, deviceID, e
 	params.Set("nonce", randomURLToken(32))
 	params.Set("code_challenge", codeChallenge)
 	params.Set("code_challenge_method", "S256")
-	params.Set("auth0Client", registerAuth0Client)
-	targetURL := registerAuthBase + "/api/accounts/authorize?" + params.Encode()
+	if oauth.clientID == codexOAuthClientID {
+		params.Set("id_token_add_organizations", "true")
+		params.Set("codex_cli_simplified_flow", "true")
+		params.Set("originator", "codex_cli_rs")
+	} else {
+		params.Set("issuer", registerAuthBase)
+		params.Set("audience", "https://api.openai.com/v1")
+		params.Set("auth0Client", registerAuth0Client)
+	}
+	targetURL := oauth.authorizeURL + "?" + params.Encode()
 	s.lastAuthorizeDebug = registerFlowDebug{
-		ClientID:            clientID,
-		RedirectURI:         redirectURI,
+		ClientID:            oauth.clientID,
+		RedirectURI:         oauth.redirectURI,
 		ScreenHint:          params.Get("screen_hint"),
-		Referer:             registerPlatformURL + "/",
+		Referer:             oauth.referer,
 		AccessFlowIDPresent: strings.TrimSpace(s.accessFlowID) != "",
 	}
 	text, resp, err := s.requestTextFollowRedirect(ctx, stdhttp.MethodGet, targetURL, map[string]string{
 		"Accept":                      "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
 		"DNT":                         "1",
-		"Referer":                     registerPlatformURL + "/",
+		"Referer":                     oauth.referer,
 		"Sec-GPC":                     "1",
 		"Sec-CH-UA-Arch":              s.registerSecCHUAArch(),
 		"Sec-CH-UA-Bitness":           `"64"`,
@@ -1193,6 +1301,11 @@ func (s *registerSession) loginWithPasswordContinuation(ctx context.Context, ema
 	s.passwordLoginRejected = false
 	email = strings.TrimSpace(email)
 	password = strings.TrimSpace(password)
+	mfaSecret = strings.TrimSpace(mfaSecret)
+	if mfaSecret != s.loginMFASecret {
+		s.loginMFAConfirmed = false
+	}
+	s.loginMFASecret = mfaSecret
 	if email == "" || password == "" {
 		return nil, errors.New("email and password are required")
 	}
@@ -1242,17 +1355,30 @@ func (s *registerSession) loginWithPasswordContinuation(ctx context.Context, ema
 		return nil, fmt.Errorf("授权未进入密码登录步骤: %s", s.lastAuthorizeLanding)
 	}
 	if page, ok := payload["page"].(map[string]any); ok && strAny(page["type"], "") == "mfa_challenge" {
-		if strings.TrimSpace(mfaSecret) == "" {
-			return nil, errors.New("重新授权需要 2FA，账号未保存密钥")
+		if mfaSecret == "" {
+			return nil, errRegisterMFASecretMissing
 		}
 		reportAccountRepairProgress(ctx, "验证已保存的 2FA")
 		payload, err = s.verifyPasswordLoginMFA(ctx, deviceID, payload, mfaSecret)
 		if err != nil {
 			return nil, err
 		}
+		s.loginMFAConfirmed = true
 	}
-	continueURL := strings.TrimSpace(strAny(payload["continue_url"], strAny(payload["url"], "")))
-	code := parseContinueCode(continueURL)
+	payload, err = s.completeCodexWorkspaceSelection(ctx, deviceID, payload)
+	if err != nil {
+		return nil, err
+	}
+	continueURL, code := oauthContinueURLFromPayload(payload)
+	if code == "" {
+		resolvedURL, resolveErr := s.resolveOAuthContinueURL(ctx, continueURL)
+		if resolveErr != nil {
+			return nil, resolveErr
+		}
+		if resolvedURL != "" {
+			continueURL, code = oauthContinueURLFromPayload(map[string]any{"continue_url": resolvedURL})
+		}
+	}
 	if code == "" {
 		if page, ok := payload["page"].(map[string]any); ok && strings.TrimSpace(strAny(page["type"], "")) == "email_otp_verification" {
 			if len(emailCode) == 0 || emailCode[0] == nil {
@@ -1262,6 +1388,7 @@ func (s *registerSession) loginWithPasswordContinuation(ctx context.Context, ema
 			if err := s.sendOTP(ctx, deviceID); err != nil {
 				return nil, fmt.Errorf("发送邮箱验证码失败: %w", err)
 			}
+			reportAccountRepairProgress(ctx, "邮箱验证码发送请求已接受，等待邮件到达")
 			reportAccountRepairProgress(ctx, "等待邮箱验证码")
 			otp, err := emailCode[0](ctx, codeNotBefore)
 			if err != nil {
@@ -1283,9 +1410,21 @@ func (s *registerSession) loginWithPasswordContinuation(ctx context.Context, ema
 				}
 				return nil, fmt.Errorf("校验邮箱验证码失败: %w", err)
 			}
-			code = parseContinueCode(continueURL)
+			continueURL, code = oauthContinueURLFromPayload(map[string]any{"continue_url": continueURL})
 		} else if profile == nil || !isRegisterProfileURL(continueURL) {
-			return nil, errors.New("password verify response missing oauth code")
+			if ctx.Value(registerCallbackRetryKey{}) == nil {
+				// A successful password verification can occasionally return a
+				// response without the OAuth callback. Treat that as a stale or
+				// incomplete authorization session and retry once with fresh cookies
+				// before reporting a password-flow failure.
+				reportAccountRepairProgress(ctx, "密码验证未返回 callback，清理会话后重新授权（最多一次）")
+				if resetErr := resetRegisterAuthSession(s); resetErr != nil {
+					return nil, resetErr
+				}
+				retryCtx := context.WithValue(ctx, registerCallbackRetryKey{}, true)
+				return s.loginWithPasswordContinuation(retryCtx, email, password, mfaSecret, profile, emailCode...)
+			}
+			return nil, fmt.Errorf("password verify response missing oauth code (page=%s callback_url_present=%t)", registerPayloadPageType(payload), continueURL != "")
 		}
 	}
 	if code == "" && profile != nil && isRegisterProfileURL(continueURL) {
@@ -1297,7 +1436,7 @@ func (s *registerSession) loginWithPasswordContinuation(ctx context.Context, ema
 		if err != nil {
 			return nil, fmt.Errorf("接续创建账号资料失败: %w", err)
 		}
-		code = parseContinueCode(continueURL)
+		continueURL, code = oauthContinueURLFromPayload(map[string]any{"continue_url": continueURL})
 	}
 	if code == "" {
 		if profile != nil && ctx.Value(registerCallbackRetryKey{}) == nil {
@@ -1316,6 +1455,46 @@ func (s *registerSession) loginWithPasswordContinuation(ctx context.Context, ema
 	}
 	reportAccountRepairProgress(ctx, "获取登录令牌")
 	return s.exchangeTokens(ctx, codeVerifier, code)
+}
+
+// The MFA endpoint can return a ChatGPT session-manifest handoff instead of
+// the final OAuth callback. A browser follows this URL once; the 303 Location
+// contains the authorization code used by the OAuth token exchange.
+func (s *registerSession) resolveOAuthContinueURL(ctx context.Context, rawURL string) (string, error) {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return "", nil
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || !strings.EqualFold(u.Host, "chatgpt.com") || strings.TrimRight(u.Path, "/") != "/api/auth/session-manifest-sync" {
+		return "", nil
+	}
+	reportAccountRepairProgress(ctx, "解析 OAuth session manifest callback")
+	resp, err := s.doNoRedirect(ctx, stdhttp.MethodGet, rawURL, map[string]string{
+		"Accept":         "application/json, text/plain, */*",
+		"Referer":        "https://chatgpt.com/",
+		"Origin":         "https://chatgpt.com",
+		"Sec-Fetch-Dest": "empty",
+		"Sec-Fetch-Mode": "cors",
+		"Sec-Fetch-Site": "same-origin",
+	}, nil)
+	if err != nil {
+		return "", fmt.Errorf("获取 OAuth session manifest 失败: %w", err)
+	}
+	defer resp.Body.Close()
+	io.Copy(io.Discard, resp.Body)
+	if resp.StatusCode < 300 || resp.StatusCode >= 400 {
+		return "", fmt.Errorf("OAuth session manifest 未返回 callback: status=%d", resp.StatusCode)
+	}
+	location := strings.TrimSpace(resp.Header.Get("Location"))
+	if location == "" {
+		return "", errors.New("OAuth session manifest 响应缺少 Location")
+	}
+	resolved, err := resolveRedirectURL(rawURL, location)
+	if err != nil {
+		return "", fmt.Errorf("解析 OAuth callback 地址失败: %w", err)
+	}
+	return resolved, nil
 }
 
 func (s *registerSession) verifyLoginPassword(ctx context.Context, deviceID, password string) (map[string]any, error) {
@@ -1389,8 +1568,8 @@ func (s *registerSession) verifyPasswordLoginMFA(ctx context.Context, deviceID s
 	if err := json.Unmarshal([]byte(text), &result); err != nil {
 		return nil, fmt.Errorf("解析 2FA 验证响应: %w", err)
 	}
-	if result["continue_url"] == nil {
-		return nil, errors.New("2FA 验证响应缺少继续授权地址")
+	if continueURL, _ := oauthContinueURLFromPayload(result); continueURL == "" {
+		return nil, fmt.Errorf("2FA 验证响应缺少继续授权地址 (page=%s)", registerPayloadPageType(result))
 	}
 	return result, nil
 }
@@ -1607,6 +1786,9 @@ func (s *registerSession) registerCommonJSONHeaders(deviceID, referer string) ma
 	if strings.TrimSpace(s.accessFlowID) != "" {
 		headers["X-Access-Flow-Invocation-Id"] = strings.TrimSpace(s.accessFlowID)
 	}
+	if strings.TrimSpace(s.documentNavigationID) != "" {
+		headers["X-OpenAI-Document-Navigation-Id"] = strings.TrimSpace(s.documentNavigationID)
+	}
 	if strings.TrimSpace(s.sentinelSOToken) != "" {
 		headers["OpenAI-Sentinel-SO-Token"] = strings.TrimSpace(s.sentinelSOToken)
 	}
@@ -1676,7 +1858,11 @@ func (s *registerSession) visitAuthPage(ctx context.Context, rawURL, referer str
 }
 
 func (s *registerSession) createAccount(ctx context.Context, deviceID string, profile registerProfileConfig) (string, error) {
-	body := map[string]any{"name": profile.name(), "birthdate": profile.birthdate()}
+	birthdate := profile.birthdate()
+	if _, err := registerProfileAge(birthdate, time.Now().UTC()); err != nil {
+		return "", err
+	}
+	body := map[string]any{"name": profile.name(), "birthdate": birthdate}
 	var lastErr error
 	for attempt := 1; attempt <= 3; attempt++ {
 		sentinel, err := s.createSentinelToken(ctx, deviceID, "oauth_create_account")
@@ -1695,8 +1881,10 @@ func (s *registerSession) createAccount(ctx context.Context, deviceID string, pr
 		text, resp, err := s.requestTextResponse(ctx, stdhttp.MethodPost, registerAuthBase+"/api/accounts/create_account", headers, body, 200, 302)
 		if err != nil {
 			lastErr = err
-			if attempt < 3 && registerShouldRetryCreateAccount(err) {
-				time.Sleep(time.Duration(attempt) * time.Second)
+			if attempt < 3 && ctx.Err() == nil && registerShouldRetryCreateAccount(err) {
+				if !sleepContext(ctx, time.Duration(attempt)*time.Second) {
+					return "", ctx.Err()
+				}
 				continue
 			}
 			return "", err
@@ -1754,11 +1942,13 @@ func responseHeaderNames(resp *stdhttp.Response) []string {
 }
 
 func registerShouldRetryCreateAccount(err error) bool {
-	if err == nil {
+	var exhausted *accountNetworkRetryExhaustedError
+	if err == nil || errors.As(err, &exhausted) {
 		return false
 	}
 	text := strings.ToLower(err.Error())
-	return strings.Contains(text, "status=500") ||
+	return isTransientRegisterNetworkError(err) ||
+		strings.Contains(text, "status=500") ||
 		strings.Contains(text, "status=502") ||
 		strings.Contains(text, "status=503") ||
 		strings.Contains(text, "status=504")
@@ -1785,13 +1975,13 @@ func continueURLFromResponse(resp *stdhttp.Response, bodyText string) (string, e
 		var payload map[string]any
 		if err := json.Unmarshal(bodyBytes, &payload); err == nil {
 			if page, ok := payload["page"].(map[string]any); ok && strAny(page["type"], "") == "identity_verification" {
-				return "", errors.New("账号需要手动完成身份验证（/verify-your-identity），保留待修复记录")
+				return "", registerIdentityVerificationError("/verify-your-identity")
 			}
-			if continueURL := strings.TrimSpace(strAny(payload["continue_url"], strAny(payload["url"], ""))); continueURL != "" {
+			if continueURL, code := oauthContinueURLFromPayload(payload); continueURL != "" {
 				if err := registerIdentityVerificationError(continueURL); err != nil {
 					return "", err
 				}
-				if code := parseContinueCode(continueURL); code != "" || isRegisterProfileURL(continueURL) {
+				if code != "" || isRegisterProfileURL(continueURL) {
 					return continueURL, nil
 				}
 			}
@@ -1880,7 +2070,7 @@ func registerAuthErrorFromLocation(location string) error {
 func registerIdentityVerificationError(raw string) error {
 	u, err := url.Parse(raw)
 	if err == nil && (u.Host == "" || u.Host == "auth.openai.com") && strings.TrimRight(u.Path, "/") == "/verify-your-identity" {
-		return errors.New("账号需要手动完成身份验证（/verify-your-identity），保留待修复记录")
+		return errors.New("当前授权流程返回身份验证步骤（/verify-your-identity），账号标记为封号")
 	}
 	return nil
 }
@@ -1892,57 +2082,224 @@ func (s *registerSession) exchangeTokens(ctx context.Context, codeVerifier, code
 	if strings.TrimSpace(code) == "" {
 		return nil, errors.New("oauth callback code is empty")
 	}
-	clientID := s.oauthClientID
-	if strings.TrimSpace(clientID) == "" {
-		clientID = webOAuthClientID
+	oauth := s.oauthConfig()
+	if oauth.clientID == codexOAuthClientID {
+		return s.exchangeCodexTokens(ctx, oauth, codeVerifier, code)
 	}
 	body := map[string]any{
-		"client_id":     clientID,
+		"client_id":     oauth.clientID,
 		"code_verifier": codeVerifier,
 		"grant_type":    "authorization_code",
 		"code":          code,
-		"redirect_uri":  registerPlatformURL + "/auth/callback",
+		"redirect_uri":  oauth.redirectURI,
 	}
 	b, err := json.Marshal(body)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := s.doBytes(ctx, stdhttp.MethodPost, registerAuthBase+"/api/accounts/oauth/token", map[string]string{
+	headers := map[string]string{
 		"Content-Type": "application/json",
 		"Accept":       "*/*",
 		"Origin":       registerPlatformURL,
-		"Referer":      registerPlatformURL + "/",
+		"Referer":      oauth.referer,
 		"Auth0-Client": registerAuth0Client,
-	}, b, bytes.NewReader(b))
-	if err != nil {
-		return nil, err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, registerHTTPError(stdhttp.MethodPost, registerAuthBase+"/api/accounts/oauth/token", resp.StatusCode, string(b))
+	var lastErr error
+	for attempt := 1; attempt <= 2; attempt++ {
+		resp, err := s.doBytes(ctx, stdhttp.MethodPost, oauth.tokenURL, headers, b, bytes.NewReader(b))
+		if err == nil {
+			if resp.StatusCode != 200 {
+				body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+				resp.Body.Close()
+				lastErr = registerHTTPError(stdhttp.MethodPost, oauth.tokenURL, resp.StatusCode, string(body))
+			} else {
+				var out map[string]any
+				decodeErr := json.NewDecoder(resp.Body).Decode(&out)
+				resp.Body.Close()
+				if decodeErr == nil {
+					return out, nil
+				}
+				lastErr = decodeErr
+			}
+		} else {
+			lastErr = err
+		}
+		if attempt == 2 || ctx.Err() != nil || !registerShouldRetryOAuthToken(lastErr) {
+			return nil, lastErr
+		}
+		if s.client != nil {
+			s.client.CloseIdleConnections()
+		}
+		reportAccountRepairProgress(ctx, "OAuth token 请求暂时失败，重试一次")
+		if !sleepContext(ctx, 500*time.Millisecond) {
+			return nil, ctx.Err()
+		}
 	}
-	var out map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, err
+	return nil, lastErr
+}
+
+func registerShouldRetryOAuthToken(err error) bool {
+	var exhausted *accountNetworkRetryExhaustedError
+	if err == nil || errors.As(err, &exhausted) {
+		return false
 	}
-	return out, nil
+	text := strings.ToLower(err.Error())
+	return isTransientRegisterNetworkError(err) ||
+		strings.Contains(text, "status=500") ||
+		strings.Contains(text, "status=502") ||
+		strings.Contains(text, "status=503") ||
+		strings.Contains(text, "status=504")
 }
 
 func parseContinueCode(raw string) string {
+	return parseContinueCodeDepth(raw, 0)
+}
+
+func parseContinueCodeDepth(raw string, depth int) string {
+	if depth > 3 {
+		return ""
+	}
+	raw = strings.TrimSpace(html.UnescapeString(raw))
 	if raw == "" {
 		return ""
 	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		return ""
+	// A few browser-facing envelopes serialize the callback as a JSON string
+	// inside page.payload.url. Decode only small JSON objects/arrays here so a
+	// nested {"url":"...?...code=..."} value is handled without treating
+	// unrelated response fields as OAuth material.
+	if strings.HasPrefix(raw, "{") || strings.HasPrefix(raw, "[") {
+		var nested any
+		if json.Unmarshal([]byte(raw), &nested) == nil {
+			if object, ok := nested.(map[string]any); ok {
+				if code := strings.TrimSpace(strAny(object["code"], "")); code != "" {
+					return code
+				}
+				if callback, ok := object["continue_url"].(string); ok {
+					if code := parseContinueCodeDepth(callback, depth+1); code != "" {
+						return code
+					}
+				}
+				if callback, ok := object["callback_url"].(string); ok {
+					if code := parseContinueCodeDepth(callback, depth+1); code != "" {
+						return code
+					}
+				}
+				if callback, ok := object["url"].(string); ok {
+					if code := parseContinueCodeDepth(callback, depth+1); code != "" {
+						return code
+					}
+				}
+			}
+		}
 	}
-	return strings.TrimSpace(u.Query().Get("code"))
+	for attempt := 0; attempt < 3; attempt++ {
+		u, err := url.Parse(raw)
+		if err != nil {
+			return ""
+		}
+		if code := strings.TrimSpace(u.Query().Get("code")); code != "" {
+			return code
+		}
+		// A few callback responses put query parameters in the URL fragment.
+		// Accept that form without logging or persisting the raw callback URL.
+		if fragment := strings.TrimSpace(u.Fragment); fragment != "" {
+			if values, err := url.ParseQuery(fragment); err == nil {
+				if code := strings.TrimSpace(values.Get("code")); code != "" {
+					return code
+				}
+				for _, values := range values {
+					for _, value := range values {
+						if code := parseContinueCodeDepth(value, depth+1); code != "" {
+							return code
+						}
+					}
+				}
+			}
+			if code := parseContinueCodeDepth(fragment, depth+1); code != "" {
+				return code
+			}
+		}
+		// Some auth responses wrap the real OAuth callback in a query or
+		// fragment parameter such as callback_url/continue_url. Parse those
+		// values recursively so an external_url wrapper cannot be mistaken for
+		// a successful password verification without an OAuth code.
+		for _, values := range u.Query() {
+			for _, value := range values {
+				if code := parseContinueCodeDepth(value, depth+1); code != "" {
+					return code
+				}
+			}
+		}
+		// Some JSON envelopes double-encode the callback URL. Decode one layer
+		// at a time and retry parsing, while keeping the number of passes bounded.
+		decoded, err := url.PathUnescape(raw)
+		if err != nil || decoded == raw {
+			decoded, err = url.QueryUnescape(raw)
+		}
+		if err != nil || decoded == raw {
+			break
+		}
+		raw = decoded
+	}
+	return ""
+}
+
+// oauthContinueURLFromPayload extracts a callback or next-step URL from the
+// small JSON envelopes returned by the auth API. The provider has returned the
+// callback both as top-level continue_url and as page.payload.url over time.
+// Keep the traversal restricted to URL-like fields so unrelated error/code
+// fields can never be mistaken for an OAuth callback.
+func oauthContinueURLFromPayload(payload map[string]any) (string, string) {
+	if len(payload) == 0 {
+		return "", ""
+	}
+	var candidates []string
+	var walk func(any, string)
+	walk = func(value any, key string) {
+		switch item := value.(type) {
+		case map[string]any:
+			for _, name := range []string{"continue_url", "callback_url", "redirect_uri", "location", "next_url", "url"} {
+				if nested, ok := item[name]; ok {
+					walk(nested, name)
+				}
+			}
+			for name, nested := range item {
+				if name == "continue_url" || name == "callback_url" || name == "redirect_uri" || name == "location" || name == "next_url" || name == "url" {
+					continue
+				}
+				if _, ok := nested.(map[string]any); ok {
+					walk(nested, name)
+				}
+			}
+		case string:
+			text := strings.TrimSpace(html.UnescapeString(item))
+			if text == "" || key == "" {
+				return
+			}
+			candidates = append(candidates, text)
+		}
+	}
+	walk(payload, "root")
+	var fallback string
+	for _, candidate := range candidates {
+		if fallback == "" {
+			fallback = candidate
+		}
+		if code := parseContinueCode(candidate); code != "" {
+			return candidate, code
+		}
+	}
+	return fallback, ""
+}
+
+func registerPayloadPageType(payload map[string]any) string {
+	page, _ := payload["page"].(map[string]any)
+	return strings.TrimSpace(strAny(page["type"], "unknown"))
 }
 
 func randomBirthdate() string {
 	now := time.Now().UTC()
-	start := time.Date(now.Year()-30, now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	start := time.Date(now.Year()-40, now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 	// Leave one day of margin at the lower age boundary so leap-year day-of-year
 	// comparisons cannot classify an exact birthday as one year too young.
 	end := time.Date(now.Year()-18, now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, -1)
@@ -1956,6 +2313,21 @@ func randomBirthdate() string {
 type registerProfileConfig struct {
 	Name      string
 	Birthdate string
+}
+
+func registerProfileAge(birthdate string, now time.Time) (int, error) {
+	birthday, err := time.Parse("2006-01-02", birthdate)
+	if err != nil {
+		return 0, errors.New("注册生日格式无效")
+	}
+	age := now.Year() - birthday.Year()
+	if now.Month() < birthday.Month() || (now.Month() == birthday.Month() && now.Day() < birthday.Day()) {
+		age--
+	}
+	if age < 18 || age > 40 {
+		return 0, errors.New("注册年龄必须在 18～40 岁之间")
+	}
+	return age, nil
 }
 
 func (p registerProfileConfig) name() string {
@@ -2001,6 +2373,8 @@ func sleepContext(ctx context.Context, d time.Duration) bool {
 
 type registerTaskResult struct {
 	OK         bool
+	TokenSaved bool
+	Milestone  bool
 	Message    string
 	Stop       bool
 	StopReason string
@@ -2027,15 +2401,20 @@ type registerRecoveryRequiredError struct {
 func (e registerRecoveryRequiredError) Error() string { return e.message }
 
 func (s *registerService) probePasswordSignup(ctx context.Context, cfg RegisterConfig) error {
-	route, err := s.resolveRegisterProxy(cfg.Proxy)
+	route, err := s.resolveRegisterTaskProxy(ctx, cfg)
 	if err != nil {
 		return err
 	}
-	provider, err := s.createProviderWithProxy(cfg.Mail, route.URL)
+	defer route.release()
+	provider, err := s.createProviderWithProxy(cfg.Mail, route.current().URL)
 	if err != nil {
 		return err
 	}
 	defer provider.Close()
+	if session, ok := provider.Session().(*registerSession); ok {
+		session.proxyRoute = route.current()
+		s.bindRegisterProxyAPI(session, cfg, 0)
+	}
 	probeEmail := "registration-probe-" + randomToken(12) + "@example.com"
 	_, resume, err := provider.Session().platformAuthorizeForRegistration(ctx, uuid4(), probeEmail)
 	if err != nil {
@@ -2069,23 +2448,30 @@ func (s *registerService) runRepairAbnormalJob(ctx context.Context) {
 	}
 	threads := maxInt(cfg.Threads, 1)
 	targets := []accountRepairTarget{}
-	manual := 0
 	if s.server != nil && s.server.store != nil {
 		accounts := s.server.store.LoadAccounts()
 		pending := []string{}
 		for _, item := range s.server.pendingRegisterAccountsFrom(accounts) {
-			if item.RecoveryStatus != "pending" {
-				manual++
+			if item.Status == "封号" {
 				continue
 			}
+			// Identity-verification records are terminal and remain available for
+			// audit/manual handling, but must not re-enter automatic repair.
 			pending = append(pending, item.Email)
 		}
 		targets = accountRepairTargets(accounts, pending)
 	}
-	if manual > 0 {
-		s.appendLog(fmt.Sprintf("跳过 %d 个需人工处理的未入池账号（身份验证或 Web 拒绝注册），处理后可在号池单条重新检查", manual), "yellow")
+	actualWorkers := min(maxInt(threads, 1), len(targets))
+	s.appendLog(fmt.Sprintf("待修复异常账号 %d 个（含注册待接续及凭据补全），配置线程数=%d，实际并发=%d，排队=%d", len(targets), threads, actualWorkers, maxInt(len(targets)-actualWorkers, 0)), "yellow")
+	s.mu.Lock()
+	if s.cfg.Stats.JobID == cfg.Stats.JobID {
+		s.cfg.Stats.Threads = threads
+		s.cfg.Stats.Running = 0
+		s.cfg.Stats.Queued = len(targets)
+		s.cfg.Stats.UpdatedAt = nowISO()
+		_ = s.saveLocked()
 	}
-	s.appendLog(fmt.Sprintf("待修复异常账号 %d 个（含注册待接续），线程数=%d", len(targets), threads), "yellow")
+	s.mu.Unlock()
 	success, fail, canceled := 0, 0, 0
 	runAccountRepairTargets(ctx, targets, threads, accountRepairTimeout(cfg.Mail), func(ctx context.Context, target accountRepairTarget, index int) error {
 		return runAccountRepairWithProgress(ctx, 15*time.Second, func(message string) {
@@ -2110,6 +2496,7 @@ func (s *registerService) runRepairAbnormalJob(ctx context.Context) {
 			return
 		}
 		s.cfg.Stats.Running++
+		s.cfg.Stats.Queued = maxInt(s.cfg.Stats.Queued-1, 0)
 		s.cfg.Stats.Threads = threads
 		s.cfg.Stats.UpdatedAt = nowISO()
 		_ = s.saveLocked()
@@ -2161,6 +2548,7 @@ func (s *registerService) runRepairAbnormalJob(ctx context.Context) {
 	s.cfg.Stats.Fail = fail
 	s.cfg.Stats.Done = success + fail
 	s.cfg.Stats.Running = 0
+	s.cfg.Stats.Queued = 0
 	s.cfg.Stats.FinishedAt = nowISO()
 	s.cfg.Stats.UpdatedAt = nowISO()
 	message := fmt.Sprintf("异常账号修复结束，成功%d，失败%d", success, fail)
@@ -2179,6 +2567,7 @@ func (s *registerService) runRegisterJob(ctx context.Context) {
 	s.mu.Lock()
 	cfg := s.cfg
 	s.mu.Unlock()
+	jobID := strings.TrimSpace(cfg.Stats.JobID)
 	threads := maxInt(cfg.Threads, 1)
 	submitted := 0
 	finished := 0
@@ -2186,8 +2575,40 @@ func (s *registerService) runRegisterJob(ctx context.Context) {
 	done := 0
 	success := 0
 	fail := 0
-	results := make(chan registerTaskResult, threads)
+	// A worker reports token persistence before optional credential completion,
+	// then a terminal event. Buffer both so cancellation can always drain.
+	results := make(chan registerTaskResult, 2*threads)
 	var wg sync.WaitGroup
+	consumeResult := func(result registerTaskResult) {
+		if result.Milestone {
+			done++
+			success++
+			s.updateRegisterStatsForJob(jobID, submitted, done, success, fail, submitted-finished, 0)
+			return
+		}
+		finished++
+		if result.Skipped {
+			skipped++
+		}
+		if result.Counted && !result.TokenSaved {
+			done++
+			if result.OK {
+				success++
+			} else {
+				fail++
+			}
+		}
+		if result.Message != "" {
+			level := "red"
+			if result.Stop || result.Skipped {
+				level = "yellow"
+			}
+			s.appendLog(result.Message, level)
+		}
+		// Persist each completed result, including results drained after the
+		// user stopped the job, so the UI does not lag behind the live log.
+		s.updateRegisterStatsForJob(jobID, submitted, done, success, fail, submitted-finished, 0)
+	}
 	// Prepare once per job, including jobs resumed on server startup, before
 	// any probe or worker can use the dedicated Mihomo listeners.
 	if s.server != nil && s.server.store != nil {
@@ -2225,8 +2646,19 @@ func (s *registerService) runRegisterJob(ctx context.Context) {
 			index := submitted
 			go func(jobIndex int, snapshot RegisterConfig) {
 				defer wg.Done()
-				ok, err := s.runRegisterTask(ctx, snapshot, jobIndex)
-				result := registerTaskResult{OK: ok, Counted: true}
+				tokenSaved := false
+				taskCtx := context.WithValue(ctx, registerTokenSavedKey{}, func() {
+					if !tokenSaved {
+						tokenSaved = true
+						results <- registerTaskResult{Milestone: true}
+					}
+				})
+				run := s.registerTaskRunner
+				if run == nil {
+					run = s.runRegisterTask
+				}
+				ok, err := run(taskCtx, snapshot, jobIndex)
+				result := registerTaskResult{OK: ok, Counted: true, TokenSaved: tokenSaved}
 				if err != nil {
 					result.Message = fmt.Sprintf("[任务%d] %s", jobIndex, err.Error())
 					var recoveryErr registerRecoveryRequiredError
@@ -2237,43 +2669,23 @@ func (s *registerService) runRegisterJob(ctx context.Context) {
 					} else if result.Stop {
 						result.StopReason = "邮箱 provider 暂无可用资源"
 						result.Counted = false
-					} else {
+					} else if !tokenSaved {
 						s.recordFailure(snapshot.Stats.JobID, jobIndex, err)
 					}
 				}
-				select {
-				case results <- result:
-				case <-ctx.Done():
-				}
+				// Token success has already been counted. The terminal event
+				// releases the worker slot without counting it a second time.
+				results <- result
 			}(index, snapshot)
 		}
-		s.updateRegisterStats(submitted, done, success, fail, running)
+		s.updateRegisterStatsForJob(jobID, submitted, done, success, fail, running, 0)
 		if running == 0 {
 			time.Sleep(time.Duration(maxInt(snapshot.CheckInterval, 5)) * time.Second)
 			continue
 		}
 		select {
 		case result := <-results:
-			running--
-			finished++
-			if result.Skipped {
-				skipped++
-			}
-			if result.Counted {
-				done++
-				if result.OK {
-					success++
-				} else {
-					fail++
-				}
-			}
-			if result.Message != "" {
-				level := "red"
-				if result.Stop || result.Skipped {
-					level = "yellow"
-				}
-				s.appendLog(result.Message, level)
-			}
+			consumeResult(result)
 			if result.Stop {
 				s.appendLog("注册任务停止："+result.StopReason, "yellow")
 				goto finish
@@ -2284,37 +2696,38 @@ func (s *registerService) runRegisterJob(ctx context.Context) {
 		}
 	}
 finish:
-	wg.Wait()
+	wgDone := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(wgDone)
+	}()
 	for {
 		select {
 		case result := <-results:
-			finished++
-			if result.Skipped {
-				skipped++
-			}
-			if result.Counted {
-				done++
-				if result.OK {
-					success++
-				} else {
-					fail++
+			consumeResult(result)
+		case <-wgDone:
+			for {
+				select {
+				case result := <-results:
+					consumeResult(result)
+				default:
+					goto drained
 				}
 			}
-			if result.Message != "" {
-				level := "red"
-				if result.Stop || result.Skipped {
-					level = "yellow"
-				}
-				s.appendLog(result.Message, level)
-			}
-		default:
-			goto drained
 		}
 	}
 drained:
 	s.mu.Lock()
+	if jobID != "" && s.cfg.Stats.JobID != jobID {
+		// Reset/restart may have created a newer job while this one was
+		// draining. Never let the old worker overwrite the newer job's
+		// counters, enabled state, logs, or cancel function.
+		s.mu.Unlock()
+		return
+	}
 	s.cfg.Enabled = false
 	s.cfg.Stats.Running = 0
+	s.cfg.Stats.Queued = 0
 	s.cfg.Stats.Done = done
 	s.cfg.Stats.Success = success
 	s.cfg.Stats.Fail = fail
@@ -2348,12 +2761,20 @@ func shouldStopForRegisterCapacityExhausted(err error) bool {
 }
 
 func (s *registerService) updateRegisterStats(submitted, done, success, fail, running int) {
+	s.updateRegisterStatsForJob("", submitted, done, success, fail, running, 0)
+}
+
+func (s *registerService) updateRegisterStatsForJob(jobID string, submitted, done, success, fail, running, queued int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if jobID != "" && s.cfg.Stats.JobID != jobID {
+		return
+	}
 	s.cfg.Stats.Done = done
 	s.cfg.Stats.Success = success
 	s.cfg.Stats.Fail = fail
 	s.cfg.Stats.Running = running
+	s.cfg.Stats.Queued = maxInt(queued, 0)
 	s.cfg.Stats.Threads = maxInt(s.cfg.Threads, 1)
 	s.cfg.Stats.CurrentQuota = s.currentRegisterQuota()
 	s.cfg.Stats.CurrentAvailable = s.currentRegisterAvailable()
@@ -2430,9 +2851,17 @@ func (s *registerService) importRegisterAccount(rec map[string]any) error {
 		source = "web"
 	}
 	next := accountFromRecord(token, source, rec)
-	return s.server.store.UpdateAccounts(func(accounts []Account) []Account {
+	conflict := false
+	err := s.server.store.UpdateAccounts(func(accounts []Account) []Account {
+		for _, account := range accounts {
+			if account.AccessToken == token && accountEmailKey(account.Email) != "" && accountEmailKey(account.Email) != accountEmailKey(next.Email) {
+				conflict = true
+				return accounts
+			}
+		}
 		for i, account := range accounts {
-			if account.AccessToken == token {
+			if account.AccessToken == token || (accountEmailKey(account.Email) != "" && accountEmailKey(account.Email) == accountEmailKey(next.Email) && account.SourceType == next.SourceType) {
+				account.AccessToken = token
 				mergeAccount(&account, next)
 				accounts[i] = account
 				return accounts
@@ -2440,6 +2869,40 @@ func (s *registerService) importRegisterAccount(rec map[string]any) error {
 		}
 		return append(accounts, next)
 	})
+	if err != nil {
+		return err
+	}
+	if conflict {
+		return errors.New("注册令牌已属于其他邮箱，未覆盖原账号")
+	}
+	return nil
+}
+
+// Durable token import is the registration success boundary. Password, MFA,
+// quota and promo refresh are follow-up work and never delay that counter.
+func (s *registerService) refreshRegisteredAccountAsync(_ context.Context, accessToken, email string, index int) {
+	if s.server == nil || s.server.store == nil || strings.TrimSpace(accessToken) == "" {
+		return
+	}
+	go func() {
+		// Registration/repair jobs are cancelled as soon as their workers drain.
+		// The account is already persisted at this point, so its quota and promo
+		// refresh must have an independent bounded context instead of inheriting
+		// the completed job's cancellation.
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+		if _, errs := s.server.refreshAccountInfos(ctx, []string{accessToken}); len(errs) > 0 {
+			s.appendLog(fmt.Sprintf("[任务%d] %s 账号已保存，后台刷新状态暂未成功: %s", index, email, strAny(errs[0]["error"], "未知错误")), "yellow")
+			return
+		}
+		for _, account := range s.server.store.LoadAccounts() {
+			if account.AccessToken == accessToken {
+				label := firstNonEmpty(account.TrialPromoLabel, "未判定")
+				s.appendLog(fmt.Sprintf("[任务%d] %s 优惠检查: %s", index, email, label), "yellow")
+				break
+			}
+		}
+	}()
 }
 
 func (s *registerService) nextProviderEntry(entries []map[string]any) map[string]any {
@@ -2476,10 +2939,11 @@ func (s *registerService) enabledRegisterProviderCount(mail RegisterMailConfig) 
 
 func (s *registerService) runRegisterTask(ctx context.Context, cfg RegisterConfig, index int) (ok bool, err error) {
 	s.appendLog(fmt.Sprintf("[任务%d] 任务启动", index), "yellow")
-	route, err := s.resolveRegisterProxy(cfg.Proxy)
+	route, err := s.resolveRegisterTaskProxy(ctx, cfg, index)
 	if err != nil {
 		return false, fmt.Errorf("选择注册代理失败: %w", err)
 	}
+	defer route.release()
 	defer func() {
 		if route.NodeID == "" || s.server == nil || s.server.store == nil {
 			return
@@ -2491,6 +2955,14 @@ func (s *registerService) runRegisterTask(ctx context.Context, cfg RegisterConfi
 	}()
 	if route.NodeID != "" {
 		s.appendLog(fmt.Sprintf("[任务%d] 注册代理节点[%s]", index, route.NodeID), "yellow")
+	} else if cfg.ProxyAPI.Enabled {
+		message := "已分配本任务独占的 Sticky 住宅代理"
+		if cfg.ProxyAPI.Mode == "session" {
+			message = "已生成本任务独立的住宅代理会话"
+		} else if cfg.ProxyAPI.Mode == "rotating" {
+			message = "本任务使用账密 Rotating IP 住宅网关"
+		}
+		s.appendLog(fmt.Sprintf("[任务%d] %s", index, message), "yellow")
 	}
 	var provider registerProvider
 	var mailbox *registerMailbox
@@ -2498,7 +2970,7 @@ func (s *registerService) runRegisterTask(ctx context.Context, cfg RegisterConfi
 	createAttempts := 0
 	capacityExhaustedAttempts := 0
 	for attempt := 0; attempt < maxInt(s.enabledRegisterProviderCount(cfg.Mail), 1); attempt++ {
-		provider, err = s.createProviderWithProxy(cfg.Mail, route.URL)
+		provider, err = s.createProviderWithProxy(cfg.Mail, route.current().URL)
 		if err != nil {
 			createErrors = append(createErrors, err.Error())
 			createAttempts++
@@ -2508,7 +2980,9 @@ func (s *registerService) runRegisterTask(ctx context.Context, cfg RegisterConfi
 			continue
 		}
 		if session, ok := provider.Session().(*registerSession); ok {
-			session.proxyRoute = route
+			session.proxyRoute = route.current()
+			s.bindRegisterNetworkRetry(session, index)
+			s.bindRegisterProxyAPI(session, cfg, index)
 		}
 		mailbox, err = provider.CreateMailbox("")
 		if err == nil {
@@ -2538,6 +3012,8 @@ func (s *registerService) runRegisterTask(ctx context.Context, cfg RegisterConfi
 	if email == "" {
 		return false, errors.New("邮箱服务未返回 address")
 	}
+	s.markRegistrationActive(email)
+	defer s.markRegistrationInactive(email)
 	label := strings.TrimSpace(firstNonEmpty(mailbox.Label, mailbox.ProviderRef, mailbox.Provider))
 	if label != "" {
 		s.appendLog(fmt.Sprintf("[任务%d] 邮箱创建完成[%s]: %s", index, label, email), "yellow")
@@ -2604,10 +3080,13 @@ func (s *registerService) runRegisterTask(ctx context.Context, cfg RegisterConfi
 		s.appendLog(fmt.Sprintf("[任务%d] 授权注册页调试[%s]", index, rs.lastAuthorizeDebug.String()), "yellow")
 	}
 	if resumeRegistration {
-		s.appendLog(fmt.Sprintf("[任务%d] 开始建立邮箱验证码步骤", index), "yellow")
-		if err := provider.Session().preparePasswordSignup(ctx, deviceID); err != nil {
+		// An email-verification page does not offer password registration.
+		// Use the same continuation as repair, then add a password only after
+		// the account exists and the eligibility endpoint permits it.
+		if err := s.registerWithDeferredPassword(ctx, provider, mailbox, password, index); err != nil {
 			return fail(err)
 		}
+		return true, nil
 	}
 	s.appendLog(fmt.Sprintf("[任务%d] 开始提交注册密码", index), "yellow")
 	if err := s.savePendingPassword(email, password, "提交待确认"); err != nil {
@@ -2722,74 +3201,13 @@ func (s *registerService) runRegisterTask(ctx context.Context, cfg RegisterConfi
 	if accessToken == "" {
 		return fail(errors.New("token换取失败"))
 	}
-	refreshToken := strings.TrimSpace(strAny(tokens["refresh_token"], ""))
-	idToken := strings.TrimSpace(strAny(tokens["id_token"], ""))
-	now := nowISO()
-	record := map[string]any{
-		"access_token":    accessToken,
-		"type":            "free",
-		"status":          "异常",
-		"mfa_status":      "pending",
-		"quota":           0,
-		"success":         0,
-		"fail":            0,
-		"email":           email,
-		"password":        password,
-		"password_status": "confirmed",
-		"refresh_token":   refreshToken,
-		"id_token":        idToken,
-		"created_at":      now,
-		"source_type":     "web",
+	if session, ok := provider.Session().(*registerSession); ok {
+		// The password-registration endpoint accepted this password earlier.
+		session.passwordConfirmed = true
 	}
-	if mailbox.ClientID != "" {
-		record["client_id"] = mailbox.ClientID
+	if err := s.completeRecoveredRegisterAccount(ctx, provider, mailbox, password, tokens, index); err != nil {
+		return fail(err)
 	}
-	if mailbox.AccountID != "" {
-		record["account_id"] = mailbox.AccountID
-	}
-	if mailbox.Password != "" {
-		record["email_password"] = mailbox.Password
-	}
-	if mailbox.Extra != nil {
-		for k, v := range mailbox.Extra {
-			if _, exists := record[k]; !exists {
-				record[k] = v
-			}
-		}
-	}
-	if err := s.importRegisterAccount(record); err != nil {
-		return false, fmt.Errorf("注册已完成但保存账号失败: %w", err)
-	}
-	if err := s.clearPendingPassword(email); err != nil {
-		s.appendLog(fmt.Sprintf("[任务%d] 账号已入池，但清理待处理密码记录失败: %s", index, err.Error()), "red")
-	}
-	if err := s.clearRecoveryEmail(email); err != nil {
-		s.appendLog(fmt.Sprintf("[任务%d] 账号已入池，但清理待恢复邮箱记录失败: %s", index, err.Error()), "red")
-	}
-	rs, ok := provider.Session().(*registerSession)
-	if !ok {
-		_ = s.server.store.updateAccountMFA(accessToken, "failed", "")
-		return false, fmt.Errorf("%s: 账号已保存但 2FA 未完成: 注册会话不可用", email)
-	}
-	s.appendLog(fmt.Sprintf("[任务%d] 开始设置验证器 2FA", index), "yellow")
-	if err := s.enableRegisterMFAWithFailover(ctx, rs, accessToken, deviceID); err != nil {
-		return false, fmt.Errorf("%s: 账号已保存但 2FA 未完成: %w", email, err)
-	}
-	s.appendLog(fmt.Sprintf("[任务%d] %s 验证器 2FA 已启用并保存", index, email), "green")
-	if s.server != nil {
-		if _, errs := s.server.refreshAccountInfos(ctx, []string{accessToken}); len(errs) > 0 {
-			s.appendLog(fmt.Sprintf("[任务%d] 账号已保存，刷新状态暂未成功: %s", index, strAny(errs[0]["error"], "未知错误")), "yellow")
-		} else {
-			for _, account := range s.server.store.LoadAccounts() {
-				if account.AccessToken == accessToken {
-					label := firstNonEmpty(account.TrialPromoLabel, "未判定")
-					s.appendLog(fmt.Sprintf("[任务%d] %s 优惠检查: %s", index, email, label), "yellow")
-					break
-				}
-			}
-		}
-	}
-	s.appendLog(fmt.Sprintf("[任务%d] %s 注册成功", index, email), "green")
 	return true, nil
 }
 
@@ -2884,22 +3302,27 @@ func (s *registerService) resumePendingRegisterAccount(ctx context.Context, prov
 	previousHook := session.onPasswordAccepted
 	session.onPasswordAccepted = func() error { return s.confirmPendingPassword(email, password) }
 	defer func() { session.onPasswordAccepted = previousHook }()
-	// Do not repeat an already diagnosed Platform OTP timeout on every repair.
-	// The browser uses a fresh authorization with the page's own mail request.
-	for _, recovery := range cfg.RecoveryEmails {
-		if strings.EqualFold(recovery.Email, email) && registerMailboxReceivedNoCode(errors.New(recovery.Step)) {
-			reportAccountRepairProgress(ctx, "此前 Platform 未收到验证码，直接使用 ChatGPT Web 接续")
-			tokens, err := s.resumePendingRegisterInBrowser(ctx, session, provider, mailbox, password, profile)
-			if err != nil {
-				return fmt.Errorf("ChatGPT Web 接续未完成: %w", err)
-			}
-			return s.completeRecoveredRegisterAccount(ctx, provider, mailbox, password, tokens, index)
-		}
+	if secret, _ := s.pendingMFAForEmail(email); secret != "" && secret != session.loginMFASecret {
+		session.loginMFASecret = secret
+		session.loginMFAConfirmed = false
 	}
-	tokens, err := session.loginWithPasswordContinuation(ctx, email, password, "", &profile, func(ctx context.Context, notBefore time.Time) (string, error) {
+	// A historical OTP timeout says nothing about this authorization session.
+	// Inspect the current Platform response before considering Web fallback.
+	// The mailbox provider owns the configured OTP wait. Preserve the repair
+	// deadline here so authorization time does not consume a separate fixed
+	// 30-second budget and prematurely cancel a 120-second code wait.
+	tokens, err := session.loginWithPasswordContinuation(ctx, email, password, session.loginMFASecret, &profile, func(ctx context.Context, notBefore time.Time) (string, error) {
 		mailbox.CodeNotBefore = notBefore
 		return provider.WaitForCode(ctx, mailbox)
 	})
+	if err != nil && session.loginMFAConfirmed {
+		if saveErr := s.savePendingMFA(email, "enabled", session.loginMFASecret); saveErr != nil {
+			return fmt.Errorf("%w；保存已验证的 2FA 密钥失败: %v", err, saveErr)
+		}
+	}
+	if errors.Is(err, errICloudNoCodeAtDeadline) {
+		return fmt.Errorf("接续注册未完成: %w", err)
+	}
 	if err != nil && (isInvalidLoginPassword(err) || session.passwordLoginRejected) {
 		// A persisted candidate can come from an interrupted registration and
 		// therefore be rejected by the login form. Reset it with a fresh mailbox
@@ -2918,7 +3341,7 @@ func (s *registerService) resumePendingRegisterAccount(ctx context.Context, prov
 		// A stored candidate does not prove an account exists. The Platform
 		// signup and ChatGPT Web signup have different authorization sessions.
 		reportAccountRepairProgress(ctx, "Platform 接续未完成，改用 ChatGPT Web 接续")
-		s.appendLog(fmt.Sprintf("[任务%d] %s Platform 接续未完成，按 ChatGPT Web 流程确认是否需要新注册", index, email), "yellow")
+		s.appendLog(fmt.Sprintf("[任务%d] %s Platform 接续未完成，交给 ChatGPT Web 页面判断注册状态", index, email), "yellow")
 		tokens, err = s.resumePendingRegisterInBrowser(ctx, session, provider, mailbox, password, profile)
 		if err == nil {
 			session.passwordConfirmed = session.passwordConfirmed || boolAny(tokens["password_confirmed"], false)
@@ -2964,81 +3387,7 @@ func (s *registerService) resumePendingRegisterInBrowser(ctx context.Context, se
 }
 
 func (s *registerService) completeRecoveredRegisterAccount(ctx context.Context, provider registerProvider, mailbox *registerMailbox, password string, tokens map[string]any, index int) error {
-	session, ok := provider.Session().(*registerSession)
-	if !ok {
-		return errors.New("注册会话不可用于设置 2FA")
-	}
-	email := strings.TrimSpace(mailbox.Address)
-	accessToken := strings.TrimSpace(strAny(tokens["access_token"], ""))
-	if accessToken == "" {
-		return errors.New("接续登录未返回 access_token")
-	}
-	record := map[string]any{
-		"access_token":    accessToken,
-		"refresh_token":   strAny(tokens["refresh_token"], ""),
-		"id_token":        strAny(tokens["id_token"], ""),
-		"email":           email,
-		"password":        password,
-		"password_status": "unverified",
-		"type":            "free",
-		"status":          "异常",
-		"mfa_status":      "pending",
-		"source_type":     "web",
-		"created_at":      nowISO(),
-	}
-	if session.passwordConfirmed {
-		record["password_status"] = "confirmed"
-	}
-	if mailbox.Password != "" {
-		record["email_password"] = mailbox.Password
-	}
-	for key, value := range mailbox.Extra {
-		if _, exists := record[key]; !exists {
-			record[key] = value
-		}
-	}
-	record["mailbox_provider"] = mailbox.Provider
-	record["mailbox_client_id"] = mailbox.ClientID
-	record["mailbox_refresh_token"] = firstNonEmpty(mailbox.RefreshToken, mailbox.Token)
-	if err := s.importRegisterAccount(record); err != nil {
-		return fmt.Errorf("接续登录成功但保存账号失败: %w", err)
-	}
-	if !session.passwordConfirmed {
-		var account Account
-		for _, item := range s.loadCurrentAccounts() {
-			if item.AccessToken == accessToken {
-				account = item
-				break
-			}
-		}
-		next, err := s.confirmRecoveredPassword(ctx, session, account, func(ctx context.Context, notBefore time.Time) (string, error) {
-			mailbox.CodeNotBefore = notBefore
-			return provider.WaitForCode(ctx, mailbox)
-		})
-		if err != nil {
-			_ = s.recordRecoveryEmail(email, "账号已入池，密码待确认")
-			return err
-		}
-		accessToken = next.AccessToken
-	}
-	if err := s.clearPendingPassword(email); err != nil {
-		s.appendLog(fmt.Sprintf("[任务%d] %s 账号已入池，清理待处理密码失败: %s", index, email, err), "red")
-	}
-	s.appendLog(fmt.Sprintf("[任务%d] %s 登录密码已确认，开始设置 2FA", index, email), "yellow")
-	if err := s.enableRegisterMFAWithFailover(ctx, session, accessToken, uuid4()); err != nil {
-		_ = s.recordRecoveryEmail(email, "账号已入池，2FA 待完成")
-		return fmt.Errorf("账号已入池但 2FA 未完成: %w", err)
-	}
-	if err := s.clearRecoveryEmail(email); err != nil {
-		s.appendLog(fmt.Sprintf("[任务%d] %s 2FA 已启用，清理待接续记录失败: %s", index, email, err), "red")
-	}
-	if s.server != nil {
-		if _, errs := s.server.refreshAccountInfos(ctx, []string{accessToken}); len(errs) > 0 {
-			s.appendLog(fmt.Sprintf("[任务%d] %s 账号已保存，刷新状态暂未成功: %s", index, email, strAny(errs[0]["error"], "未知错误")), "yellow")
-		}
-	}
-	s.appendLog(fmt.Sprintf("[任务%d] %s 已接续注册并保存 2FA", index, email), "green")
-	return nil
+	return s.saveRegisteredAccountAndCompleteCredentials(ctx, provider, mailbox, password, tokens, index)
 }
 
 func isRegisterContextCanceled(err error) bool {
@@ -3102,7 +3451,7 @@ func (s *registerService) resolveRegisterProxy(raw string) (proxyRoute, error) {
 		if s.server == nil {
 			return proxyRoute{}, errors.New("注册代理组需要服务器连接")
 		}
-		return s.server.resolveProxyRoute(proxyReference{Mode: "group", GroupID: strings.TrimPrefix(raw, "group:")})
+		return s.server.resolveProxyRouteFiltered(proxyReference{Mode: "group", GroupID: strings.TrimPrefix(raw, "group:")}, allowRegisterProxyNode)
 	}
 	if raw == "" {
 		return proxyRoute{}, nil
@@ -3157,17 +3506,18 @@ func (s *registerService) createProviderWithProxy(mail RegisterMailConfig, regis
 		providerType = "tempmail_lol"
 	}
 	proxy := ""
-	if mail.APIUseRegisterProxy || providerType == "icloud_api" {
+	if mail.APIUseRegisterProxy || providerType == "icloud_api" || s.snapshot().ProxyAPI.Enabled {
 		proxy = registerProxy
 	}
 	var binGetter func() (string, error)
 	if s.server != nil {
 		binGetter = s.server.ensureCurlImpersonateBinary
 	}
-	sess, err := newRegisterSession(proxy, mail.RequestTimeout, binGetter)
+	sess, err := s.newRegisterTaskSession(proxy, mail.RequestTimeout, binGetter)
 	if err != nil {
 		return nil, err
 	}
+	s.bindRegisterNetworkRetry(sess)
 	switch providerType {
 	case "cloudflare_temp_email":
 		return &cloudflareTempMailRegisterProvider{registerProviderBase{sess: sess}, entry}, nil

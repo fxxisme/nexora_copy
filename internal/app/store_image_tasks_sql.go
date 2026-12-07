@@ -181,7 +181,7 @@ func (s *Store) settleImageTaskWithQuota(ownerID, taskID, status, errText string
 	if task.ChargedCount > 0 && refund > task.ChargedCount {
 		refund = task.ChargedCount
 	}
-	if refund > 0 {
+	if refund > 0 && ownerID != "admin" {
 		key, ok, err := s.loadAuthKeyTx(tx, ownerID)
 		if err != nil {
 			return false, err
@@ -251,7 +251,7 @@ func (s *Store) recoverImageTask(ownerID, taskID string) (bool, error) {
 	}
 	task := &tasks[index]
 	refund := task.ChargedCount
-	if refund > 0 {
+	if refund > 0 && ownerID != "admin" {
 		key, ok, err := s.loadAuthKeyTx(tx, ownerID)
 		if err != nil {
 			return false, err

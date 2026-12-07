@@ -12,7 +12,7 @@ import {
   fetchBackups,
   fetchRegisterConfig,
   resetRegister as resetRegisterApi,
-  repairAbnormalAccounts,
+  startRegisterRepair,
   fetchSettingsConfig,
   runBackupNow,
   startRegister,
@@ -245,6 +245,7 @@ type SettingsStore = {
   loadRegister: (silent?: boolean) => Promise<void>;
   setRegisterConfig: (config: RegisterConfig) => void;
   setRegisterProxy: (value: string) => void;
+  setRegisterProxyAPI: (patch: Partial<NonNullable<RegisterConfig["proxy_api"]>>) => void;
   setRegisterTotal: (value: string) => void;
   setRegisterThreads: (value: string) => void;
   setRegisterMode: (value: "total" | "quota" | "available") => void;
@@ -702,6 +703,15 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
     set((state) => state.registerConfig ? { registerConfig: { ...state.registerConfig, proxy: value } } : {});
   },
 
+  setRegisterProxyAPI: (patch) => {
+    set((state) => state.registerConfig ? {
+      registerConfig: {
+        ...state.registerConfig,
+        proxy_api: { enabled: false, mode: "api", url: "", protocol: "http", template: "", ...state.registerConfig.proxy_api, ...patch },
+      },
+    } : {});
+  },
+
   setRegisterTotal: (value) => {
     set((state) => state.registerConfig ? { registerConfig: { ...state.registerConfig, total: Number(value) || 0 } } : {});
   },
@@ -801,6 +811,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
       const data = await updateRegisterConfig({
         mail: registerConfig.mail,
         proxy: registerConfig.proxy.trim(),
+        proxy_api: registerConfig.proxy_api,
         total: Math.max(1, Number(registerConfig.total) || 1),
         threads: Math.max(1, Number(registerConfig.threads) || 1),
         mode: registerConfig.mode,
@@ -827,6 +838,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
         await updateRegisterConfig({
           mail: registerConfig.mail,
           proxy: registerConfig.proxy.trim(),
+          proxy_api: registerConfig.proxy_api,
           total: Math.max(1, Number(registerConfig.total) || 1),
           threads: Math.max(1, Number(registerConfig.threads) || 1),
           mode: registerConfig.mode,
@@ -874,6 +886,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
         await updateRegisterConfig({
           mail: registerConfig.mail,
           proxy: registerConfig.proxy.trim(),
+          proxy_api: registerConfig.proxy_api,
           total: Math.max(1, Number(registerConfig.total) || 1),
           threads: Math.max(1, Number(registerConfig.threads) || 1),
           mode: registerConfig.mode,
@@ -883,7 +896,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
           fixed_password: registerConfig.fixed_password,
         });
       }
-      const data = await repairAbnormalAccounts();
+      const data = await startRegisterRepair();
       set({ registerConfig: data.register });
       toast.success(registerConfig.enabled ? "已有任务正在运行" : "已启动异常账号修复任务");
     } catch (error) {

@@ -42,6 +42,17 @@ func isPasswordAlreadyUsedError(err error) bool {
 // Keep the OAuth token before this step, but keep the account abnormal until
 // password setup succeeds. The browser authorization has its own CSRF session.
 func (s *registerService) confirmRecoveredPassword(ctx context.Context, session *registerSession, account Account, waitCode func(context.Context, time.Time) (string, error)) (Account, error) {
+	return s.confirmRecoveredPasswordMode(ctx, session, account, waitCode, true)
+}
+
+// confirmRecoveredPasswordWithoutPersistence is available for isolated callers
+// that deliberately own token persistence. Normal registration saves its token
+// first, then uses confirmRecoveredPassword to persist accepted credentials.
+func (s *registerService) confirmRecoveredPasswordWithoutPersistence(ctx context.Context, session *registerSession, account Account, waitCode func(context.Context, time.Time) (string, error)) (Account, error) {
+	return s.confirmRecoveredPasswordMode(ctx, session, account, waitCode, false)
+}
+
+func (s *registerService) confirmRecoveredPasswordMode(ctx context.Context, session *registerSession, account Account, waitCode func(context.Context, time.Time) (string, error), persist bool) (Account, error) {
 	if account.PasswordStatus == "confirmed" {
 		return account, nil
 	}
@@ -50,14 +61,25 @@ func (s *registerService) confirmRecoveredPassword(ctx context.Context, session 
 	}
 	previousHook, previousSecret := session.onPasswordAccepted, session.loginMFASecret
 	session.loginMFASecret = ptrString(account.MFASecret)
-	session.onPasswordAccepted = func() error { _, err := s.server.persistConfirmedPassword(account, account); return err }
+	session.onPasswordAccepted = func() error {
+		if !persist {
+			return nil
+		}
+		_, err := s.server.persistConfirmedPassword(account, account)
+		return err
+	}
 	defer func() { session.onPasswordAccepted, session.loginMFASecret = previousHook, previousSecret }()
 	reportAccountRepairProgress(ctx, "检查账号是否需要添加密码")
 	endpoint := "https://chatgpt.com/backend-api/accounts/add_password/eligibility"
-	text, err := session.requestText(ctx, http.MethodGet, endpoint, map[string]string{
-		"Authorization": "Bearer " + account.AccessToken,
-		"Accept":        "application/json", "Referer": "https://chatgpt.com/",
-	}, nil, http.StatusOK)
+	var text string
+	err := runAccountNetworkRetry(ctx, "检查添加密码资格", func() error {
+		var err error
+		text, err = session.requestText(ctx, http.MethodGet, endpoint, map[string]string{
+			"Authorization": "Bearer " + account.AccessToken,
+			"Accept":        "application/json", "Referer": "https://chatgpt.com/",
+		}, nil, http.StatusOK)
+		return err
+	}, nil, s.accountNetworkRetryProxy(session))
 	if err != nil {
 		return account, fmt.Errorf("检查添加密码资格失败: %w", err)
 	}
@@ -79,7 +101,12 @@ func (s *registerService) confirmRecoveredPassword(ctx context.Context, session 
 			return setRegisterPasswordInBrowser(ctx, session, mailbox, ptrString(account.Password), session.proxyRoute.URL, add, wait)
 		}
 	}
-	tokens, err := setup(ctx, session, account, *eligibility.Eligible, waitCode)
+	var tokens map[string]any
+	err = runAccountNetworkRetry(ctx, "打开密码设置浏览器", func() error {
+		var err error
+		tokens, err = setup(ctx, session, account, *eligibility.Eligible, waitCode)
+		return err
+	}, isPasswordBrowserOpenNetworkError, s.accountNetworkRetryProxy(session))
 	if err != nil {
 		return account, fmt.Errorf("邮箱登录成功，但密码尚未确认: %w", err)
 	}
@@ -90,12 +117,17 @@ func (s *registerService) confirmRecoveredPassword(ctx context.Context, session 
 	next := account
 	next.AccessToken = newToken
 	next.PasswordStatus = "confirmed"
-	next.Status = "异常" // MFA/recovery coordinator decides when the repair is complete.
+	if !next.RegistrationCompleted {
+		next.Status = "异常" // Legacy recovery retains its serving restriction.
+	}
 	// A ChatGPT browser token does not come with the platform token's RT.
 	if newToken != account.AccessToken {
 		next.RefreshToken = nil
 		next.IDToken = nil
 		next.ExpiresAt = nil
+	}
+	if !persist {
+		return next, nil
 	}
 	saved, err := s.server.persistConfirmedPassword(account, next)
 	if err != nil {
@@ -116,7 +148,9 @@ func (s *Server) persistConfirmedPassword(before, next Account) (Account, error)
 			}
 			current.AccessToken = next.AccessToken
 			current.PasswordStatus = "confirmed"
-			current.Status = "异常"
+			if !current.RegistrationCompleted {
+				current.Status = "异常"
+			}
 			current.RefreshToken = next.RefreshToken
 			current.IDToken = next.IDToken
 			current.ExpiresAt = next.ExpiresAt

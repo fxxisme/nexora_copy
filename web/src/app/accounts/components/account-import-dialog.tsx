@@ -28,6 +28,7 @@ import {
 } from "@/components/ui/dialog";
 import { Textarea } from "@/components/ui/textarea";
 import { createAccounts, type Account, type AccountImportRecord } from "@/lib/api";
+import { parseAccountImportJSON } from "@/lib/account-import";
 import { cn } from "@/lib/utils";
 
 type ImportMethod = "menu" | "token" | "session" | "cpa";
@@ -248,27 +249,17 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
         files.map(async (file) => {
           const raw = await readFileAsText(file);
           const parsed = JSON.parse(raw) as unknown;
-          const token = getCpaAccessToken(parsed);
-          const record =
-            parsed && typeof parsed === "object"
-              ? ({ ...(parsed as Record<string, unknown>), cpa_file_name: file.name } as AccountImportRecord)
-              : null;
-          return {
-            token,
-            record,
-          };
+          return parseAccountImportJSON(parsed, file.name);
         }),
       );
 
-      const tokens = results.map((item) => item.token).filter((item): item is string => Boolean(item));
-      const records = results
-        .map((item) => item.record)
-        .filter((item): item is AccountImportRecord => Boolean(item && getCpaAccessToken(item)));
+      const records = results.flatMap((item) => item.records);
+      const tokens = records.map(getCpaAccessToken);
       const parsedFileCount = records.length;
-      const errorCount = results.length - parsedFileCount;
+      const errorCount = results.reduce((count, item) => count + item.rejected, 0);
 
       if (parsedFileCount === 0) {
-        toast.error("这些 CPA JSON 文件里没有读取到可用 access_token");
+        toast.error("这些 JSON 文件里没有读取到可用 access_token");
         return;
       }
 
@@ -280,7 +271,7 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
       });
       setConfirmOpen(true);
     } catch (error) {
-      const message = error instanceof Error ? error.message : "读取 CPA JSON 文件失败";
+      const message = error instanceof Error ? error.message : "读取账号 JSON 文件失败";
       toast.error(message);
     }
   };
@@ -426,9 +417,9 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
           </button>
           <div className="rounded-2xl border border-dashed border-stone-200 bg-stone-50 p-5">
             <div className="space-y-2">
-              <div className="text-sm font-medium text-stone-800">多选本地 CPA JSON 文件</div>
+              <div className="text-sm font-medium text-stone-800">选择账号 JSON 文件</div>
               <div className="text-sm leading-6 text-stone-500">
-                每个文件应为一个 JSON 对象。系统会保留 `access_token`、`refresh_token`、`id_token` 等凭据字段。
+                支持 CPA 单账号对象、Sub2API 账号数组及本系统网页授权导出。自动识别 Web / Codex，保留 Token 等凭据；已有邮箱更新原账号。
               </div>
             </div>
             <Button
@@ -452,7 +443,7 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
           {pendingCpaImport ? (
             <div className="rounded-2xl border border-stone-200 bg-white p-4 text-sm leading-6 text-stone-600">
               最近一次读取到 {pendingCpaImport.parsedFileCount} 个 Token
-              {pendingCpaImport.errorCount > 0 ? `，另有 ${pendingCpaImport.errorCount} 个文件未提取成功` : ""}。
+              {pendingCpaImport.errorCount > 0 ? `，另有 ${pendingCpaImport.errorCount} 条记录未提取成功` : ""}。
             </div>
           ) : null}
         </div>
@@ -474,8 +465,8 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
           onClick={() => setMethod("session")}
         />
         <MethodCard
-          title="导入 CPA JSON 文件"
-          description="支持一次多选多个本地 JSON 文件，逐个读取对象里的 access_token 后导入。"
+          title="导入账号 JSON 文件"
+          description="支持 CPA、Sub2API 及网页授权导出，可一次选择多个 JSON 文件。"
           icon={Files}
           onClick={() => setMethod("cpa")}
         />
@@ -525,7 +516,7 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
                   ? "导入 Access Token"
                   : method === "session"
                     ? "导入 Session JSON"
-                    : "导入 CPA JSON"}
+                    : "导入账号 JSON"}
             </DialogTitle>
             <DialogDescription className="text-sm leading-6">
               {method === "menu"
@@ -588,13 +579,13 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
       <Dialog open={confirmOpen} onOpenChange={setConfirmOpen}>
         <DialogContent className="rounded-2xl p-6">
           <DialogHeader className="gap-2">
-            <DialogTitle>确认导入 CPA Token</DialogTitle>
+            <DialogTitle>确认导入账号</DialogTitle>
             <DialogDescription className="text-sm leading-6">
               {pendingCpaImport
                 ? `确认识别到 ${pendingCpaImport.parsedFileCount} 个账号，是否确认导入？`
                 : "尚未读取到可导入的账号。"}
               {pendingCpaImport?.errorCount
-                ? `，另有 ${pendingCpaImport.errorCount} 个文件未提取成功。`
+                ? `，另有 ${pendingCpaImport.errorCount} 条记录未提取成功。`
                 : "。"}
             </DialogDescription>
           </DialogHeader>
@@ -612,7 +603,7 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
               onClick={() =>
                 void submitTokens(
                   pendingCpaImport?.tokens ?? [],
-                  "CPA JSON 导入完成",
+                  "账号 JSON 导入完成",
                   "web",
                   pendingCpaImport?.records ?? [],
                 )

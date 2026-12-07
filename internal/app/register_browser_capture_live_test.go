@@ -80,6 +80,123 @@ func TestBrowserOTPCaptureLocal(t *testing.T) {
 	}
 }
 
+func TestBrowserProfileReplacesPrefilledValues(t *testing.T) {
+	if os.Getenv("NEXORA_TEST_CHROME") != "1" {
+		t.Skip("set NEXORA_TEST_CHROME=1 for the local browser fixture")
+	}
+	for _, ageType := range []string{"text", "number"} {
+		t.Run(ageType, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/html")
+				fmt.Fprintf(w, `<html><form><input name="name" value="Prefilled"><input name="age" type="%s" value="99"><button type="submit">Continue</button></form></html>`, ageType)
+			}))
+			defer server.Close()
+			chrome, err := findSentinelChrome()
+			if err != nil {
+				t.Fatal(err)
+			}
+			opts := append([]chromedp.ExecAllocatorOption{}, chromedp.DefaultExecAllocatorOptions[:]...)
+			opts = append(opts, chromedp.ExecPath(chrome), chromedp.Flag("headless", "new"))
+			alloc, cancelAlloc := chromedp.NewExecAllocator(context.Background(), opts...)
+			defer cancelAlloc()
+			page, cancelPage := chromedp.NewContext(alloc)
+			defer cancelPage()
+			ctx, cancel := context.WithTimeout(page, 20*time.Second)
+			defer cancel()
+			if err := chromedp.Do(ctx, chromedp.Navigate(server.URL)); err != nil {
+				t.Fatal(err)
+			}
+			if err := fillWebRegisterProfile(ctx, registerProfileConfig{Name: "Fixture User", Birthdate: "2000-01-01"}); err != nil {
+				t.Fatal(err)
+			}
+			values, err := chromedp.Run(ctx, chromedp.Evaluate[[]string](`['name','age'].map(n=>document.querySelector('input[name="'+n+'"]').value)`))
+			if err != nil || len(values) != 2 || values[0] != "Fixture User" || values[1] != fmt.Sprint(time.Now().UTC().Year()-2000) {
+				t.Fatalf("profile values were appended instead of replaced: %v (%v)", values, err)
+			}
+		})
+	}
+}
+
+func TestBrowserAuthorizationSurvivesNavigation(t *testing.T) {
+	if os.Getenv("NEXORA_TEST_CHROME") != "1" {
+		t.Skip("set NEXORA_TEST_CHROME=1 for the local browser fixture")
+	}
+	for _, scenario := range []string{"stable", "navigation", "denied", "navigation-exhausted"} {
+		t.Run(scenario, func(t *testing.T) {
+			var csrfCalls, signInCalls atomic.Int32
+			const authURL = "https://auth.openai.com/oauth/authorize?post_login_add_password=true"
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/auth/csrf":
+					csrfCalls.Add(1)
+					if scenario == "navigation" || scenario == "navigation-exhausted" {
+						time.Sleep(150 * time.Millisecond)
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"csrfToken":"fixture-csrf"}`))
+				case "/api/auth/signin/openai":
+					signInCalls.Add(1)
+					if r.Method != "POST" || r.URL.Query().Get("post_login_add_password") != "true" || r.URL.Query().Get("login_hint") != "fixture@example.com" {
+						t.Error("retry lost its original password authorization flow")
+					}
+					if scenario == "denied" {
+						w.WriteHeader(http.StatusForbidden)
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = fmt.Fprintf(w, `{"url":%q}`, authURL)
+				case "/start", "/ready":
+					w.Header().Set("Content-Type", "text/html")
+					fmt.Fprint(w, "<html><body>Ready</body>")
+					if (scenario == "navigation" && r.URL.Path == "/start") || scenario == "navigation-exhausted" {
+						fmt.Fprint(w, `<script>const originalFetch=fetch.bind(window);window.fetch=(url,options)=>{if(url==='/api/auth/csrf')setTimeout(()=>location.replace('/ready'),20);return originalFetch(url,options)}</script>`)
+					}
+					fmt.Fprint(w, "</html>")
+				case "/favicon.ico":
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					t.Errorf("unexpected authorization fixture request: %s", r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer server.Close()
+			chrome, err := findSentinelChrome()
+			if err != nil {
+				t.Fatal(err)
+			}
+			opts := append([]chromedp.ExecAllocatorOption{}, chromedp.DefaultExecAllocatorOptions[:]...)
+			opts = append(opts, chromedp.ExecPath(chrome), chromedp.Flag("headless", "new"))
+			alloc, cancelAlloc := chromedp.NewExecAllocator(context.Background(), opts...)
+			defer cancelAlloc()
+			page, cancelPage := chromedp.NewContext(alloc)
+			defer cancelPage()
+			ctx, cancel := context.WithTimeout(page, 20*time.Second)
+			defer cancel()
+			if err := chromedp.Do(ctx, chromedp.Navigate(server.URL+"/start")); err != nil {
+				t.Fatal(err)
+			}
+			result, err := requestRegisterBrowserAuthorization(ctx, "fixture@example.com", "post_login_add_password", server.URL)
+			wantCSRF, wantSignIn := int32(1), int32(1)
+			switch scenario {
+			case "navigation":
+				wantCSRF = 2
+			case "navigation-exhausted":
+				wantCSRF, wantSignIn = 3, 0
+			}
+			if csrfCalls.Load() != wantCSRF || signInCalls.Load() != wantSignIn {
+				t.Fatalf("unexpected retry count: csrf=%d signin=%d err=%v", csrfCalls.Load(), signInCalls.Load(), err)
+			}
+			if scenario == "denied" || scenario == "navigation-exhausted" {
+				if err == nil {
+					t.Fatal("authorization rejection was treated as successful")
+				}
+			} else if err != nil || result != authURL {
+				t.Fatalf("authorization failed after page navigation: %v", err)
+			}
+		})
+	}
+}
+
 func TestBrowserForgotPasswordLocal(t *testing.T) {
 	if os.Getenv("NEXORA_TEST_CHROME") != "1" {
 		t.Skip("set NEXORA_TEST_CHROME=1 for local browser fixture")

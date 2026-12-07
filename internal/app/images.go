@@ -16,51 +16,62 @@ import (
 	"time"
 )
 
+type storedImage struct {
+	Rel  string
+	URL  string
+	Data []byte
+}
+
 func (s *Server) saveImage(r *http.Request, data []byte) (string, string, error) {
 	return s.saveImageWithBaseURL(r.Context(), s.baseURL(r), data)
 }
 
 func (s *Server) saveImageWithBaseURL(ctx context.Context, baseURL string, data []byte) (string, string, error) {
+	stored, err := s.storeImage(ctx, baseURL, data)
+	return stored.Rel, stored.URL, err
+}
+
+// storeImage returns the exact bytes saved so inline API results match the
+// uploaded image. Reference images do not pass through this storage path.
+func (s *Server) storeImage(ctx context.Context, baseURL string, data []byte) (storedImage, error) {
+	settings := s.imageStorageSettings()
+	webdav := settings.Mode == "webdav" || settings.Mode == "both"
+	r2 := settings.Mode == "r2" || settings.Mode == "r2_both"
+	if webdav || r2 {
+		data = compressPNGForUpload(ctx, data)
+	}
 	s.maybeCleanupOldImages()
 	sum := md5.Sum(data)
 	relDir := filepath.Join(time.Now().Format("2006"), time.Now().Format("01"), time.Now().Format("02"))
 	name := fmt.Sprintf("%d_%x%s", time.Now().Unix(), sum, imageFileExtension(data))
 	rel := filepath.ToSlash(filepath.Join(relDir, name))
-	settings := s.imageStorageSettings()
 	if settings.Mode == "local" || settings.Mode == "both" || settings.Mode == "r2_both" {
 		path := filepath.Join(s.imagesDir, relDir, name)
 		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-			return "", "", err
+			return storedImage{}, err
 		}
 		if err := os.WriteFile(path, data, 0644); err != nil {
-			return "", "", err
+			return storedImage{}, err
 		}
 	}
-	webdav := settings.Mode == "webdav" || settings.Mode == "both"
-	r2 := settings.Mode == "r2" || settings.Mode == "r2_both"
 	if webdav {
 		if err := settings.put(ctx, rel, data); err != nil {
-			return "", "", err
+			return storedImage{}, err
 		}
 	}
 	if r2 {
 		if err := settings.r2Put(ctx, rel, data); err != nil {
-			return "", "", err
+			return storedImage{}, err
 		}
 	}
 	entry := imageStorageEntry{Rel: rel, Size: int64(len(data)), CreatedAt: time.Now().Format(time.RFC3339), WebDAV: webdav, R2: r2}
 	if r2 {
 		entry.R2Key = settings.r2Key(rel)
-		if thumbnail, err := encodeImageThumbnail(data); err == nil {
-			if err := settings.r2Put(ctx, "thumbnails/"+rel+".jpg", thumbnail); err == nil {
-				entry.R2ThumbnailKey = settings.r2ThumbnailKey(rel)
-			}
-		}
 	}
 	if err := s.updateImageIndex(rel, &entry); err != nil {
-		return "", "", err
+		return storedImage{}, err
 	}
-	return rel, s.imageURL(baseURL, rel), nil
+	return storedImage{Rel: rel, URL: s.imageURL(baseURL, rel), Data: data}, nil
 }
 func (s *Server) recordOwner(id *Identity, rel string) {
 	if id == nil {
@@ -193,7 +204,8 @@ func (s *Server) listImages(r *http.Request, ownerFilter string) map[string]any 
 			return
 		}
 		pr := prompts[rel]
-		items = append(items, map[string]any{"rel": rel, "path": rel, "name": filepath.Base(rel), "date": createdAt[:10], "size": size, "url": s.imageURLForEntry(s.baseURL(r), rel, entry), "thumbnail_url": s.imageThumbnailURLForEntry(s.baseURL(r), rel, entry), "created_at": createdAt, "tags": tags[rel], "owner_id": owner, "prompt": strAny(pr["prompt"], ""), "storage": imageStorageMode(local, entry)})
+		url := s.imageURLForEntry(s.baseURL(r), rel, entry)
+		items = append(items, map[string]any{"rel": rel, "path": rel, "name": filepath.Base(rel), "date": createdAt[:10], "size": size, "url": url, "thumbnail_url": url, "created_at": createdAt, "tags": tags[rel], "owner_id": owner, "prompt": strAny(pr["prompt"], ""), "storage": imageStorageMode(local, entry)})
 	}
 	filepath.WalkDir(s.imagesDir, func(path string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !isImageFile(path) {
@@ -366,7 +378,7 @@ func (s *Server) handleImageDownloadSingle(w http.ResponseWriter, r *http.Reques
 }
 func (s *Server) handleThumbnail(w http.ResponseWriter, r *http.Request) {
 	rel := strings.TrimPrefix(r.URL.Path, "/image-thumbnails/")
-	s.serveThumbnail(w, r, rel)
+	s.serveStoredImage(w, r, rel)
 }
 func (s *Server) handleImageTags(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAdmin(w, r); !ok {

@@ -96,7 +96,7 @@ func TestLiveAccountRecovery(t *testing.T) {
 				continue
 			}
 			for _, n := range g.Nodes {
-				if n.Enabled {
+				if n.Enabled && allowRegisterProxyNode(n) {
 					s.register.cfg.Proxy = n.URL
 					break
 				}

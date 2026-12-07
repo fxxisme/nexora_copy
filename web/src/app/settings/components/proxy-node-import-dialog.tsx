@@ -9,7 +9,8 @@ import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle, DialogT
 import { Textarea } from "@/components/ui/textarea";
 import { importProxyNodes, type ProxyNodeImportResult } from "@/lib/api";
 
-export function ProxyNodeImportDialog({ existingURLs, onApply }: {
+export function ProxyNodeImportDialog({ existingURLs, residential, onApply }: {
+  residential: boolean;
   existingURLs: string[];
   onApply: (nodes: ProxyNodeImportResult["nodes"]) => void;
 }) {
@@ -23,7 +24,7 @@ export function ProxyNodeImportDialog({ existingURLs, onApply }: {
     if (!text.trim() || busy) return;
     setBusy(true);
     try {
-      const result = await importProxyNodes({ text, existing_urls: existingURLs });
+      const result = await importProxyNodes({ text: residential ? text.split(/\r?\n/).map((line) => line.trim() && !line.includes("://") ? `http://${line.trim()}` : line).join("\n") : text, residential, existing_urls: existingURLs });
       if (result.nodes.length > 0) onApply(result.nodes);
       const message = [
         result.added_count ? `已添加 ${result.added_count} 个` : "",

@@ -29,6 +29,8 @@ type RegisterStats struct {
 	Fail             int     `json:"fail"`
 	Done             int     `json:"done"`
 	Running          int     `json:"running"`
+	Queued           int     `json:"queued"`
+	PendingRepair    int     `json:"pending_repair_count"`
 	Threads          int     `json:"threads"`
 	ElapsedSeconds   float64 `json:"elapsed_seconds,omitempty"`
 	AvgSeconds       float64 `json:"avg_seconds,omitempty"`
@@ -49,6 +51,7 @@ type RegisterConfig struct {
 	Enabled          bool                      `json:"enabled"`
 	Mail             RegisterMailConfig        `json:"mail"`
 	Proxy            string                    `json:"proxy"`
+	ProxyAPI         RegisterProxyAPIConfig    `json:"proxy_api"`
 	Total            int                       `json:"total"`
 	Threads          int                       `json:"threads"`
 	Mode             string                    `json:"mode"`
@@ -75,6 +78,8 @@ type registerPendingPassword struct {
 	Email          string           `json:"email"`
 	Password       string           `json:"password"`
 	PasswordStatus string           `json:"password_status,omitempty"`
+	MFASecret      string           `json:"mfa_secret,omitempty"`
+	MFAStatus      string           `json:"mfa_status,omitempty"`
 	State          string           `json:"state"`
 	UpdatedAt      string           `json:"updated_at"`
 	Mailbox        *registerMailbox `json:"mailbox,omitempty"`
@@ -105,11 +110,15 @@ type registerService struct {
 	cancel                      context.CancelFunc
 	runFunc                     func(context.Context)
 	passwordStepProbe           func(context.Context, RegisterConfig) error
+	registerTaskRunner          func(context.Context, RegisterConfig, int) (bool, error)
 	mfaSessionFactory           func(string) (*registerSession, error)
 	recoverySessionFactory      func(string) (*registerSession, error)
 	passwordBrowserFactory      func(context.Context, *registerSession, Account, bool, func(context.Context, time.Time) (string, error)) (map[string]any, error)
 	signupBrowserFactory        func(context.Context, *registerSession, string, string, registerProfileConfig, func(context.Context, time.Time) (string, error)) (map[string]any, error)
 	passwordResetBrowserFactory func(context.Context, registerProvider, *registerMailbox, string, string) (map[string]any, error)
+	activeRegistrations         map[string]struct{}
+	proxyLeases                 *registerProxyLeasePool
+	proxyExitProbe              func(context.Context, string) (string, error)
 }
 
 func defaultRegisterConfig() RegisterConfig {
@@ -123,6 +132,7 @@ func defaultRegisterConfig() RegisterConfig {
 			Providers:           []map[string]any{},
 		},
 		Proxy:           "",
+		ProxyAPI:        RegisterProxyAPIConfig{Mode: "api", Protocol: "http"},
 		Total:           10,
 		Threads:         3,
 		Mode:            "total",
@@ -149,6 +159,7 @@ func normalizeRegisterConfig(raw RegisterConfig) RegisterConfig {
 func normalizeRegisterConfigWithOptions(raw RegisterConfig, hasAPIUseRegisterProxy bool) RegisterConfig {
 	cfg := defaultRegisterConfig()
 	cfg.Enabled = raw.Enabled
+	cfg.ProxyAPI = normalizeRegisterProxyAPI(raw.ProxyAPI)
 	if raw.Proxy != "" {
 		cfg.Proxy = strings.TrimSpace(raw.Proxy)
 	}
@@ -290,6 +301,14 @@ func (s *registerService) snapshot() RegisterConfig {
 	return s.snapshotLocked()
 }
 
+func (s *registerService) snapshotForAPI() RegisterConfig {
+	cfg := s.snapshot()
+	if s.server != nil {
+		cfg.Stats.PendingRepair = s.server.pendingRepairCount()
+	}
+	return cfg
+}
+
 func (s *registerService) appendLog(text, level string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -350,6 +369,36 @@ func (s *registerService) confirmPendingPassword(email, password string) error {
 		return s.saveLocked()
 	}
 	return errors.New("待接续密码记录不存在")
+}
+
+// Keep an enrollment checkpoint until the complete credentials are in the
+// pool. Password/state updates must not discard a key accepted upstream.
+func (s *registerService) savePendingMFA(email, status, secret string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.cfg.PendingPasswords {
+		item := &s.cfg.PendingPasswords[i]
+		if normalizeAccountEmail(item.Email) != normalizeAccountEmail(email) {
+			continue
+		}
+		item.MFAStatus = status
+		item.MFASecret = secret
+		item.UpdatedAt = nowISO()
+		return s.saveLocked()
+	}
+	// Standalone MFA setup already persists its key on the pooled account.
+	return nil
+}
+
+func (s *registerService) pendingMFAForEmail(email string) (string, string) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, item := range s.cfg.PendingPasswords {
+		if normalizeAccountEmail(item.Email) == normalizeAccountEmail(email) {
+			return strings.TrimSpace(item.MFASecret), item.MFAStatus
+		}
+	}
+	return "", ""
 }
 
 func (s *registerService) clearPendingPassword(email string) error {
@@ -443,6 +492,23 @@ func (s *registerService) update(body map[string]any) RegisterConfig {
 	}
 	if v, ok := body["proxy"]; ok {
 		cfg.Proxy = strings.TrimSpace(strAny(v, cfg.Proxy))
+	}
+	if v, ok := body["proxy_api"].(map[string]any); ok {
+		if enabled, ok := v["enabled"]; ok {
+			cfg.ProxyAPI.Enabled = boolAny(enabled, cfg.ProxyAPI.Enabled)
+		}
+		if endpoint, ok := v["url"]; ok {
+			cfg.ProxyAPI.URL = strings.TrimSpace(strAny(endpoint, cfg.ProxyAPI.URL))
+		}
+		if protocol, ok := v["protocol"]; ok {
+			cfg.ProxyAPI.Protocol = strings.TrimSpace(strAny(protocol, cfg.ProxyAPI.Protocol))
+		}
+		if mode, ok := v["mode"]; ok {
+			cfg.ProxyAPI.Mode = strings.TrimSpace(strAny(mode, cfg.ProxyAPI.Mode))
+		}
+		if template, ok := v["template"]; ok {
+			cfg.ProxyAPI.Template = strings.TrimSpace(strAny(template, cfg.ProxyAPI.Template))
+		}
 	}
 	if v, ok := body["total"]; ok {
 		cfg.Total = maxInt(intAny(v, cfg.Total), 1)
@@ -618,13 +684,15 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodGet:
-		writeJSON(w, 200, map[string]any{"register": s.register.snapshot()})
+		writeJSON(w, 200, map[string]any{"register": s.register.snapshotForAPI()})
 	case http.MethodPost:
 		var body map[string]any
 		if !readBody(w, r, &body) {
 			return
 		}
-		writeJSON(w, 200, map[string]any{"register": s.register.update(body)})
+		updated := s.register.update(body)
+		updated.Stats.PendingRepair = s.pendingRepairCount()
+		writeJSON(w, 200, map[string]any{"register": updated})
 	default:
 		writeErr(w, 405, "method not allowed")
 	}
@@ -639,10 +707,17 @@ func (s *Server) handleRegisterStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if cfg := s.register.snapshot(); cfg.Enabled || cfg.Stats.Running > 0 {
+		cfg.Stats.PendingRepair = s.pendingRepairCount()
 		writeJSON(w, 200, map[string]any{"register": cfg})
 		return
 	}
-	writeJSON(w, 200, map[string]any{"register": s.register.start("register")})
+	if err := validateRegisterProxyAPI(s.register.snapshot().ProxyAPI); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	cfg := s.register.start("register")
+	cfg.Stats.PendingRepair = s.pendingRepairCount()
+	writeJSON(w, 200, map[string]any{"register": cfg})
 }
 
 func (s *Server) handleRegisterStop(w http.ResponseWriter, r *http.Request) {
@@ -653,7 +728,9 @@ func (s *Server) handleRegisterStop(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 405, "method not allowed")
 		return
 	}
-	writeJSON(w, 200, map[string]any{"register": s.register.stop()})
+	cfg := s.register.stop()
+	cfg.Stats.PendingRepair = s.pendingRepairCount()
+	writeJSON(w, 200, map[string]any{"register": cfg})
 }
 
 func (s *Server) handleRegisterReset(w http.ResponseWriter, r *http.Request) {
@@ -664,7 +741,9 @@ func (s *Server) handleRegisterReset(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 405, "method not allowed")
 		return
 	}
-	writeJSON(w, 200, map[string]any{"register": s.register.reset()})
+	cfg := s.register.reset()
+	cfg.Stats.PendingRepair = s.pendingRepairCount()
+	writeJSON(w, 200, map[string]any{"register": cfg})
 }
 
 func (s *Server) handleRegisterOutlookPoolReset(w http.ResponseWriter, r *http.Request) {
@@ -694,7 +773,13 @@ func (s *Server) handleRegisterRepairAbnormal(w http.ResponseWriter, r *http.Req
 		writeErr(w, 405, "method not allowed")
 		return
 	}
-	writeJSON(w, 200, map[string]any{"register": s.register.repairAbnormal()})
+	if err := validateRegisterProxyAPI(s.register.snapshot().ProxyAPI); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	cfg := s.register.repairAbnormal()
+	cfg.Stats.PendingRepair = s.pendingRepairCount()
+	writeJSON(w, 200, map[string]any{"register": cfg})
 }
 
 func (s *Server) handleRegisterEvents(w http.ResponseWriter, r *http.Request) {
@@ -710,7 +795,7 @@ func (s *Server) handleRegisterEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	last := ""
-	if payload, err := json.Marshal(s.register.snapshot()); err == nil {
+	if payload, err := json.Marshal(s.register.snapshotForAPI()); err == nil {
 		last = string(payload)
 		_, _ = fmt.Fprintf(w, "data: %s\n\n", payload)
 		flusher.Flush()
@@ -723,7 +808,7 @@ func (s *Server) handleRegisterEvents(w http.ResponseWriter, r *http.Request) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			payload, _ := json.Marshal(s.register.snapshot())
+			payload, _ := json.Marshal(s.register.snapshotForAPI())
 			if string(payload) == last {
 				continue
 			}

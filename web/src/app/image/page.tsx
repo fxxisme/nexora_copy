@@ -50,6 +50,7 @@ import {
 const ACTIVE_CONVERSATION_STORAGE_KEY = "chatgpt2api:image_active_conversation_id";
 const IMAGE_SIZE_STORAGE_KEY = "chatgpt2api:image_last_size";
 const IMAGE_RESOLUTION_STORAGE_KEY = "chatgpt2api:image_last_resolution";
+const IMAGE_QUALITY_STORAGE_KEY = "chatgpt2api:image_last_quality";
 const IMAGE_COUNT_STORAGE_KEY = "chatgpt2api:image_last_count";
 const IMAGE_MODEL_STORAGE_KEY = "chatgpt2api:image_last_model";
 const HIGH_RESOLUTION_VALUES = new Set(["2k", "4k"]);
@@ -415,6 +416,7 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
   const [imageCount, setImageCount] = useState("1");
   const [imageSize, setImageSize] = useState("");
   const [imageResolution, setImageResolution] = useState("");
+  const [imageQuality, setImageQuality] = useState("auto");
   const [imageModel, setImageModel] = useState<ImageModel>("gpt-image-2");
   const [imageModels, setImageModels] = useState<ImageModel[]>(DEFAULT_IMAGE_MODELS);
   const [promptLibraryOpen, setPromptLibraryOpen] = useState(false);
@@ -591,9 +593,11 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
         const storedResolution =
           typeof window !== "undefined" ? window.localStorage.getItem(IMAGE_RESOLUTION_STORAGE_KEY) : null;
         const storedCount = typeof window !== "undefined" ? window.localStorage.getItem(IMAGE_COUNT_STORAGE_KEY) : null;
+        const storedQuality = typeof window !== "undefined" ? window.localStorage.getItem(IMAGE_QUALITY_STORAGE_KEY) : null;
         setImageSize(storedSize || "");
         setImageResolution(storedResolution || "");
         setImageCount(storedCount ? clampImageCount(storedCount) : "1");
+        setImageQuality(storedQuality || "auto");
 
         // 滚动位置表只在浏览器侧、首次进入时加载一次
         if (typeof window !== "undefined") {
@@ -848,6 +852,11 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
     }
     window.localStorage.removeItem(IMAGE_RESOLUTION_STORAGE_KEY);
   }, [canUseHighResolution, imageResolution]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    window.localStorage.setItem(IMAGE_QUALITY_STORAGE_KEY, imageQuality || "auto");
+  }, [imageQuality]);
 
   useEffect(() => {
     if (!canUseHighResolution && isHighResolution(imageResolution)) {
@@ -1272,6 +1281,7 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
     setImageCount(String(Math.max(1, turn.count || turn.images.length || 1)));
     setImageSize(turn.size);
     setImageResolution(!canUseHighResolution && isHighResolution(turn.resolution) ? "" : turn.resolution || "");
+    setImageQuality(turn.quality || "auto");
     setReferenceImages(turn.referenceImages);
     setReferenceImageFiles(
       turn.referenceImages.map((image) => dataUrlToFile(image.dataUrl, image.name, image.type)),
@@ -1356,8 +1366,8 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
           const taskId = image.taskId || image.id;
           submissionAttempts.set(taskId, (submissionAttempts.get(taskId) || 0) + 1);
           return activeTurn.mode === "edit"
-            ? createImageEditTask(taskId, referenceFiles, apiPrompt, activeTurn.model, activeTurn.size, activeTurn.resolution)
-            : createImageGenerationTask(taskId, apiPrompt, activeTurn.model, activeTurn.size, activeTurn.resolution);
+            ? createImageEditTask(taskId, referenceFiles, apiPrompt, activeTurn.model, activeTurn.size, activeTurn.resolution, activeTurn.quality)
+            : createImageGenerationTask(taskId, apiPrompt, activeTurn.model, activeTurn.size, activeTurn.resolution, activeTurn.quality);
         }));
         const accepted = outcomes.flatMap((outcome) => outcome.status === "fulfilled" ? [outcome.value] : []);
         if (accepted.length > 0) await applyTasks(accepted);
@@ -1650,6 +1660,7 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
       count: parsedCount,
       size: imageSize,
       resolution: canUseHighResolution || !isHighResolution(imageResolution) ? imageResolution : "",
+      quality: imageQuality,
       images: createLoadingImages(turnId, parsedCount),
       createdAt: now,
       status: "queued",
@@ -1831,6 +1842,7 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
               imageModels={imageModels}
               imageSize={imageSize}
               imageResolution={imageResolution}
+              imageQuality={imageQuality}
               canUseHighResolution={canUseHighResolution}
               availableQuota={availableQuota}
               activeTaskCount={activeTaskCount}
@@ -1857,6 +1869,7 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
               onImageModelChange={(model) => { if (isImageModel(model)) setImageModel(model); }}
               onImageSizeChange={setImageSize}
               onImageResolutionChange={setImageResolution}
+              onImageQualityChange={setImageQuality}
               onSubmit={handleSubmit}
               onPickReferenceImage={() => fileInputRef.current?.click()}
               onOpenPromptLibrary={() => setPromptLibraryOpen(true)}

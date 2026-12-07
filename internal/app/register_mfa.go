@@ -53,16 +53,21 @@ func writePrivateJSON(path string, value any) error {
 }
 
 func (s *Store) updateAccountMFA(token, status, secret string) error {
-	return s.UpdateAccounts(func(items []Account) []Account {
+	found := false
+	err := s.UpdateAccounts(func(items []Account) []Account {
 		for i := range items {
 			if items[i].AccessToken == token {
+				found = true
+				// A failed enrollment request cannot prove that a previously
+				// saved key is inactive, especially after an activation timeout.
+				if status == "failed" && strings.TrimSpace(ptrString(items[i].MFASecret)) != "" {
+					break
+				}
 				items[i].MFAStatus = status
-				if (status == "failed" || status == "pending") && items[i].Status == "正常" {
+				if (status == "failed" || status == "pending") && items[i].Status == "正常" && !items[i].RegistrationCompleted {
 					items[i].Status = "异常"
 				}
-				if status == "failed" {
-					items[i].MFASecret = nil
-				} else if secret != "" {
+				if secret != "" {
 					items[i].MFASecret = &secret
 				}
 				break
@@ -70,6 +75,13 @@ func (s *Store) updateAccountMFA(token, status, secret string) error {
 		}
 		return items
 	})
+	if err != nil {
+		return err
+	}
+	if !found {
+		return errors.New("save 2FA: account not found")
+	}
+	return nil
 }
 
 func registerMFAAccountID(accessToken string) string {
@@ -129,14 +141,12 @@ func (s *Server) handleAccountMFACode(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	var body struct {
-		AccessToken string `json:"access_token"`
-	}
-	if !readBody(w, r, &body) {
+	email, ok := readAccountEmail(w, r)
+	if !ok {
 		return
 	}
 	for _, account := range s.store.LoadAccounts() {
-		if account.AccessToken != body.AccessToken {
+		if accountEmailKey(account.Email) != email {
 			continue
 		}
 		if account.MFAStatus != "enabled" || account.MFASecret == nil {
@@ -162,15 +172,13 @@ func (s *Server) handleAccountMFASetup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	var body struct {
-		AccessToken string `json:"access_token"`
-	}
-	if !readBody(w, r, &body) {
+	email, ok := readAccountEmail(w, r)
+	if !ok {
 		return
 	}
 	var account *Account
 	for _, item := range s.store.LoadAccounts() {
-		if item.AccessToken == strings.TrimSpace(body.AccessToken) {
+		if accountEmailKey(item.Email) == email {
 			account = &item
 			break
 		}
@@ -185,11 +193,10 @@ func (s *Server) handleAccountMFASetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer releaseMFA()
-	for _, current := range s.store.LoadAccounts() {
-		if current.AccessToken == account.AccessToken {
-			account = &current
-			break
-		}
+	account = s.accountByEmail(email)
+	if account == nil {
+		writeErr(w, http.StatusNotFound, "account not found")
+		return
 	}
 	if account.MFAStatus != "failed" && account.MFAStatus != "pending" {
 		writeErr(w, http.StatusConflict, "仅支持 2FA 设置失败或待确认的账号")
@@ -204,7 +211,7 @@ func (s *Server) handleAccountMFASetup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
-	session, err := newRegisterSession(route.URL, 45, s.ensureCurlImpersonateBinary)
+	session, err := s.register.newRegisterTaskSession(route.URL, 45, s.ensureCurlImpersonateBinary)
 	if err != nil {
 		writeErr(w, http.StatusServiceUnavailable, "创建 2FA 会话失败")
 		return
@@ -213,7 +220,7 @@ func (s *Server) handleAccountMFASetup(w http.ResponseWriter, r *http.Request) {
 	session.proxyRoute = route
 	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 	defer cancel()
-	err = s.register.enableRegisterMFAWithFailover(ctx, session, account.AccessToken, uuid4())
+	err = s.register.completeRegisterMFA(ctx, session, *account, uuid4())
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, redactProxyTransportError(err, route.URL).Error())
 		return
@@ -254,9 +261,9 @@ func (s *registerSession) registerMFARequest(ctx context.Context, method, path, 
 		code := firstNonEmpty(payload.Error.Code, payload.Detail.Code)
 		switch code {
 		case "account_deactivated", "token_expired", "token_revoked", "token_invalidated", "unsupported_country_region_territory":
-			return nil, fmt.Errorf("HTTP %d code=%s", resp.StatusCode, code)
+			return nil, &registerMFAHTTPError{Path: path, Status: resp.StatusCode, Code: code}
 		default:
-			return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+			return nil, &registerMFAHTTPError{Path: path, Status: resp.StatusCode}
 		}
 	}
 	var result map[string]any
@@ -281,10 +288,29 @@ func isTransientRegisterNetworkError(err error) bool {
 	}
 	// Batch repair collects some upstream errors into strings before returning
 	// them to the coordinator. Preserve failover for the common proxy failures
-	// even after that wrapping has removed the original net.Error value. Do not
-	// classify a bare context deadline as transient: mailbox OTP timeouts should
-	// retain their recovery record instead of immediately retrying on every node.
+	// even after that wrapping has removed the original net.Error value. Mailbox
+	// OTP deadlines stay non-transient; auth/MFA request deadlines are handled
+	// below as proxy failures.
 	text := strings.ToLower(err.Error())
+	if strings.Contains(text, "context deadline exceeded") {
+		// A request timeout from auth.openai.com or the MFA endpoints usually
+		// means the selected egress is unusable and should rotate in a configured
+		// proxy group. Mailbox polling has a separate timeout budget; keep its
+		// recovery record instead of retrying the same OTP wait on every node.
+		for _, mailboxMarker := range []string{
+			"获取邮箱验证码失败",
+			"等待邮箱验证码",
+			"等待注册验证码",
+			"等待邮箱验证码中断",
+			"wait_email_code",
+			"mailboxes/",
+		} {
+			if strings.Contains(text, strings.ToLower(mailboxMarker)) {
+				return false
+			}
+		}
+		return true
+	}
 	for _, marker := range []string{
 		"connection reset by peer",
 		"connection refused",
@@ -293,6 +319,11 @@ func isTransientRegisterNetworkError(err error) bool {
 		": eof",
 		"tls handshake timeout",
 		"i/o timeout",
+		// Auth email resend throttling is tied to the egress/session route.
+		// A configured proxy group can retry the whole flow on another node;
+		// account-level quota errors use different markers and stay excluded.
+		"rate_limit_exceeded",
+		"email-otp/resend failed: status=429",
 		// Region rejection is tied to the egress IP, not to the mailbox.
 		// Treat it like a bad proxy node so a configured group can rotate.
 		"unsupported_country_region_territory",
@@ -334,7 +365,7 @@ func (s *registerService) nextRegisterMFAProxy(proxyRef string, current proxyRou
 		}
 		for step := 1; step < len(group.Nodes); step++ {
 			node := group.Nodes[(start+step)%len(group.Nodes)]
-			if node.Enabled && node.URL != "" && !attempted[node.URL] && !recentlyUnhealthyProxyNode(node, time.Now()) {
+			if node.Enabled && node.URL != "" && !attempted[node.URL] && !recentlyUnhealthyProxyNode(node, time.Now()) && allowRegisterProxyNode(node) {
 				return proxyRoute{URL: node.URL, NodeID: node.ID}, nil
 			}
 		}
@@ -344,6 +375,19 @@ func (s *registerService) nextRegisterMFAProxy(proxyRef string, current proxyRou
 }
 
 func (s *registerService) enableRegisterMFAWithFailover(ctx context.Context, session *registerSession, token, deviceID string) error {
+	_, err := s.enableRegisterMFAWithFailoverMode(ctx, session, token, deviceID, true)
+	return err
+}
+
+// enableRegisterMFAWithFailoverUnpersisted completes MFA for a registration
+// that has not entered the account pool yet. The returned secret is persisted
+// together with the completed account by the caller.
+func (s *registerService) enableRegisterMFAWithFailoverUnpersisted(ctx context.Context, session *registerSession, token, deviceID string) (string, error) {
+	return s.enableRegisterMFAWithFailoverMode(ctx, session, token, deviceID, false)
+}
+
+func (s *registerService) enableRegisterMFAWithFailoverMode(ctx context.Context, session *registerSession, token, deviceID string, persist bool) (string, error) {
+	s.bindRegisterNetworkRetry(session)
 	current := session
 	route := session.proxyRoute
 	proxyRef := strings.TrimSpace(s.snapshot().Proxy)
@@ -352,6 +396,14 @@ func (s *registerService) enableRegisterMFAWithFailover(ctx context.Context, ses
 	}
 	attempted := map[string]bool{route.URL: true}
 	var enrolledSecret string
+	if persist {
+		for _, account := range s.server.store.LoadAccounts() {
+			if account.AccessToken == token {
+				enrolledSecret = ptrString(account.MFASecret)
+				break
+			}
+		}
+	}
 	defer func() {
 		if current != session {
 			current.close()
@@ -384,7 +436,7 @@ func (s *registerService) enableRegisterMFAWithFailover(ctx context.Context, ses
 			factory := s.mfaSessionFactory
 			if factory == nil {
 				factory = func(proxyURL string) (*registerSession, error) {
-					return newRegisterSession(proxyURL, 45, s.server.ensureCurlImpersonateBinary)
+					return s.newRegisterTaskSession(proxyURL, 45, s.server.ensureCurlImpersonateBinary)
 				}
 			}
 			next, createErr := factory(newRoute.URL)
@@ -393,6 +445,7 @@ func (s *registerService) enableRegisterMFAWithFailover(ctx context.Context, ses
 			}
 			next.userAgent = current.userAgent
 			next.proxyRoute = newRoute
+			s.bindRegisterNetworkRetry(next)
 			next.acceptLanguage = current.acceptLanguage
 			next.secCHUA = current.secCHUA
 			next.secCHUAArch = current.secCHUAArch
@@ -420,45 +473,112 @@ func (s *registerService) enableRegisterMFAWithFailover(ctx context.Context, ses
 			}
 		}
 	}
-	return s.enableRegisterMFAWithRequest(ctx, token, request)
+	return s.enableRegisterMFAWithRequestResult(ctx, token, request, persist)
 }
 
 func (s *registerService) enableRegisterMFAWithRequest(ctx context.Context, token string, request func(string, map[string]string) (map[string]any, error)) (resultErr error) {
+	_, resultErr = s.enableRegisterMFAWithRequestResult(ctx, token, request, true)
+	return resultErr
+}
+
+func (s *registerService) enableRegisterMFAWithRequestResult(ctx context.Context, token string, request func(string, map[string]string) (map[string]any, error), persist bool) (secret string, resultErr error) {
 	store := s.server.store
+	email, savedSecret := "", ""
+	if persist {
+		found := false
+		for _, account := range store.LoadAccounts() {
+			if account.AccessToken != token {
+				continue
+			}
+			found = true
+			email = ptrString(account.Email)
+			savedSecret = ptrString(account.MFASecret)
+			if account.MFAStatus == "enabled" && strings.TrimSpace(ptrString(account.MFASecret)) != "" {
+				return ptrString(account.MFASecret), nil
+			}
+			break
+		}
+		if !found {
+			return "", errors.New("save 2FA: account not found; token must be saved before enrollment")
+		}
+	}
 	defer func() {
-		if isInvalidTokenErrorText(resultErr) || isAccountDeactivatedError(resultErr) {
+		// A bare 401 on the security-settings endpoint is not evidence that
+		// the token stopped working for /me or ordinary account requests.
+		var rejected *registerMFAHTTPError
+		settingsOnly := errors.As(resultErr, &rejected) && rejected.Status == http.StatusUnauthorized && rejected.Code == ""
+		if persist && !settingsOnly && (isInvalidTokenErrorText(resultErr) || isAccountDeactivatedError(resultErr)) {
 			_ = s.server.recordReLoginFailure(token, resultErr)
 		}
 	}()
 	setStatus := func(status, secret string) error { return store.updateAccountMFA(token, status, secret) }
-	enrollment, err := request("/enroll", map[string]string{"factor_type": "totp", "source": "settings"})
-	if err != nil {
-		if !errors.Is(err, context.Canceled) {
-			_ = setStatus("failed", "")
-		}
-		return fmt.Errorf("enroll: %w", err)
+	if !persist {
+		setStatus = func(string, string) error { return nil }
 	}
-	secret := strings.TrimSpace(strAny(enrollment["secret"], ""))
-	sessionID := strings.TrimSpace(strAny(enrollment["session_id"], ""))
+	var checkpoint registerMFAEnrollmentCheckpoint
+	if persist {
+		var err error
+		checkpoint, err = store.loadRegisterMFAEnrollment(email)
+		if err != nil {
+			return "", fmt.Errorf("读取 2FA 激活会话失败: %w", err)
+		}
+		if savedSecret != "" && (checkpoint.Secret != savedSecret || checkpoint.SessionID == "") {
+			proof, ok := ctx.Value(registerMFAInactiveProofKey{}).(registerMFAInactiveProof)
+			if !ok || proof.Email != normalizeAccountEmail(email) || proof.Token != token || proof.Secret != savedSecret {
+				return "", errRegisterMFAEnrollmentMissing
+			}
+			checkpoint = registerMFAEnrollmentCheckpoint{}
+		}
+		if savedSecret == "" && checkpoint.Secret != "" && checkpoint.TokenHash != registerMFATokenHash(token) {
+			return "", errRegisterMFAEnrollmentMissing
+		}
+	}
+	secret, sessionID := checkpoint.Secret, checkpoint.SessionID
 	if secret == "" || sessionID == "" {
-		_ = setStatus("failed", "")
-		return errors.New("enroll missing secret or session_id")
+		enrollment, err := request("/enroll", map[string]string{"factor_type": "totp", "source": "settings"})
+		if err != nil {
+			if !errors.Is(err, context.Canceled) {
+				_ = setStatus("failed", "")
+			}
+			return "", fmt.Errorf("enroll: %w", err)
+		}
+		secret = strings.TrimSpace(strAny(enrollment["secret"], ""))
+		sessionID = strings.TrimSpace(strAny(enrollment["session_id"], ""))
+		if secret == "" || sessionID == "" {
+			_ = setStatus("failed", "")
+			return "", errors.New("enroll missing secret or session_id")
+		}
+		if persist {
+			if err := store.saveRegisterMFAEnrollment(registerMFAEnrollmentCheckpoint{Email: email, Secret: secret, SessionID: sessionID, TokenHash: registerMFATokenHash(token)}); err != nil {
+				// Keep the seed even if saving its activation session fails.
+				_ = setStatus("pending", secret)
+				return "", fmt.Errorf("保存 2FA 激活会话失败: %w", err)
+			}
+		}
 	}
 	if err := setStatus("pending", secret); err != nil {
-		return fmt.Errorf("save pending 2FA: %w", err)
+		return "", fmt.Errorf("save pending 2FA: %w", err)
+	}
+	if persist {
+		if err := s.savePendingMFA(email, "pending", secret); err != nil {
+			return "", fmt.Errorf("save pending 2FA checkpoint: %w", err)
+		}
 	}
 	code, _, err := freshRegisterTOTP(ctx, secret)
 	if err != nil {
-		return err
+		return "", err
 	}
 	activation, err := request("/user/activate_enrollment", map[string]string{
 		"code": code, "factor_type": "totp", "session_id": sessionID,
 	})
 	if err != nil {
-		return fmt.Errorf("activate: %w", err)
+		return "", fmt.Errorf("activate: %w", err)
 	}
 	if activation["success"] != true {
-		return errors.New("activate returned success=false")
+		return "", errors.New("activate returned success=false")
+	}
+	if !persist {
+		return secret, nil
 	}
 	found := false
 	if err := store.UpdateAccounts(func(items []Account) []Account {
@@ -473,10 +593,16 @@ func (s *registerService) enableRegisterMFAWithRequest(ctx context.Context, toke
 		}
 		return items
 	}); err != nil {
-		return fmt.Errorf("save enabled 2FA: %w", err)
+		return "", fmt.Errorf("save enabled 2FA: %w", err)
 	}
 	if !found {
-		return errors.New("save enabled 2FA: account not found")
+		return "", errors.New("save enabled 2FA: account not found")
 	}
-	return nil
+	if err := s.savePendingMFA(email, "enabled", secret); err != nil {
+		return "", fmt.Errorf("save enabled 2FA checkpoint: %w", err)
+	}
+	if err := store.SaveDocument(registerMFAEnrollmentDocument(email), nil); err != nil {
+		return "", fmt.Errorf("clear completed 2FA session: %w", err)
+	}
+	return secret, nil
 }

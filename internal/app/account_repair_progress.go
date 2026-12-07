@@ -6,17 +6,19 @@ import (
 	"strings"
 )
 
-func selectAbnormalAccounts(accounts []Account, tokens []string) []Account {
-	want := make(map[string]bool, len(tokens))
-	for _, token := range tokens {
-		if token = strings.TrimSpace(token); token != "" {
-			want[token] = true
+func selectAbnormalAccounts(accounts []Account, emails []string) []Account {
+	want := make(map[string]bool, len(emails))
+	for _, email := range emails {
+		if email = normalizeAccountEmail(email); email != "" {
+			want[email] = true
 		}
 	}
 	selected := make([]Account, 0, len(want))
 	for _, account := range accounts {
-		if account.Status == "异常" && want[account.AccessToken] {
+		credentialPending := account.RegistrationCompleted && !registerCredentialsComplete(account) && account.Status == "正常"
+		if (account.Status == "异常" || credentialPending) && want[accountEmailKey(account.Email)] {
 			selected = append(selected, account)
+			delete(want, accountEmailKey(account.Email))
 		}
 	}
 	return selected
@@ -30,22 +32,17 @@ func (s *Server) handleAccountsRepairStart(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	var body struct {
-		AccessTokens   []string `json:"access_tokens"`
-		RecoveryEmails []string `json:"recovery_emails"`
-		RetryBlocked   bool     `json:"retry_blocked"`
-	}
-	if !readBody(w, r, &body) {
+	selection, ok := readAccountEmailSelection(w, r, false)
+	if !ok {
 		return
 	}
-	selected := selectAbnormalAccounts(s.store.LoadAccounts(), body.AccessTokens)
-	pending := s.selectPendingRegisterEmails(body.RecoveryEmails, body.RetryBlocked)
-	skipped := len(s.selectPendingRegisterEmails(body.RecoveryEmails, true)) - len(pending)
+	selected := selectAbnormalAccounts(s.store.LoadAccounts(), selection.Emails)
+	// Registration and repair share one continuation flow. Every pending
+	// mailbox/password record is submitted so a blocked classification produces
+	// a visible repair failure instead of silently retaining the record.
+	pending := s.selectPendingRegisterEmails(selection.Emails, true)
+	skipped := 0
 	if len(selected)+len(pending) == 0 {
-		if skipped > 0 {
-			writeErr(w, http.StatusBadRequest, "所选待接续账号需要人工处理，请查看号池中的原因，处理后单条重新检查")
-			return
-		}
 		writeErr(w, http.StatusBadRequest, "请选择异常账号")
 		return
 	}

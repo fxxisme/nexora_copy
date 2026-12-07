@@ -66,7 +66,7 @@ func (l *logService) addWithID(id, typ, summary string, detail map[string]any) {
 	f.Write([]byte{'\n'})
 }
 
-func (s *Server) logCallStart(id *Identity, endpoint, model, action, requestText string) string {
+func (s *Server) logCallStart(id *Identity, endpoint, model, action, requestText string, taskID ...string) string {
 	callID := randID(8)
 	s.logMu.Lock()
 	if s.callStarts != nil {
@@ -74,6 +74,9 @@ func (s *Server) logCallStart(id *Identity, endpoint, model, action, requestText
 	}
 	s.logMu.Unlock()
 	detail := map[string]any{"call_id": callID, "endpoint": endpoint, "model": model, "action": action, "status": "started"}
+	if len(taskID) > 0 && taskID[0] != "" {
+		detail["task_id"] = taskID[0]
+	}
 	if id != nil {
 		detail["subject_id"] = id.ID
 		detail["role"] = id.Role
@@ -84,6 +87,38 @@ func (s *Server) logCallStart(id *Identity, endpoint, model, action, requestText
 	}
 	s.logSvc.addWithID(callID, "call", action+"开始", detail)
 	return callID
+}
+
+func (l *logService) startedImageTaskCallID(ownerID, taskID string) string {
+	if l == nil || l.store == nil || ownerID == "" || taskID == "" {
+		return ""
+	}
+	rows, err := l.store.db.Query("SELECT id, payload FROM app_logs WHERE log_type = 'call' AND outcome = 'started' AND endpoint IN ('/api/image-tasks/generations', '/api/image-tasks/edits')")
+	if err != nil {
+		log.Printf("storage find image task call: %v", err)
+		return ""
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, payload string
+		if err := rows.Scan(&id, &payload); err != nil {
+			log.Printf("storage scan image task call: %v", err)
+			return ""
+		}
+		var item struct {
+			Detail struct {
+				TaskID    string `json:"task_id"`
+				SubjectID string `json:"subject_id"`
+			} `json:"detail"`
+		}
+		if json.Unmarshal([]byte(payload), &item) == nil && item.Detail.TaskID == taskID && item.Detail.SubjectID == ownerID {
+			return id
+		}
+	}
+	if err := rows.Err(); err != nil {
+		log.Printf("storage read image task calls: %v", err)
+	}
+	return ""
 }
 
 func (s *Server) logCallSuccess(callID, endpoint, model, action string, extra map[string]any) {

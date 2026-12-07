@@ -11,9 +11,9 @@ func TestAccountsUpdateBatchStatus(t *testing.T) {
 	s := &Server{cfg: Config{AuthKey: "admin-key"}, store: NewStore(t.TempDir()), mux: http.NewServeMux()}
 	s.routes()
 	if err := s.store.SaveAccounts([]Account{
-		{AccessToken: "first", Status: "正常"},
-		{AccessToken: "second", Status: "异常"},
-		{AccessToken: "third", Status: "正常"},
+		{AccessToken: "first", Email: emailIdentityTestPtr("first@example.com"), Status: "正常"},
+		{AccessToken: "second", Email: emailIdentityTestPtr("second@example.com"), Status: "异常"},
+		{AccessToken: "third", Email: emailIdentityTestPtr("third@example.com"), Status: "正常"},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -26,16 +26,16 @@ func TestAccountsUpdateBatchStatus(t *testing.T) {
 		s.mux.ServeHTTP(rec, req)
 		return rec
 	}
-	if rec := request("", `{"access_tokens":["first"],"status":"禁用"}`); rec.Code != http.StatusUnauthorized {
+	if rec := request("", `{"emails":["first@example.com"],"status":"禁用"}`); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("unauthorized status=%d", rec.Code)
 	}
-	if rec := request("admin-key", `{"access_tokens":["first"],"status":"异常"}`); rec.Code != http.StatusBadRequest {
+	if rec := request("admin-key", `{"emails":["first@example.com"],"status":"异常"}`); rec.Code != http.StatusBadRequest {
 		t.Fatalf("invalid status=%d", rec.Code)
 	}
-	if rec := request("admin-key", `{"access_tokens":["first",1],"status":"禁用"}`); rec.Code != http.StatusBadRequest {
+	if rec := request("admin-key", `{"emails":["first@example.com",1],"status":"禁用"}`); rec.Code != http.StatusBadRequest {
 		t.Fatalf("invalid token status=%d", rec.Code)
 	}
-	if rec := request("admin-key", `{"access_tokens":["first","second","missing"],"status":"禁用"}`); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"updated":2`) {
+	if rec := request("admin-key", `{"emails":["first@example.com","second@example.com","missing@example.com"],"status":"禁用"}`); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"updated":2`) {
 		t.Fatalf("batch status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	accounts := s.store.LoadAccounts()

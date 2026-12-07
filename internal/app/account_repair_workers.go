@@ -20,7 +20,7 @@ type accountRepairProxy struct {
 // assignment or global proxy. Login, token refresh and MFA share this route.
 func (s *Server) accountLoginProxyRoute(ctx context.Context, account Account) (proxyRoute, error) {
 	if selected, ok := ctx.Value(accountRepairProxyKey{}).(accountRepairProxy); ok {
-		return selected.route, nil
+		return selected.route.current(), nil
 	}
 	return s.selectedProxyRouteForAccount(account)
 }
@@ -35,9 +35,9 @@ func (s *Server) newAccountLoginClient(ctx context.Context, account Account) (*U
 
 func (s *registerService) accountRepairProxyRoute(ctx context.Context) (proxyRoute, error) {
 	if selected, ok := ctx.Value(accountRepairProxyKey{}).(accountRepairProxy); ok {
-		return selected.route, nil
+		return selected.route.current(), nil
 	}
-	return s.resolveRegisterProxy(s.snapshot().Proxy)
+	return s.resolveRegisterTaskProxy(ctx, s.snapshot())
 }
 
 func reportAccountRepairProgress(ctx context.Context, stage string) {
@@ -139,7 +139,8 @@ func accountRepairTargets(accounts []Account, pending []string) []accountRepairT
 	targets := []accountRepairTarget{}
 	seen := map[string]bool{}
 	for _, account := range accounts {
-		if account.Status != "异常" || account.AccessToken == "" {
+		credentialPending := account.RegistrationCompleted && !registerCredentialsComplete(account) && account.Status == "正常"
+		if (account.Status != "异常" && !credentialPending) || account.AccessToken == "" {
 			continue
 		}
 		email := strings.TrimSpace(ptrString(account.Email))
@@ -176,14 +177,18 @@ func (s *Server) repairAccountTarget(ctx context.Context, target accountRepairTa
 	if s.register != nil {
 		ref = strings.TrimSpace(s.register.snapshot().Proxy)
 	}
-	if ref != "" {
+	if s.register != nil && s.register.snapshot().ProxyAPI.Enabled {
+		ref = "dynamic"
+		route, err = s.register.resolveRegisterTaskProxy(ctx, s.register.snapshot(), index)
+	} else if ref != "" {
 		route, err = s.register.resolveRegisterProxy(ref)
 	} else if !target.pending {
-		route, err = s.selectedProxyRouteForAccount(target.account)
+		route, err = s.selectedProxyRouteForAccountFiltered(target.account, allowRegisterProxyNode)
 	}
 	if err != nil {
 		return fmt.Errorf("选择修复代理失败: %w", err)
 	}
+	defer route.release()
 	attempted := map[string]bool{}
 	for {
 		if route.URL != "" {
@@ -222,6 +227,14 @@ func (s *Server) repairAccountTargetOnRoute(ctx context.Context, target accountR
 	var err error
 	if route.NodeID != "" {
 		reportAccountRepairProgress(ctx, "修复代理节点["+route.NodeID+"]")
+	} else if ref == "dynamic" {
+		message := "修复使用本任务独占的 Sticky 住宅代理"
+		if s.register != nil && s.register.snapshot().ProxyAPI.Mode == "session" {
+			message = "修复使用本任务独立的住宅代理会话"
+		} else if s.register != nil && s.register.snapshot().ProxyAPI.Mode == "rotating" {
+			message = "修复使用账密 Rotating IP 住宅网关"
+		}
+		reportAccountRepairProgress(ctx, message)
 	} else if route.URL != "" {
 		reportAccountRepairProgress(ctx, "修复使用固定代理")
 	} else {

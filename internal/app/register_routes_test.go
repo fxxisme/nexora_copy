@@ -68,4 +68,10 @@ func TestRegisterRoutesAreAvailableToAdmin(t *testing.T) {
 	if status, cfg := request(http.MethodPost, "/api/register/reset", "", true); status != http.StatusOK || cfg.Enabled {
 		t.Fatalf("reset register response: status=%d config=%+v", status, cfg)
 	}
+	if status, cfg := request(http.MethodPost, "/api/register/repair", "", true); status != http.StatusOK || !cfg.Enabled || cfg.Stats.JobKind != "repair_abnormal" {
+		t.Fatalf("register repair response: status=%d config=%+v", status, cfg)
+	}
+	if status, cfg := request(http.MethodPost, "/api/register/reset", "", true); status != http.StatusOK || cfg.Enabled {
+		t.Fatalf("reset after register repair: status=%d config=%+v", status, cfg)
+	}
 }

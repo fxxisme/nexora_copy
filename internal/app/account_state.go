@@ -57,6 +57,15 @@ func isAccountDeactivatedError(err error) bool {
 		strings.Contains(text, `"error": "account_deactivated"`)
 }
 
+func isIdentityVerificationError(err error) bool {
+	if err == nil {
+		return false
+	}
+	text := strings.ToLower(err.Error())
+	return strings.Contains(text, "/verify-your-identity") ||
+		strings.Contains(text, "identity_verification")
+}
+
 func isAutoConversationModelNotFound(err error, model string) bool {
 	if err == nil || normalizeTextModelOptions(model).Model != "auto" {
 		return false
@@ -188,7 +197,7 @@ func (s *Server) markAccountFailure(token string, err error, image bool, model s
 				if s.cfg.AutoRemoveRateLimitedAccounts {
 					accounts = append(accounts[:i], accounts[i+1:]...)
 				}
-			} else if isAccountDeactivatedError(err) {
+			} else if isAccountDeactivatedError(err) || isIdentityVerificationError(err) {
 				accounts[i].Status = "封号"
 				accounts[i].Quota = 0
 			} else if isInvalidTokenErrorText(err) || (!image && isAutoConversationModelNotFound(err, model)) {
@@ -217,7 +226,7 @@ func applyAccountFailureState(account *Account, err error, now string) {
 	account.Fail++
 	account.WindowFail++
 	account.LastUsedAt = &now
-	if isAccountDeactivatedError(err) {
+	if isAccountDeactivatedError(err) || isIdentityVerificationError(err) {
 		account.Status = "封号"
 		account.Quota = 0
 	} else if account.Status == "封号" {

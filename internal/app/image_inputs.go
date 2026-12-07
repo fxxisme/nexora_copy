@@ -32,6 +32,7 @@ type imageEditRequest struct {
 	N              int
 	Size           string
 	Resolution     string
+	Quality        string
 	ResponseFormat string
 	Inputs         [][]byte
 	Markup         []byte
@@ -81,6 +82,7 @@ func parseJSONImageEditBody(ctx context.Context, body map[string]any) (imageEdit
 		N:              n,
 		Size:           strings.TrimSpace(strAny(body["size"], "")),
 		Resolution:     strings.TrimSpace(strAny(body["resolution"], "")),
+		Quality:        strings.TrimSpace(strAny(body["quality"], "")),
 		ResponseFormat: strings.TrimSpace(strAny(body["response_format"], "")),
 	}
 	if _, hasMask := body["mask"]; hasMask {
@@ -146,6 +148,7 @@ func parseMultipartImageEditRequest(r *http.Request) (imageEditRequest, error) {
 		N:              n,
 		Size:           strings.TrimSpace(r.FormValue("size")),
 		Resolution:     strings.TrimSpace(r.FormValue("resolution")),
+		Quality:        strings.TrimSpace(r.FormValue("quality")),
 		ResponseFormat: strings.TrimSpace(r.FormValue("response_format")),
 	}
 	if r.MultipartForm == nil {

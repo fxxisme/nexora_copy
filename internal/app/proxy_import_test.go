@@ -106,3 +106,16 @@ func TestHandleProxyNodeImportRequiresAdminAndDoesNotPersist(t *testing.T) {
 		t.Fatalf("import result = %+v", result)
 	}
 }
+
+func TestResidentialImportPreservesSessionAndExplicitScheme(t *testing.T) {
+	const address = "demo-region-Rand-sid-Mixed19-t-5:example@proxy.example:3000"
+	result, err := parseProxyNodeImport(proxyNodeImportRequest{Residential: true, Text: address + "\nsocks5://" + address})
+	if err != nil || len(result.Nodes) != 2 {
+		t.Fatalf("imported %d nodes: %v", len(result.Nodes), err)
+	}
+	for i, scheme := range []string{"http://", "socks5://"} {
+		if result.Nodes[i].URL != scheme+address {
+			t.Errorf("node %d protocol or credentials changed", i)
+		}
+	}
+}

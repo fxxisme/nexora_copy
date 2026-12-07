@@ -159,6 +159,13 @@ func (s *Server) recoverUnfinishedTasks() error {
 		if !updated {
 			continue
 		}
+		if callID := s.logSvc.startedImageTaskCallID(task.OwnerID, task.ID); callID != "" {
+			endpoint, action := "/api/image-tasks/generations", "文生图任务"
+			if task.Mode == "edit" {
+				endpoint, action = "/api/image-tasks/edits", "图生图任务"
+			}
+			s.logCallFailure(callID, endpoint, task.Model, action, errors.New("server restarted"), map[string]any{"task_id": task.ID})
+		}
 		changed = true
 	}
 	if changed {
@@ -408,6 +415,7 @@ func (s *Server) handleImageTaskGeneration(w http.ResponseWriter, r *http.Reques
 		N            int    `json:"n"`
 		Size         string `json:"size"`
 		Resolution   string `json:"resolution"`
+		Quality      string `json:"quality"`
 	}
 	if !readBody(w, r, &b) {
 		return
@@ -418,7 +426,7 @@ func (s *Server) handleImageTaskGeneration(w http.ResponseWriter, r *http.Reques
 	if b.N > 4 {
 		b.N = 4
 	}
-	t := ImageTask{ID: firstNonEmpty(strings.TrimSpace(b.ClientTaskID), randID(8)), OwnerID: id.ID, Status: "queued", Terminal: false, Mode: "generate", Model: b.Model, Size: b.Size, Resolution: b.Resolution, RequestedCount: b.N, PendingCount: b.N, StageCode: "queued", StageLabel: "排队中", CreatedAt: nowISO(), UpdatedAt: nowISO()}
+	t := ImageTask{ID: firstNonEmpty(strings.TrimSpace(b.ClientTaskID), randID(8)), OwnerID: id.ID, Status: "queued", Terminal: false, Mode: "generate", Model: b.Model, Size: b.Size, Resolution: b.Resolution, Quality: b.Quality, RequestedCount: b.N, PendingCount: b.N, StageCode: "queued", StageLabel: "排队中", CreatedAt: nowISO(), UpdatedAt: nowISO()}
 	existing, created, runner, err := s.admitImageTask(t)
 	if err != nil {
 		if errors.Is(err, errImageTaskQueueFull) {
@@ -438,7 +446,7 @@ func (s *Server) handleImageTaskGeneration(w http.ResponseWriter, r *http.Reques
 			runner.release()
 		}
 	}()
-	callID := s.logCallStart(id, "/api/image-tasks/generations", b.Model, "文生图任务", b.Prompt)
+	callID := s.logCallStart(id, "/api/image-tasks/generations", b.Model, "文生图任务", b.Prompt, t.ID)
 	if err := s.checkContent(b.Prompt); err != nil {
 		t.Status = "error"
 		t.Error = err.Error()
@@ -532,7 +540,7 @@ func (s *Server) handleImageTaskGeneration(w http.ResponseWriter, r *http.Reques
 		runCtx, stop := context.WithTimeout(ctx, s.imageRequestTimeout())
 		defer stop()
 		generated, generationErr := collectImageTaskGenerations(runCtx, b.N, func(ctx context.Context) ([]upstreamImageResult, error) {
-			return s.generateImageWithPool(ctx, b.Prompt, b.Model, b.Size, b.Resolution, nil)
+			return s.generateImageWithPool(ctx, appendImageQualityPrompt(b.Prompt, b.Quality), b.Model, b.Size, b.Resolution, nil)
 		})
 		if runCtx.Err() != nil {
 			settle("canceled", "canceled", nil)
@@ -608,10 +616,11 @@ func (s *Server) handleImageTaskEdit(w http.ResponseWriter, r *http.Request) {
 	}
 	prompt := r.FormValue("prompt")
 	model := r.FormValue("model")
+	quality := r.FormValue("quality")
 	if model == "" {
 		model = "gpt-image-2"
 	}
-	t := ImageTask{ID: firstNonEmpty(strings.TrimSpace(r.FormValue("client_task_id")), randID(8)), OwnerID: id.ID, Status: "queued", Terminal: false, Mode: "edit", Model: model, Size: r.FormValue("size"), Resolution: r.FormValue("resolution"), RequestedCount: 1, PendingCount: 1, StageCode: "queued", StageLabel: "排队中", CreatedAt: nowISO(), UpdatedAt: nowISO()}
+	t := ImageTask{ID: firstNonEmpty(strings.TrimSpace(r.FormValue("client_task_id")), randID(8)), OwnerID: id.ID, Status: "queued", Terminal: false, Mode: "edit", Model: model, Size: r.FormValue("size"), Resolution: r.FormValue("resolution"), Quality: quality, RequestedCount: 1, PendingCount: 1, StageCode: "queued", StageLabel: "排队中", CreatedAt: nowISO(), UpdatedAt: nowISO()}
 	existing, created, runner, err := s.admitImageTask(t)
 	if err != nil {
 		if errors.Is(err, errImageTaskQueueFull) {
@@ -631,7 +640,7 @@ func (s *Server) handleImageTaskEdit(w http.ResponseWriter, r *http.Request) {
 			runner.release()
 		}
 	}()
-	callID := s.logCallStart(id, "/api/image-tasks/edits", model, "图生图任务", prompt)
+	callID := s.logCallStart(id, "/api/image-tasks/edits", model, "图生图任务", prompt, t.ID)
 	if err := s.checkContent(prompt); err != nil {
 		t.Status = "error"
 		t.Error = err.Error()
@@ -759,7 +768,7 @@ func (s *Server) handleImageTaskEdit(w http.ResponseWriter, r *http.Request) {
 		runCtx, stop := context.WithTimeout(ctx, s.imageRequestTimeout())
 		defer stop()
 		generationStart := time.Now()
-		items, err := s.generateImageWithPool(runCtx, prompt, model, task.Size, task.Resolution, inputs)
+		items, err := s.generateImageWithPool(runCtx, appendImageQualityPrompt(prompt, task.Quality), model, task.Size, task.Resolution, inputs)
 		generationMS := time.Since(generationStart).Milliseconds()
 		if err == nil && len(items) == 0 {
 			err = errors.New("image generation returned no images")
@@ -1020,13 +1029,13 @@ func (s *Server) resolveChatStreamImages(ctx context.Context, r *http.Request, i
 		if err != nil {
 			continue
 		}
-		rel, url, err := s.saveImage(r, bytes)
+		stored, err := s.storeImage(r.Context(), s.baseURL(r), bytes)
 		if err != nil {
 			continue
 		}
-		s.recordOwner(id, rel)
-		s.recordPrompt(rel, fallbackText, isEdit)
-		data = append(data, map[string]any{"url": url, "b64_json": base64.StdEncoding.EncodeToString(bytes), "revised_prompt": fallbackText})
+		s.recordOwner(id, stored.Rel)
+		s.recordPrompt(stored.Rel, fallbackText, isEdit)
+		data = append(data, map[string]any{"url": stored.URL, "b64_json": base64.StdEncoding.EncodeToString(stored.Data), "revised_prompt": fallbackText})
 	}
 	if len(data) == 0 {
 		return fallbackText, false
@@ -1071,16 +1080,16 @@ func (s *Server) handleChatStreamImage(w http.ResponseWriter, r *http.Request, i
 	}
 	data := []map[string]any{}
 	for _, res := range items {
-		rel, url, err := s.saveImage(r, res.Bytes)
+		stored, err := s.storeImage(r.Context(), s.baseURL(r), res.Bytes)
 		if err != nil {
 			s.refundImage(id, 1)
 			sse(w, map[string]any{"type": "conversation.error", "error": err.Error(), "done": true})
 			sseDone(w)
 			return
 		}
-		s.recordOwner(id, rel)
-		s.recordPrompt(rel, prompt, len(extractChatImages(b)) > 0)
-		data = append(data, map[string]any{"url": url, "b64_json": base64.StdEncoding.EncodeToString(res.Bytes), "revised_prompt": firstNonEmpty(res.RevisedPrompt, prompt)})
+		s.recordOwner(id, stored.Rel)
+		s.recordPrompt(stored.Rel, prompt, len(extractChatImages(b)) > 0)
+		data = append(data, map[string]any{"url": stored.URL, "b64_json": base64.StdEncoding.EncodeToString(stored.Data), "revised_prompt": firstNonEmpty(res.RevisedPrompt, prompt)})
 		break
 	}
 	text := buildChatImageMarkdown(data)

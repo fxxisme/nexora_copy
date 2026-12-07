@@ -18,8 +18,8 @@ func TestPendingAuthorizationFailureRetainsCauseBeforeTruncation(t *testing.T) {
 		cause    error
 		attempts int
 	}{
-		{"eof", io.EOF, 2},
-		{"reset", syscall.ECONNRESET, 1},
+		{"eof", io.EOF, 3},
+		{"reset", syscall.ECONNRESET, 3},
 		{"canceled", context.Canceled, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -1,7 +1,7 @@
 "use client";
 
 import { ChevronDown, LoaderCircle, PlugZap, Plus, RefreshCw, Save, Trash2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
@@ -117,12 +117,19 @@ export function NetworkSection() {
 
   useEffect(() => { void loadProxyView(); }, []);
 
+  const nodeTextInput = useRef<HTMLTextAreaElement>(null);
+
   const editProxyGroup = (group: ProxyGroup) => {
     setSelectedGroupID(group.id);
     setGroupName(group.name);
     setGroupStrategy(group.strategy);
     setNodeURLs(group.nodes.map((node) => node.url).join("\n"));
     setNodeLimits(Object.fromEntries(group.nodes.map((node) => [node.url, String(node.image_concurrency_limit)])));
+  };
+
+  const openGroupEditor = (group: ProxyGroup) => {
+    editProxyGroup(group);
+    nodeTextInput.current?.focus();
   };
 
   const resetProxyGroup = () => {
@@ -133,7 +140,8 @@ export function NetworkSection() {
     setNodeLimits({});
   };
 
-  const parsedNodeURLs = nodeURLs.split(/\r?\n/).map((url) => url.trim()).filter(Boolean);
+  const residential = groupName.trim() === "住宅";
+  const parsedNodeURLs = nodeURLs.split(/\r?\n/).map((url) => url.trim()).filter(Boolean).map((url) => residential && !url.includes("://") ? `http://${url}` : url);
 
   const applyImportedNodes = (nodes: Array<{ url: string; image_concurrency_limit: number }>) => {
     setNodeURLs((current) => [current.trim(), ...nodes.map((node) => node.url)].filter(Boolean).join("\n"));
@@ -150,7 +158,7 @@ export function NetworkSection() {
       return !Number.isInteger(value) || value < 0 || value > 10000;
     })) { toast.error("节点生图并发需为 0 到 10000 的整数"); return; }
     const existingGroup = groups.find((group) => group.id === selectedGroupID);
-    const existingNodes = existingGroup?.nodes ?? [];
+    const existingNodes = new Map(existingGroup?.nodes.map((node) => [node.url, node]));
     setGroupsBusy(true);
     try {
       const response = await saveProxyGroup({
@@ -161,7 +169,7 @@ export function NetworkSection() {
         enabled: existingGroup?.enabled ?? true,
         notes: existingGroup?.notes ?? "",
         nodes: parsedNodeURLs.map((url) => {
-          const existing = existingNodes.find((node) => node.url === url);
+          const existing = existingNodes.get(url);
           return { id: existing?.id, name: existing?.name, url, enabled: existing?.enabled, image_concurrency_limit: Number(nodeLimits[url] ?? existing?.image_concurrency_limit ?? 0), notes: existing?.notes };
         }),
       });
@@ -301,11 +309,12 @@ export function NetworkSection() {
         {groups.map((group) => (
           <div key={group.id} className="rounded-xl border border-stone-200 bg-white p-3">
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <button type="button" className="min-w-0 flex-1 text-left" onClick={() => editProxyGroup(group)}>
+              <button type="button" className="min-w-0 flex-1 text-left" onClick={() => openGroupEditor(group)}>
                 <span className="block truncate text-sm font-medium text-stone-800">{group.name}</span>
                 <span className="text-xs text-stone-500">{group.nodes.length} 个节点 · {PROXY_STRATEGY_LABELS[group.strategy]} · {PROXY_HEALTH_LABELS[group.health.state]}</span>
               </button>
               <div className="flex gap-2">
+                <Button type="button" variant="outline" className="h-8 rounded-lg" disabled={groupsBusy} aria-label={`编辑代理组 ${group.name}`} onClick={() => openGroupEditor(group)}>编辑</Button>
                 <Button type="button" variant="outline" className="h-8 rounded-lg" disabled={groupsBusy} onClick={() => void handleTestProxyGroup(group)}>
                   {testingGroupID === group.id ? <LoaderCircle className="size-3.5 animate-spin" /> : <PlugZap className="size-3.5" />}测试
                 </Button>
@@ -358,34 +367,14 @@ export function NetworkSection() {
           </div>
         ))}
         <div className="grid gap-3 md:grid-cols-2">
-          <Input value={groupName} onChange={(event) => setGroupName(event.target.value)} placeholder="代理组名称" className={INPUT_CLASS} />
+          <Input aria-label="代理组名称" value={groupName} onChange={(event) => setGroupName(event.target.value)} placeholder="代理组名称" className={INPUT_CLASS} />
           <select value={groupStrategy} onChange={(event) => setGroupStrategy(event.target.value as ProxyGroup["strategy"])} className="h-10 rounded-xl border border-stone-200 bg-white px-3 text-sm">
             <option value="round_robin">轮询</option><option value="request_random">每请求随机</option><option value="time_window">时间窗口</option>
           </select>
-          <Textarea value={nodeURLs} onChange={(event) => setNodeURLs(event.target.value)} placeholder={'每行一个代理 URL\nhttp://127.0.0.1:7890\nsocks5h://127.0.0.1:1080'} className="min-h-24 rounded-xl border-stone-200 bg-white font-mono text-xs md:col-span-2" />
-          <p className="text-xs text-muted-foreground md:col-span-2">SOCKS 节点支持 socks://host:port:user:pass、socks5h://host:port:user:pass，也支持标准的 socks5://user:pass@host:port。</p>
+          <Textarea ref={nodeTextInput} aria-label="节点地址（每行一个）" rows={12} wrap="off" spellCheck={false} value={nodeURLs} onChange={(event) => setNodeURLs(event.target.value)} placeholder={'每行一个代理 URL\nhttp://127.0.0.1:7890\nsocks5h://127.0.0.1:1080'} className="min-h-24 rounded-xl border-stone-200 bg-white font-mono text-xs md:col-span-2" />
+          <p className="text-xs text-muted-foreground md:col-span-2">{residential && "住宅组默认 HTTP，可直接粘贴 用户名:密码@主机:端口。"}SOCKS 节点支持 socks://host:port:user:pass、socks5h://host:port:user:pass，也支持标准的 socks5://user:pass@host:port。</p>
         </div>
-        <div className="flex justify-end"><ProxyNodeImportDialog existingURLs={parsedNodeURLs} onApply={applyImportedNodes} /></div>
-        {parsedNodeURLs.length > 0 ? (
-          <div className="space-y-2">
-            <div className="grid grid-cols-[minmax(0,1fr)_7rem] gap-3 text-xs text-stone-500">
-              <span>节点</span><span>生图并发上限</span>
-            </div>
-            {parsedNodeURLs.map((url, index) => (
-              <div key={`${url}-${index}`} className="grid grid-cols-[minmax(0,1fr)_7rem] items-center gap-3">
-                <span className="truncate font-mono text-xs text-stone-700" title={url}>{url}</span>
-                <Input
-                  type="number" min={0} max={10000} step={1}
-                  aria-label={`${url} 生图并发上限`}
-                  value={nodeLimits[url] ?? "0"}
-                  onChange={(event) => setNodeLimits((current) => ({ ...current, [url]: event.target.value }))}
-                  className={INPUT_CLASS}
-                />
-              </div>
-            ))}
-            <p className={HELP_CLASS}>0 表示不限制；满额时优先使用组内其他节点。</p>
-          </div>
-        ) : null}
+        <div className="flex justify-end"><ProxyNodeImportDialog residential={residential} existingURLs={parsedNodeURLs} onApply={applyImportedNodes} /></div>
         <div className="flex justify-between">
           <Button type="button" variant="ghost" className="h-9 rounded-xl" onClick={resetProxyGroup}><Plus className="size-4" />新建代理组</Button>
           <Button type="button" className="h-9 rounded-xl bg-stone-950 text-white" onClick={() => void handleSaveProxyGroup()} disabled={groupsBusy}><Save className="size-4" />{groupsBusy ? "保存中…" : selectedGroupID ? "保存代理组" : "创建代理组"}</Button>
@@ -433,7 +422,7 @@ export function ImageSection() {
     try {
       if (!await saveConfig()) return;
       const { result } = await syncImageStorage();
-      toast.success(`同步完成：原图上传 ${result.uploaded}，缩略图上传 ${result.thumbnails_uploaded || 0}，失败 ${result.failed + (result.thumbnails_failed || 0)}`);
+      toast.success(`同步完成：原图上传 ${result.uploaded}，失败 ${result.failed}`);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "同步失败");
     } finally {

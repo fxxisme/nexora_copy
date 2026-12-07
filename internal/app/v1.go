@@ -33,7 +33,7 @@ func (s *Server) handleV1Models(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]any{"object": "list", "data": data})
 }
-func (s *Server) imageResult(w http.ResponseWriter, r *http.Request, id *Identity, prompt, model, size, resolution, responseFormat string, n int, isEdit bool, inputs [][]byte) {
+func (s *Server) imageResult(w http.ResponseWriter, r *http.Request, id *Identity, prompt, model, size, resolution, quality, responseFormat string, n int, isEdit bool, inputs [][]byte) {
 	action := "文生图"
 	endpoint := "/v1/images/generations"
 	if isEdit {
@@ -61,6 +61,7 @@ func (s *Server) imageResult(w http.ResponseWriter, r *http.Request, id *Identit
 	refs := inputs
 	ctx, cancel := context.WithTimeout(r.Context(), s.imageRequestTimeout())
 	defer cancel()
+	prompt = appendImageQualityPrompt(prompt, quality)
 	items, err := s.generateImagesWithPool(ctx, prompt, model, size, resolution, refs, n)
 	if err != nil {
 		s.refundImage(id, n)
@@ -70,15 +71,15 @@ func (s *Server) imageResult(w http.ResponseWriter, r *http.Request, id *Identit
 	}
 	imageUsages := make([]map[string]any, 0, n)
 	data, saveErr := collectSavedImageResults(items, n, func(result upstreamImageResult) (map[string]any, error) {
-		rel, url, err := s.saveImage(r, result.Bytes)
+		stored, err := s.storeImage(r.Context(), s.baseURL(r), result.Bytes)
 		if err != nil {
 			return nil, err
 		}
-		s.recordOwner(id, rel)
-		s.recordPrompt(rel, prompt, isEdit)
-		item := map[string]any{"url": url, "revised_prompt": firstNonEmpty(result.RevisedPrompt, prompt)}
+		s.recordOwner(id, stored.Rel)
+		s.recordPrompt(stored.Rel, prompt, isEdit)
+		item := map[string]any{"url": stored.URL, "revised_prompt": firstNonEmpty(result.RevisedPrompt, prompt)}
 		if responseFormat == "b64_json" || responseFormat == "" {
-			item["b64_json"] = base64.StdEncoding.EncodeToString(result.Bytes)
+			item["b64_json"] = base64.StdEncoding.EncodeToString(stored.Data)
 		}
 		imageUsages = append(imageUsages, imageUsageOrEstimate(result.Usage, prompt, model, size, resolution, refs, result.Bytes))
 		return item, nil
@@ -204,6 +205,7 @@ func (s *Server) handleV1ImagesGenerations(w http.ResponseWriter, r *http.Reques
 		N              int    `json:"n"`
 		Size           string `json:"size"`
 		Resolution     string `json:"resolution"`
+		Quality        string `json:"quality"`
 		ResponseFormat string `json:"response_format"`
 		Stream         bool   `json:"stream"`
 	}
@@ -218,10 +220,10 @@ func (s *Server) handleV1ImagesGenerations(w http.ResponseWriter, r *http.Reques
 		b.Model = "gpt-image-2"
 	}
 	if b.Stream {
-		s.imageResultStream(w, r, id, b.Prompt, b.Model, b.Size, b.Resolution, b.N, false, nil)
+		s.imageResultStream(w, r, id, b.Prompt, b.Model, b.Size, b.Resolution, b.Quality, b.N, false, nil)
 		return
 	}
-	s.imageResult(w, r, id, b.Prompt, b.Model, b.Size, b.Resolution, b.ResponseFormat, b.N, false, nil)
+	s.imageResult(w, r, id, b.Prompt, b.Model, b.Size, b.Resolution, b.Quality, b.ResponseFormat, b.N, false, nil)
 }
 func (s *Server) handleV1ImagesEdits(w http.ResponseWriter, r *http.Request) {
 	id, ok := s.requireIdentity(w, r)
@@ -241,7 +243,7 @@ func (s *Server) handleV1ImagesEdits(w http.ResponseWriter, r *http.Request) {
 		}
 		parsed.Prompt += "\n\nThe first reference image contains markup overlaid on the source. Use the markup only to guide the edit; do not reproduce annotation marks in the final image."
 	}
-	s.imageResult(w, r, id, parsed.Prompt, parsed.Model, parsed.Size, parsed.Resolution, parsed.ResponseFormat, parsed.N, true, parsed.Inputs)
+	s.imageResult(w, r, id, parsed.Prompt, parsed.Model, parsed.Size, parsed.Resolution, parsed.Quality, parsed.ResponseFormat, parsed.N, true, parsed.Inputs)
 }
 func (s *Server) handleV1ChatCompletions(w http.ResponseWriter, r *http.Request) {
 	id, ok := s.requireIdentity(w, r)
@@ -388,9 +390,11 @@ func (s *Server) handleV1ChatImageCompletion(w http.ResponseWriter, r *http.Requ
 	}
 	size := strAny(b["size"], "")
 	resolution := strAny(b["resolution"], "")
+	quality := strAny(b["quality"], "")
 	ctx, cancel := context.WithTimeout(r.Context(), s.imageRequestTimeout())
 	defer cancel()
 	refs := extractChatImages(b)
+	prompt = appendImageQualityPrompt(prompt, quality)
 	items, err := s.generateImagesWithPool(ctx, prompt, model, size, resolution, refs, n)
 	if err != nil {
 		s.refundImage(id, n)
@@ -398,13 +402,13 @@ func (s *Server) handleV1ChatImageCompletion(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	data, saveErr := collectSavedImageResults(items, n, func(result upstreamImageResult) (map[string]any, error) {
-		rel, url, err := s.saveImage(r, result.Bytes)
+		stored, err := s.storeImage(r.Context(), s.baseURL(r), result.Bytes)
 		if err != nil {
 			return nil, err
 		}
-		s.recordOwner(id, rel)
-		s.recordPrompt(rel, prompt, len(refs) > 0)
-		return map[string]any{"url": url, "b64_json": base64.StdEncoding.EncodeToString(result.Bytes), "revised_prompt": firstNonEmpty(result.RevisedPrompt, prompt)}, nil
+		s.recordOwner(id, stored.Rel)
+		s.recordPrompt(stored.Rel, prompt, len(refs) > 0)
+		return map[string]any{"url": stored.URL, "b64_json": base64.StdEncoding.EncodeToString(stored.Data), "revised_prompt": firstNonEmpty(result.RevisedPrompt, prompt)}, nil
 	})
 	s.refundImage(id, n-len(data))
 	if len(data) == 0 {
@@ -586,16 +590,16 @@ func (s *Server) handleV1ResponseImage(w http.ResponseWriter, r *http.Request, i
 	}
 	data := []map[string]any{}
 	for _, result := range items {
-		rel, url, err := s.saveImage(r, result.Bytes)
+		stored, err := s.storeImage(r.Context(), s.baseURL(r), result.Bytes)
 		if err != nil {
 			s.refundImage(id, 1)
 			s.logCallFailure(callID, "/v1/responses", model, "Responses", err, nil)
 			writeErr(w, 500, err.Error())
 			return
 		}
-		s.recordOwner(id, rel)
-		s.recordPrompt(rel, prompt, len(refs) > 0)
-		data = append(data, map[string]any{"url": url, "b64_json": base64.StdEncoding.EncodeToString(result.Bytes), "revised_prompt": firstNonEmpty(result.RevisedPrompt, prompt)})
+		s.recordOwner(id, stored.Rel)
+		s.recordPrompt(stored.Rel, prompt, len(refs) > 0)
+		data = append(data, map[string]any{"url": stored.URL, "b64_json": base64.StdEncoding.EncodeToString(stored.Data), "revised_prompt": firstNonEmpty(result.RevisedPrompt, prompt)})
 		break
 	}
 	respID := "resp_" + randID(8)
@@ -792,7 +796,7 @@ func (s *Server) streamAnthropicEvents(w http.ResponseWriter, r *http.Request, i
 	sseEvent(w, "message_stop", map[string]any{"type": "message_stop", "created": time.Now().Unix()})
 }
 
-func (s *Server) imageResultStream(w http.ResponseWriter, r *http.Request, id *Identity, prompt, model, size, resolution string, n int, isEdit bool, inputs [][]byte) {
+func (s *Server) imageResultStream(w http.ResponseWriter, r *http.Request, id *Identity, prompt, model, size, resolution, quality string, n int, isEdit bool, inputs [][]byte) {
 	if n < 1 {
 		n = 1
 	}
@@ -810,6 +814,7 @@ func (s *Server) imageResultStream(w http.ResponseWriter, r *http.Request, id *I
 		writeErr(w, 402, "画图额度不足")
 		return
 	}
+	prompt = appendImageQualityPrompt(prompt, quality)
 	ctx, cancel := context.WithTimeout(r.Context(), s.imageRequestTimeout())
 	defer cancel()
 	refs := inputs
@@ -818,13 +823,13 @@ func (s *Server) imageResultStream(w http.ResponseWriter, r *http.Request, id *I
 	succeeded, firstErr := streamImageSlots(w, ctx, model, created, n, func() ([]upstreamImageResult, error) {
 		return s.generateImageWithPool(ctx, prompt, model, size, resolution, refs)
 	}, func(result upstreamImageResult) (map[string]any, error) {
-		rel, url, err := s.saveImage(r, result.Bytes)
+		stored, err := s.storeImage(r.Context(), s.baseURL(r), result.Bytes)
 		if err != nil {
 			return nil, err
 		}
-		s.recordOwner(id, rel)
-		s.recordPrompt(rel, prompt, isEdit)
-		return map[string]any{"url": url, "b64_json": base64.StdEncoding.EncodeToString(result.Bytes), "revised_prompt": firstNonEmpty(result.RevisedPrompt, prompt)}, nil
+		s.recordOwner(id, stored.Rel)
+		s.recordPrompt(stored.Rel, prompt, isEdit)
+		return map[string]any{"url": stored.URL, "b64_json": base64.StdEncoding.EncodeToString(stored.Data), "revised_prompt": firstNonEmpty(result.RevisedPrompt, prompt)}, nil
 	}, func(result upstreamImageResult) map[string]any {
 		return imageUsageOrEstimate(result.Usage, prompt, model, size, resolution, refs, result.Bytes)
 	})

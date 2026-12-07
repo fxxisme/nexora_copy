@@ -150,6 +150,13 @@ func waitRegisterBrowserCode(ctx context.Context, cutoff time.Time, firstWait ti
 	reportAccountRepairProgress(ctx, "未收到邮箱验证码，尝试页面重发（最多一次）")
 	cutoff, err = resend(ctx)
 	if err != nil {
+		// An explicit upstream 429 means the resend was rejected. It is not a
+		// detached browser response and no new code can arrive from this attempt;
+		// stop now so the repair record remains actionable instead of polling the
+		// mailbox until the outer browser timeout.
+		if isRateLimitErrorText(err) {
+			return "", fmt.Errorf("页面重发被上游限流，停止继续等待验证码: %w", err)
+		}
 		// A browser navigation can detach the response body even though the
 		// resend click was accepted and the provider sent a new code. Keep the
 		// fresh mailbox boundary and continue polling instead of discarding that

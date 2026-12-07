@@ -24,6 +24,31 @@ func pendingRecoveryTestServer(t *testing.T) *Server {
 	return s
 }
 
+func TestPendingRegistrationExcludesActiveRegistration(t *testing.T) {
+	s := pendingRecoveryTestServer(t)
+	email := "in-flight@example.com"
+	if err := s.register.savePendingPassword(email, "candidate", "验证码注册，密码待添加"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.register.recordRecoveryEmail(email, "验证码注册，待完成资料、密码和 2FA"); err != nil {
+		t.Fatal(err)
+	}
+	s.register.markRegistrationActive(email)
+	if got := s.pendingRegisterAccounts(); len(got) != 0 {
+		t.Fatalf("active registration appeared in pending repairs: %+v", got)
+	}
+	if got := s.pendingRepairCount(); got != 0 {
+		t.Fatalf("active registration counted as pending repair: %d", got)
+	}
+	s.register.markRegistrationInactive(email)
+	if got := s.pendingRegisterAccounts(); len(got) != 1 || got[0].Email != email {
+		t.Fatalf("completed worker checkpoint was not restored for repair: %+v", got)
+	}
+	if got := s.pendingRepairCount(); got != 1 {
+		t.Fatalf("restored checkpoint count = %d, want 1", got)
+	}
+}
+
 func TestPendingRegistrationsAppearWithoutEnteringServingPool(t *testing.T) {
 	s := pendingRecoveryTestServer(t)
 	email := "imported@icloud.com"
@@ -92,7 +117,7 @@ func TestImportedIncompleteRegistrationRemainsVisibleToRepairAfterRestart(t *tes
 	}
 	reloaded := &Server{store: s.store, register: newRegisterService(t.TempDir(), s.store)}
 	got := reloaded.store.LoadAccounts()
-	if got[0].Status != "异常" || got[1].Status != "正常" || got[2].Status != "正常" || got[3].Status != "封号" {
+	if got[0].Status != "正常" || !got[0].RegistrationCompleted || got[1].Status != "正常" || got[2].Status != "正常" || got[3].Status != "封号" {
 		t.Fatal("incomplete import hidden or unrelated account changed")
 	}
 	targets := accountRepairTargets(got, nil)
@@ -102,13 +127,13 @@ func TestImportedIncompleteRegistrationRemainsVisibleToRepairAfterRestart(t *tes
 	if ptrString(got[0].Password) != password || ptrString(got[0].MFASecret) != secret || !reloaded.hasRegisterRecovery(got[0]) {
 		t.Fatal("reconciling registration state lost credentials or recovery record")
 	}
-	// An unrelated edit must not put the same partial record back into service.
-	req := httptest.NewRequest(http.MethodPost, "/api/accounts/update", strings.NewReader(`{"access_token":"partial-token","status":"正常"}`))
+	// An unrelated edit must not exclude a registered account from service.
+	req := httptest.NewRequest(http.MethodPost, "/api/accounts/update", strings.NewReader(`{"email":"partial@example.com","status":"正常"}`))
 	req.Header.Set("Authorization", "Bearer admin-key")
 	rec := httptest.NewRecorder()
 	s.handleAccountsUpdate(rec, req)
-	if rec.Code != 200 || s.store.LoadAccounts()[0].Status != "异常" {
-		t.Fatal("account edit bypassed unfinished registration state")
+	if rec.Code != 200 || s.store.LoadAccounts()[0].Status != "正常" {
+		t.Fatal("account edit excluded the registered account from service")
 	}
 }
 
@@ -130,14 +155,19 @@ func TestRecoveryWithEnabledMFAButMissingSecretRequiresManualKey(t *testing.T) {
 
 func TestPendingRegistrationRecoveryClassification(t *testing.T) {
 	for _, tc := range []struct{ name, state, want string }{
-		{"identity", "账号需要手动完成身份验证（/verify-your-identity），保留待修复记录", "identity_verification"},
-		{"legacy identity response", `create account response missing continue_url body={"continue_url":"https://auth.openai.com/verify-your-identity"}`, "identity_verification"},
+		{"account deactivated", "ChatGPT Web 接续未完成: HTTP 403 code=account_deactivated", "account_deactivated"},
+		{"legacy platform identity", "账号需要手动完成身份验证（/verify-your-identity），保留待修复记录", "pending"},
+		{"legacy identity response", `create account response missing continue_url body={"continue_url":"https://auth.openai.com/verify-your-identity"}`, "pending"},
+		{"platform identity", "接续创建账号资料失败: 当前授权流程返回身份验证步骤（/verify-your-identity），保留待修复记录", "pending"},
+		{"web identity", "ChatGPT Web 接续失败: 当前授权流程返回身份验证步骤（/verify-your-identity），保留待修复记录", "identity_verification"},
 		{"identity after platform rejection", "ChatGPT Web 当前步骤 /verify-your-identity；此前 Platform 接续失败: code=registration_disallowed", "identity_verification"},
 		{"web rejection", "ChatGPT Web 接续未完成: 步骤[create_profile] HTTP 400 code=registration_disallowed", "registration_disallowed"},
 		{"platform rejection alone", "接续创建账号资料失败: code=registration_disallowed", "pending"},
 		{"web otp after rejection", "ChatGPT Web 接续失败: 等待验证码超时；此前 Platform 接续失败: code=registration_disallowed", "pending"},
 		{"previous identity", "ChatGPT Web 接续失败: 等待验证码超时；此前 Platform 接续失败: /verify-your-identity", "pending"},
+		{"web rejection after platform identity", "ChatGPT Web 接续失败: HTTP 400 code=registration_disallowed；此前 Platform 接续失败: /verify-your-identity", "registration_disallowed"},
 		{"ordinary failure", "获取邮箱验证码失败: no_code", "pending"},
+		{"missing MFA key", "接续注册未完成: 重新授权需要 2FA，账号未保存密钥", "mfa_secret_missing"},
 		{"empty", "", "pending"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -149,10 +179,29 @@ func TestPendingRegistrationRecoveryClassification(t *testing.T) {
 	}
 }
 
-func TestPendingRegistrationManualBlocksStayVisibleAndRequireExplicitRetry(t *testing.T) {
+func TestPendingRegistrationAccountDeactivatedIsBannedAndNotRetried(t *testing.T) {
+	s := pendingRecoveryTestServer(t)
+	email := "deactivated@example.com"
+	state := "ChatGPT Web 接续未完成: HTTP 403 code=account_deactivated"
+	if err := s.register.savePendingPassword(email, "saved-candidate", "密码待提交"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.register.recordRecoveryEmail(email, state); err != nil {
+		t.Fatal(err)
+	}
+	items := s.pendingRegisterAccounts()
+	if len(items) != 1 || items[0].Status != "封号" || items[0].RecoveryStatus != "account_deactivated" {
+		t.Fatalf("unexpected deactivated pending record: %+v", items)
+	}
+	if got := s.selectPendingRegisterEmails([]string{email}, true); len(got) != 0 {
+		t.Fatalf("deactivated pending record was retried: %v", got)
+	}
+}
+
+func TestPendingRegistrationAllRecordsStayVisibleAndRetry(t *testing.T) {
 	s := pendingRecoveryTestServer(t)
 	states := map[string]string{
-		"identity@icloud.com": "/verify-your-identity",
+		"identity@icloud.com": "ChatGPT Web 当前步骤 /verify-your-identity",
 		"rejected@icloud.com": "ChatGPT Web HTTP 400 code=registration_disallowed",
 		"retry@icloud.com":    "获取邮箱验证码失败: no_code",
 	}
@@ -166,37 +215,45 @@ func TestPendingRegistrationManualBlocksStayVisibleAndRequireExplicitRetry(t *te
 	}
 	if got := s.pendingRegisterAccounts(); len(got) != 3 {
 		t.Fatalf("blocked records hidden: %d", len(got))
+	} else {
+		for _, item := range got {
+			want := "待接续"
+			if item.Email == "identity@icloud.com" {
+				want = "封号"
+			}
+			if item.Status != want {
+				t.Fatalf("unexpected pending registration status: %+v", item)
+			}
+		}
 	}
 	emails := []string{"identity@icloud.com", "rejected@icloud.com", "retry@icloud.com", "RETRY@icloud.com"}
-	if got := s.selectPendingRegisterEmails(emails); len(got) != 1 || got[0] != "retry@icloud.com" {
-		t.Fatalf("batch includes manual blocks: %v", got)
+	if got := s.selectPendingRegisterEmails(emails); len(got) != 2 {
+		t.Fatalf("batch skipped pending records: %v", got)
 	}
-	if got := s.selectPendingRegisterEmails(emails, true); len(got) != 3 {
+	if got := s.selectPendingRegisterEmails(emails, true); len(got) != 2 {
 		t.Fatalf("explicit retry unavailable: %v", got)
 	}
 	for _, tc := range []struct {
-		emails  []string
-		retry   bool
-		status  int
-		skipped int
+		emails        []string
+		retry         bool
+		status        int
+		expectedTotal int
+		skipped       int
 	}{
-		{[]string{"identity@icloud.com"}, false, 400, 0},
-		{[]string{"identity@icloud.com"}, true, 202, 0},
-		{emails, false, 202, 2},
+		{[]string{"identity@icloud.com"}, false, 400, 0, 0},
+		{[]string{"identity@icloud.com"}, true, 400, 0, 0},
+		{emails, false, 202, 2, 0},
 	} {
-		body, _ := json.Marshal(map[string]any{"recovery_emails": tc.emails, "retry_blocked": tc.retry})
+		body, _ := json.Marshal(map[string]any{"emails": tc.emails, "retry_blocked": tc.retry})
 		req := httptest.NewRequest("POST", "/api/accounts/repair/start", strings.NewReader(string(body)))
 		req.Header.Set("Authorization", "Bearer admin-key")
 		rec := httptest.NewRecorder()
 		s.handleAccountsRepairStart(rec, req)
-		if tc.status == 400 {
-			if rec.Code != 400 || !strings.Contains(rec.Body.String(), "需要人工处理") {
-				t.Fatalf("batch did not report manual block: %d %s", rec.Code, rec.Body.String())
-			}
-			continue
-		}
 		if rec.Code != tc.status {
-			t.Fatalf("explicit retry rejected: %d %s", rec.Code, rec.Body.String())
+			t.Fatalf("pending record retry rejected: %d %s", rec.Code, rec.Body.String())
+		}
+		if rec.Code != 202 {
+			continue
 		}
 		var started struct {
 			ID      string `json:"progress_id"`
@@ -204,14 +261,14 @@ func TestPendingRegistrationManualBlocksStayVisibleAndRequireExplicitRetry(t *te
 			Skipped int    `json:"skipped"`
 		}
 		_ = json.Unmarshal(rec.Body.Bytes(), &started)
-		if started.Total != 1 || started.Skipped != tc.skipped {
+		if started.Total != tc.expectedTotal || started.Skipped != tc.skipped {
 			t.Fatalf("incorrect batch selection: %+v", started)
 		}
 		deadline := time.Now().Add(time.Second)
 		for {
 			progress, _ := s.accountRepairJobs.get(started.ID)
 			if progress.Done {
-				if progress.Total != 1 || progress.Processed != 1 || progress.Failed != 1 {
+				if progress.Total != tc.expectedTotal || progress.Processed != tc.expectedTotal || progress.Failed != tc.expectedTotal {
 					t.Fatalf("unexpected retry result: %+v", progress)
 				}
 				break // no provider configured; the original record must survive
@@ -225,8 +282,8 @@ func TestPendingRegistrationManualBlocksStayVisibleAndRequireExplicitRetry(t *te
 	s.register.cfg.Enabled = true
 	s.register.cfg.Stats.JobKind = "repair_abnormal"
 	s.register.runRepairAbnormalJob(context.Background())
-	if cfg := s.register.snapshot(); cfg.Stats.Done != 1 || cfg.Stats.Fail != 1 || len(cfg.PendingPasswords) != 3 || len(cfg.RecoveryEmails) != 3 {
-		t.Fatalf("batch retried manual blocks or lost credentials: %+v", cfg.Stats)
+	if cfg := s.register.snapshot(); cfg.Stats.Done != 2 || cfg.Stats.Fail != 2 || len(cfg.PendingPasswords) != 3 || len(cfg.RecoveryEmails) != 3 {
+		t.Fatalf("batch did not retry all records or lost credentials: %+v", cfg.Stats)
 	}
 }
 
@@ -265,7 +322,7 @@ func TestPendingRegistrationRecoveryStages(t *testing.T) {
 			landing := map[string]string{"login": "/log-in/password", "verification": "/email-verification", "signup": "/create-account/password"}[scenario.landing]
 			passwordVerified, passwordRegistered, passwordResetUsed := false, false, false
 			s := pendingRecoveryTestServer(t)
-			ctx, cancel := context.WithCancel(context.Background())
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 			defer cancel()
 			codeRequests := 0
 			mailAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -330,6 +387,9 @@ func TestPendingRegistrationRecoveryStages(t *testing.T) {
 					case "/backend-api/accounts/add_password/eligibility":
 						body = `{"eligible":true}`
 					case "/api/accounts/authorize":
+						if deadline, ok := req.Context().Deadline(); !ok || time.Until(deadline) < 2*time.Minute {
+							t.Error("pending registration truncated the repair deadline before the configured OTP wait")
+						}
 						code = 302
 						headers.Set("Location", registerAuthBase+landing)
 					case "/log-in/password", "/email-verification", "/create-account/password", "/about-you":
@@ -395,8 +455,8 @@ func TestPendingRegistrationRecoveryStages(t *testing.T) {
 						body = `{"access_token":"recovered-token","refresh_token":"recovered-rt"}`
 					case "/backend-api/accounts/mfa/enroll":
 						accounts := s.store.LoadAccounts()
-						if len(accounts) != 1 || accounts[0].Status != "异常" || ptrString(accounts[0].Password) != "saved-password" {
-							t.Error("credentials were not saved before enrolling MFA")
+						if len(accounts) != 1 || accounts[0].AccessToken == "" {
+							t.Error("registration token was not persisted before MFA")
 						}
 						if stage == "mfa-fails" {
 							code = 500
@@ -418,7 +478,7 @@ func TestPendingRegistrationRecoveryStages(t *testing.T) {
 			if stage == "web-signup-fails" && (err == nil || !strings.Contains(err.Error(), "code=registration_disallowed") || !strings.Contains(err.Error(), "ChatGPT Web signup failed")) {
 				t.Fatal("Web fallback error lost the preceding Platform failure")
 			}
-			if webSignupUsed != (strings.HasPrefix(stage, "web-signup-") || stage == "callback-missing" || stage == "history-no-code") {
+			if webSignupUsed != (strings.HasPrefix(stage, "web-signup-") || stage == "callback-missing") {
 				t.Fatalf("Web signup fallback was not limited to the rejected Platform signup: used=%t err=%v", webSignupUsed, err)
 			}
 			if passwordVerified != (scenario.landing == "login") || passwordRegistered != (scenario.landing == "signup") {
@@ -429,20 +489,20 @@ func TestPendingRegistrationRecoveryStages(t *testing.T) {
 			}
 			switch stage {
 			case "history-no-code":
-				if err != nil || codeRequests != 0 || profileCreated || len(accounts) != 1 || accounts[0].MFAStatus != "enabled" || accounts[0].PasswordStatus != "confirmed" || accounts[0].Status != "正常" || s.register.hasRecoveryEmail("partial@icloud.com") {
-					t.Fatalf("known OTP failure did not recover through browser: %v", err)
+				if err != nil || codeRequests != 1 || !profileCreated || len(accounts) != 1 || accounts[0].MFAStatus != "enabled" || accounts[0].PasswordStatus != "confirmed" || accounts[0].Status != "正常" || s.register.hasRecoveryEmail("partial@icloud.com") {
+					t.Fatalf("historical OTP failure bypassed the current Platform flow: %v", err)
 				}
 			case "password-fails", "otp-fails", "web-signup-fails":
 				if err == nil || strings.Contains(err.Error(), "saved-password") || len(accounts) != 0 || s.register.pendingPasswordForEmail("partial@icloud.com") == "" || !s.register.hasRecoveryEmail("partial@icloud.com") {
 					t.Fatalf("failed login lost recovery: %v", err)
 				}
 			case "mfa-fails":
-				if err == nil || len(accounts) != 1 || accounts[0].Status != "异常" || accounts[0].MFAStatus != "failed" || !profileCreated || codeRequests != 1 {
+				if err == nil || len(accounts) != 1 || accounts[0].AccessToken == "" || !profileCreated || codeRequests != 1 || s.register.pendingPasswordForEmail("partial@icloud.com") == "" || !s.register.hasRecoveryEmail("partial@icloud.com") {
 					t.Fatalf("MFA failure state: err=%v accounts=%+v", err, accounts)
 				}
 			case "existing-password-add-fails":
-				if err == nil || len(accounts) != 1 || accounts[0].Status != "异常" || accounts[0].PasswordStatus == "confirmed" || accounts[0].MFAStatus != "pending" || ptrString(accounts[0].Password) != "saved-password" || !s.register.hasRecoveryEmail("partial@icloud.com") || profileCreated {
-					t.Fatal("existing account lost its recoverable credentials or was marked complete before password setup")
+				if err == nil || len(accounts) != 1 || accounts[0].AccessToken == "" || !s.register.hasRecoveryEmail("partial@icloud.com") || profileCreated {
+					t.Fatal("password setup failure lost the registered token or recovery state")
 				}
 			case "complete", "callback-missing", "web-signup-complete", "existing-complete":
 				expectedCodeRequests := 1
@@ -462,7 +522,7 @@ func TestRepairStartAcceptsPendingRegistrationsAndKeepsFailedRecords(t *testing.
 	if err := s.register.recordRecoveryEmail("missing@icloud.com", "缺少密码"); err != nil {
 		t.Fatal(err)
 	}
-	req := httptest.NewRequest("POST", "/api/accounts/repair/start", strings.NewReader(`{"recovery_emails":["missing@icloud.com","MISSING@icloud.com","unknown@icloud.com"]}`))
+	req := httptest.NewRequest("POST", "/api/accounts/repair/start", strings.NewReader(`{"emails":["missing@icloud.com","MISSING@icloud.com","unknown@icloud.com"]}`))
 	req.Header.Set("Authorization", "Bearer admin-key")
 	rec := httptest.NewRecorder()
 	s.handleAccountsRepairStart(rec, req)

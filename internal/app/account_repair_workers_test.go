@@ -158,6 +158,13 @@ func TestStoppedRepairFinishesActiveMFAAndLeavesQueueUntouched(t *testing.T) {
 	if err := s.store.SaveAccounts(accounts); err != nil {
 		t.Fatal(err)
 	}
+	for _, account := range accounts {
+		if err := s.store.saveRegisterMFAEnrollment(registerMFAEnrollmentCheckpoint{
+			Email: ptrString(account.Email), Secret: secret, SessionID: "session", TokenHash: registerMFATokenHash(account.AccessToken),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	entered := make(chan struct{}, 8)
 	release := make(chan struct{})
 	var releaseOnce sync.Once
@@ -167,13 +174,15 @@ func TestStoppedRepairFinishesActiveMFAAndLeavesQueueUntouched(t *testing.T) {
 		return &registerSession{client: &http.Client{Transport: mfaRoundTripper(func(req *http.Request) (*http.Response, error) {
 			body := `{"success":true}`
 			if strings.HasSuffix(req.URL.Path, "/enroll") {
+				t.Error("pending MFA must resume activation instead of reenrolling")
+			}
+			if strings.HasSuffix(req.URL.Path, "/activate_enrollment") {
 				entered <- struct{}{}
 				select {
 				case <-release:
 				case <-req.Context().Done():
 					return nil, req.Context().Err()
 				}
-				body = `{"secret":"` + secret + `","session_id":"session"}`
 			}
 			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 		})}}, nil
@@ -186,10 +195,11 @@ func TestStoppedRepairFinishesActiveMFAAndLeavesQueueUntouched(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		select {
 		case <-entered:
-		case <-time.After(2 * time.Second):
+		// Resumed activation may wait up to five seconds for a fresh TOTP.
+		case <-time.After(8 * time.Second):
 			cancel()
 			<-done
-			t.Fatal("repair workers did not enter enrollment")
+			t.Fatal("repair workers did not enter activation")
 		}
 	}
 	s.register.stop()

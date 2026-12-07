@@ -6,9 +6,126 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+type recoverySessionBlockingBody struct {
+	ctx    context.Context
+	closed *atomic.Bool
+}
+
+func (b *recoverySessionBlockingBody) Read([]byte) (int, error) {
+	<-b.ctx.Done()
+	return 0, b.ctx.Err()
+}
+
+func (b *recoverySessionBlockingBody) Close() error {
+	b.closed.Store(true)
+	return nil
+}
+
+func TestRecoverySessionRetriesTimedOutReadWithFreshDeadline(t *testing.T) {
+	for _, failure := range []string{"headers", "body", "persistent"} {
+		t.Run(failure, func(t *testing.T) {
+			s := pendingRecoveryTestServer(t)
+			email, password := "partial@example.com", "candidate"
+			account := Account{
+				AccessToken: "saved-token", Email: &email, Password: &password, Status: "正常",
+				RegistrationCompleted: true, PasswordStatus: "unverified", MFAStatus: "pending",
+			}
+			if err := s.store.SaveAccounts([]Account{account}); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.register.savePendingPassword(email, password, "密码和 2FA 待补全"); err != nil {
+				t.Fatal(err)
+			}
+			calls, rotations := 0, 0
+			closed := &atomic.Bool{}
+			s.accountLoginSessionFactory = func(string, int) (*registerSession, error) {
+				return &registerSession{
+					networkProxyRotationsRemaining: 2,
+					networkRetryProxy: func(ctx context.Context) error {
+						if ctx.Err() != nil {
+							t.Error("retry reused the expired attempt context")
+						}
+						rotations++
+						return nil
+					},
+					client: &http.Client{Transport: mfaRoundTripper(func(r *http.Request) (*http.Response, error) {
+						calls++
+						if r.Method != http.MethodGet || r.URL.Path != "/backend-api/me" || r.Header.Get("Authorization") != "Bearer saved-token" {
+							t.Error("session check replayed authorization or changed the token")
+						}
+						if failure == "persistent" || calls == 1 {
+							if failure == "body" {
+								return &http.Response{StatusCode: 200, Header: make(http.Header), Body: &recoverySessionBlockingBody{r.Context(), closed}, Request: r}, nil
+							}
+							<-r.Context().Done()
+							return nil, r.Context().Err()
+						}
+						if r.Context().Err() != nil {
+							t.Error("later request did not get a fresh attempt deadline")
+						}
+						return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"email":"partial@example.com"}`)), Request: r}, nil
+					})},
+				}, nil
+			}
+			// This is the same task-local proxy context installed by repair.
+			ctx := context.WithValue(t.Context(), accountRepairProxyKey{}, accountRepairProxy{})
+			valid, err := s.validateRecoverySessionWithAttemptTimeout(ctx, account, 20*time.Millisecond)
+			if failure == "persistent" {
+				var exhausted *accountNetworkRetryExhaustedError
+				if valid || !errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &exhausted) || calls != 3 || rotations != 2 {
+					t.Fatalf("timeouts did not stop at three attempts: calls=%d rotations=%d err=%v", calls, rotations, err)
+				}
+			} else if !valid || err != nil || calls != 2 || rotations != 1 {
+				t.Fatalf("one timed-out read was not recovered: valid=%t calls=%d rotations=%d err=%v", valid, calls, rotations, err)
+			}
+			if failure == "body" && !closed.Load() {
+				t.Fatal("timed-out response body was not closed before retry")
+			}
+			got := s.store.LoadAccounts()[0]
+			if ctx.Err() != nil || got.AccessToken != account.AccessToken || got.Status != "正常" ||
+				got.PasswordStatus != "unverified" || got.MFAStatus != "pending" || !s.hasRegisterRecovery(got) {
+				t.Fatal("read timeout changed the account or discarded its repair state")
+			}
+		})
+	}
+}
+
+func TestRecoverySessionParentCancellationStopsRetry(t *testing.T) {
+	for _, cancellation := range []string{"cancel", "deadline"} {
+		t.Run(cancellation, func(t *testing.T) {
+			s := pendingRecoveryTestServer(t)
+			email := "partial@example.com"
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+			defer cancel()
+			calls, rotations := 0, 0
+			s.accountLoginSessionFactory = func(string, int) (*registerSession, error) {
+				return &registerSession{
+					networkProxyRotationsRemaining: 2,
+					networkRetryProxy:              func(context.Context) error { rotations++; return nil },
+					client: &http.Client{Transport: mfaRoundTripper(func(r *http.Request) (*http.Response, error) {
+						calls++
+						if cancellation == "cancel" {
+							cancel()
+						}
+						<-r.Context().Done()
+						return nil, r.Context().Err()
+					})},
+				}, nil
+			}
+			ctx = context.WithValue(ctx, accountRepairProxyKey{}, accountRepairProxy{})
+			started := time.Now()
+			valid, err := s.validateRecoverySessionWithAttemptTimeout(ctx, Account{AccessToken: "saved-token", Email: &email}, time.Second)
+			if valid || !errors.Is(err, ctx.Err()) || calls != 1 || rotations != 0 || time.Since(started) > time.Second {
+				t.Fatalf("parent cancellation did not stop immediately: calls=%d rotations=%d err=%v", calls, rotations, err)
+			}
+		})
+	}
+}
 
 func TestRepairExistingSessionCompletesPasswordAndMFA(t *testing.T) {
 	for _, failPassword := range []bool{false, true} {

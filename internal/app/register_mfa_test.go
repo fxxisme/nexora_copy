@@ -33,7 +33,7 @@ func TestMFAFailurePreservesAccountClassification(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := pendingRecoveryTestServer(t)
 			password := "saved-password"
-			if err := s.store.SaveAccounts([]Account{{AccessToken: "saved-token", Password: &password, Status: "正常", MFAStatus: "failed"}}); err != nil {
+			if err := s.store.SaveAccounts([]Account{{AccessToken: "saved-token", Email: emailIdentityTestPtr("saved-token@example.com"), Password: &password, Status: "正常", MFAStatus: "failed"}}); err != nil {
 				t.Fatal(err)
 			}
 			session := &registerSession{client: &http.Client{Transport: mfaRoundTripper(func(*http.Request) (*http.Response, error) {
@@ -68,6 +68,33 @@ func TestUnsupportedCountryIsEligibleForProxyFailover(t *testing.T) {
 	}
 }
 
+func TestAuthTimeoutIsEligibleForProxyFailoverButMailboxTimeoutIsNot(t *testing.T) {
+	if !isTransientRegisterNetworkError(errors.New(`POST https://auth.openai.com/api/accounts/create_account: context deadline exceeded`)) {
+		t.Fatal("auth request timeout should rotate the egress proxy")
+	}
+	if isTransientRegisterNetworkError(errors.New(`获取邮箱验证码失败: iCloud Privacy Mail 等待验证码中断: context deadline exceeded`)) {
+		t.Fatal("mailbox OTP timeout should preserve the recovery record")
+	}
+}
+
+func TestOAuthTokenTimeoutIsRetryable(t *testing.T) {
+	if !registerShouldRetryOAuthToken(context.DeadlineExceeded) {
+		t.Fatal("OAuth token timeout should be retried")
+	}
+	if registerShouldRetryOAuthToken(errors.New("POST oauth/token failed: status=400 code=invalid_grant")) {
+		t.Fatal("invalid OAuth grant must not be retried")
+	}
+}
+
+func TestEmailOTPResendRateLimitIsEligibleForProxyFailover(t *testing.T) {
+	if !isTransientRegisterNetworkError(errors.New("账号接口请求未被接受: HTTP 429 code=rate_limit_exceeded")) {
+		t.Fatal("email OTP resend rate limit should rotate the egress proxy")
+	}
+	if isTransientRegisterNetworkError(errors.New("image generation usage_limit_reached")) {
+		t.Fatal("account usage limit must not rotate the registration proxy")
+	}
+}
+
 func TestRegisterMFAEnrollmentSwitchesProxyAfterConnectionReset(t *testing.T) {
 	store := NewStore(t.TempDir())
 	defer store.Close()
@@ -77,7 +104,7 @@ func TestRegisterMFAEnrollmentSwitchesProxyAfterConnectionReset(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SaveAccounts([]Account{{AccessToken: "token", Status: "异常", MFAStatus: "pending"}}); err != nil {
+	if err := store.SaveAccounts([]Account{{AccessToken: "token", Email: emailIdentityTestPtr("token@example.com"), Status: "异常", MFAStatus: "pending"}}); err != nil {
 		t.Fatal(err)
 	}
 	firstCalls, secondCalls := 0, 0
@@ -132,7 +159,7 @@ func TestRegisterMFAActivationSwitchesProxyWithoutReenrollment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SaveAccounts([]Account{{AccessToken: "token", Status: "异常", MFAStatus: "pending"}}); err != nil {
+	if err := store.SaveAccounts([]Account{{AccessToken: "token", Email: emailIdentityTestPtr("token@example.com"), Status: "异常", MFAStatus: "pending"}}); err != nil {
 		t.Fatal(err)
 	}
 	first := &registerSession{
@@ -174,19 +201,23 @@ func TestRegisterMFAEnrollDoesNotRetryHTTPError(t *testing.T) {
 	}
 }
 
-func TestFailedMFAEnrollmentClearsUnactivatedSecret(t *testing.T) {
-	store := NewStore(t.TempDir())
-	defer store.Close()
-	secret := "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
-	if err := store.SaveAccounts([]Account{{AccessToken: "token", MFAStatus: "pending", MFASecret: &secret}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.updateAccountMFA("token", "failed", ""); err != nil {
-		t.Fatal(err)
-	}
-	account := store.LoadAccounts()[0]
-	if account.MFAStatus != "failed" || account.MFASecret != nil {
-		t.Fatalf("failed enrollment retained inactive secret: status=%q secret_present=%t", account.MFAStatus, account.MFASecret != nil)
+func TestFailedMFAEnrollmentPreservesSavedSecret(t *testing.T) {
+	for _, status := range []string{"pending", "enabled"} {
+		t.Run(status, func(t *testing.T) {
+			store := NewStore(t.TempDir())
+			defer store.Close()
+			secret := "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+			if err := store.SaveAccounts([]Account{{AccessToken: "token", Email: emailIdentityTestPtr("token@example.com"), MFAStatus: status, MFASecret: &secret}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.updateAccountMFA("token", "failed", ""); err != nil {
+				t.Fatal(err)
+			}
+			account := store.LoadAccounts()[0]
+			if account.MFAStatus != status || ptrString(account.MFASecret) != secret {
+				t.Fatal("failed enrollment discarded a key that may already be active upstream")
+			}
+		})
 	}
 }
 
@@ -200,11 +231,11 @@ func TestAccountMFASetupRejectsAccountWithoutFailedEnrollment(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.store.Close()
-	if err := s.store.SaveAccounts([]Account{{AccessToken: "token", MFAStatus: "enabled"}}); err != nil {
+	if err := s.store.SaveAccounts([]Account{{AccessToken: "token", Email: emailIdentityTestPtr("token@example.com"), MFAStatus: "enabled"}}); err != nil {
 		t.Fatal(err)
 	}
 	request := func(admin bool) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodPost, "/api/accounts/mfa/setup", strings.NewReader(`{"access_token":"token"}`))
+		req := httptest.NewRequest(http.MethodPost, "/api/accounts/mfa/setup", strings.NewReader(`{"email":"token@example.com"}`))
 		if admin {
 			req.Header.Set("Authorization", "Bearer admin-key")
 		}
@@ -257,12 +288,12 @@ func TestAccountMFACodeRequiresAdminAndEnabledStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	secret := "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
-	if err := s.store.SaveAccounts([]Account{{AccessToken: "token", Status: "正常", MFAStatus: "enabled", MFASecret: &secret}}); err != nil {
+	if err := s.store.SaveAccounts([]Account{{AccessToken: "token", Email: emailIdentityTestPtr("token@example.com"), Status: "正常", MFAStatus: "enabled", MFASecret: &secret}}); err != nil {
 		t.Fatal(err)
 	}
 	request := func(admin bool) *httptest.ResponseRecorder {
 		t.Helper()
-		req := httptest.NewRequest(http.MethodPost, "/api/accounts/mfa/code", strings.NewReader(`{"access_token":"token"}`))
+		req := httptest.NewRequest(http.MethodPost, "/api/accounts/mfa/code", strings.NewReader(`{"email":"token@example.com"}`))
 		if admin {
 			req.Header.Set("Authorization", "Bearer admin-key")
 		}
@@ -305,7 +336,7 @@ func TestRegisterMFAActivationAndPersistence(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
 			store := NewStore(root)
-			if err := store.SaveAccounts([]Account{{AccessToken: "test-token", Status: "异常", MFAStatus: "pending"}}); err != nil {
+			if err := store.SaveAccounts([]Account{{AccessToken: "test-token", Email: emailIdentityTestPtr("test-token@example.com"), Status: "异常", MFAStatus: "pending"}}); err != nil {
 				t.Fatal(err)
 			}
 			calls := 0

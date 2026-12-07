@@ -10,6 +10,37 @@ import (
 	"github.com/chromedp/cdproto/network"
 )
 
+func TestProfileRequestDiagnosticsDoNotExposeValues(t *testing.T) {
+	for _, tc := range []struct{ body, want string }{
+		{`{"name":"Private Name","birthdate":"2000-01-01","token":"private-token"}`, "json_valid=true name_present=true birthdate_valid=true age_range_valid=true"},
+		{`{"name":"","birthdate":"2000-99-99"}`, "json_valid=true name_present=false birthdate_valid=false age_range_valid=false"},
+		{`{"name":"Private Name","birthdate":123}`, "json_valid=false"},
+	} {
+		if got := registerProfileRequestSummary([]byte(tc.body)); got != tc.want {
+			t.Fatalf("unexpected safe profile diagnostic: %q", got)
+		}
+	}
+}
+
+func TestBrowserNavigationRetryClassification(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want bool
+	}{
+		{errors.New("Inspected target navigated or closed (-32000)"), true},
+		{errors.New("Execution context was destroyed"), true},
+		{errors.New("Cannot find context with specified id"), true},
+		{errors.New("target closed"), false},
+		{errors.New("signin HTTP 403"), false},
+		{context.Canceled, false},
+		{context.DeadlineExceeded, false},
+	} {
+		if got := isRegisterBrowserNavigationError(tc.err); got != tc.want {
+			t.Fatalf("navigation retry for %v: got %t", tc.err, got)
+		}
+	}
+}
+
 func TestBrowserCodeResponseDistinguishesRejectionAndNextStep(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

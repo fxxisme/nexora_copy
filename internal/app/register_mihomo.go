@@ -410,6 +410,9 @@ func (s *Server) prepareRegisterMihomo(ctx context.Context, reuseReady bool) err
 	if s.store == nil || s.register == nil {
 		return nil
 	}
+	if s.register.snapshot().ProxyAPI.Enabled {
+		return nil
+	}
 	s.mihomoMu.Lock()
 	defer s.mihomoMu.Unlock()
 	var opts registerMihomoSettings

@@ -22,8 +22,8 @@ func TestAccountRepairStartOnlySelectsAbnormalAccounts(t *testing.T) {
 	}
 	defer s.store.Close()
 	if err := s.store.SaveAccounts([]Account{
-		{AccessToken: "normal", Status: "正常"},
-		{AccessToken: "abnormal", Status: "异常"},
+		{AccessToken: "normal", Email: emailIdentityTestPtr("normal@example.com"), Status: "正常"},
+		{AccessToken: "abnormal", Email: emailIdentityTestPtr("abnormal@example.com"), Status: "异常"},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -37,11 +37,11 @@ func TestAccountRepairStartOnlySelectsAbnormalAccounts(t *testing.T) {
 		return rec
 	}
 	path := "/api/accounts/repair/start"
-	body := `{"access_tokens":["normal","abnormal","abnormal"]}`
+	body := `{"emails":["normal@example.com","abnormal@example.com","abnormal@example.com"]}`
 	if rec := request(http.MethodPost, path, body, false); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("anonymous start status=%d", rec.Code)
 	}
-	if rec := request(http.MethodPost, path, `{"access_tokens":["normal"]}`, true); rec.Code != http.StatusBadRequest {
+	if rec := request(http.MethodPost, path, `{"emails":["normal@example.com"]}`, true); rec.Code != http.StatusBadRequest {
 		t.Fatalf("normal-only start status=%d", rec.Code)
 	}
 	rec := request(http.MethodPost, path, body, true)

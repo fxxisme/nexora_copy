@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestRecoverUnfinishedTasksRejectsUnreadableTaskData(t *testing.T) {
@@ -34,6 +35,46 @@ func TestNewServerFailsWhenChargedTaskCannotRecover(t *testing.T) {
 	server, err := NewServer(root)
 	if err == nil || server != nil || !strings.Contains(err.Error(), "user key not found") {
 		t.Fatalf("startup recovery: server=%v err=%v", server, err)
+	}
+}
+
+func TestRecoverUnfinishedAdminTaskWithoutUserKey(t *testing.T) {
+	store := NewStore(filepath.Join(t.TempDir(), "data"))
+	defer store.Close()
+	if err := store.SaveTasks([]ImageTask{{ID: "pending", OwnerID: "admin", Status: "running", ChargedCount: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{store: store}
+	if err := s.recoverUnfinishedTasks(); err != nil {
+		t.Fatal(err)
+	}
+	tasks := store.LoadTasks()
+	if len(tasks) != 1 || tasks[0].Status != "error" || tasks[0].ChargedCount != 0 || !tasks[0].QuotaSettled {
+		t.Fatalf("admin task was not settled: %+v", tasks)
+	}
+}
+
+func TestRecoverUnfinishedTaskFinishesCallLog(t *testing.T) {
+	root := t.TempDir()
+	store := NewStore(filepath.Join(root, "data"))
+	defer store.Close()
+	s := &Server{store: store, logSvc: newLogService(filepath.Join(root, "data")), callStarts: map[string]time.Time{}}
+	s.logSvc.store = store
+	task := ImageTask{ID: "pending", OwnerID: "admin", Status: "running", Mode: "generate", Model: "gpt-image-2", ChargedCount: 1}
+	if err := store.SaveTasks([]ImageTask{task}); err != nil {
+		t.Fatal(err)
+	}
+	callID := s.logCallStart(&Identity{ID: "admin", Role: "admin"}, "/api/image-tasks/generations", task.Model, "文生图任务", "prompt", task.ID)
+	if err := s.recoverUnfinishedTasks(); err != nil {
+		t.Fatal(err)
+	}
+	items := s.logSvc.listFiltered("call", "", "", "failed", "", "", "", 10)
+	if len(items) != 1 || items[0]["id"] != callID {
+		t.Fatalf("recovered call logs = %+v", items)
+	}
+	detail := items[0]["detail"].(map[string]any)
+	if detail["task_id"] != task.ID || detail["status"] != "failed" || detail["error"] != "server restarted" || detail["request_text"] != "prompt" {
+		t.Fatalf("recovered call detail = %+v", detail)
 	}
 }
 

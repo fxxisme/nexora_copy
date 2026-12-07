@@ -401,6 +401,9 @@ func TestICloudCodeWaitBoundsBlockedRequestAndReportsAPIResults(t *testing.T) {
 			if !blocked && !strings.Contains(err.Error(), "no_code") {
 				t.Fatalf("missing provider result: %v", err)
 			}
+			if got := errors.Is(err, errICloudNoCodeAtDeadline); got != !blocked {
+				t.Fatalf("no-code timeout = %t for blocked=%t: %v", got, blocked, err)
+			}
 		})
 	}
 }

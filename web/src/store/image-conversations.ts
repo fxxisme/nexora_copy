@@ -43,6 +43,7 @@ export type ImageTurn = {
   count: number;
   size: string;
   resolution?: string;
+  quality?: string;
   images: StoredImage[];
   createdAt: string;
   status: ImageTurnStatus;
@@ -164,6 +165,7 @@ function normalizeTurn(turn: ImageTurn & Record<string, unknown>): ImageTurn {
     count: Math.max(1, Number(turn.count || normalizedImages.length || 1)),
     size: typeof turn.size === "string" ? turn.size : "",
     resolution: typeof turn.resolution === "string" ? turn.resolution : "",
+    quality: typeof turn.quality === "string" ? turn.quality : "auto",
     images: normalizedImages,
     createdAt: String(turn.createdAt || new Date().toISOString()),
     status:
@@ -193,6 +195,7 @@ function normalizeConversation(conversation: ImageConversation & Record<string, 
           count: Number(conversation.count || 1),
           size: typeof conversation.size === "string" ? conversation.size : "",
           resolution: typeof conversation.resolution === "string" ? conversation.resolution : "",
+          quality: typeof conversation.quality === "string" ? conversation.quality : "auto",
           images: Array.isArray(conversation.images) ? (conversation.images as StoredImage[]) : [],
           createdAt: String(conversation.createdAt || new Date().toISOString()),
           status:

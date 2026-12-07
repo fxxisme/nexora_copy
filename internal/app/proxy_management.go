@@ -77,6 +77,7 @@ type proxyRoute struct {
 	URL    string
 	NodeID string
 	Bound  bool
+	lease  *registerProxyLease
 }
 
 const proxyUnhealthyCooldown = 5 * time.Minute
@@ -192,6 +193,10 @@ func (s *Server) selectedProxy() (string, error) {
 }
 
 func (s *Server) selectedProxyRoute() (proxyRoute, error) {
+	return s.selectedProxyRouteFiltered(nil)
+}
+
+func (s *Server) selectedProxyRouteFiltered(allow func(ProxyNode) bool) (proxyRoute, error) {
 	if s.store == nil {
 		return proxyRoute{URL: strings.TrimSpace(s.cfg.Proxy)}, nil
 	}
@@ -202,9 +207,9 @@ func (s *Server) selectedProxyRoute() (proxyRoute, error) {
 	if defaults.Default.Mode == "" {
 		return proxyRoute{URL: strings.TrimSpace(s.cfg.Proxy)}, nil
 	}
-	route, err := s.resolveProxyRoute(defaults.Default)
+	route, err := s.resolveProxyRouteFiltered(defaults.Default, allow)
 	if err != nil && defaults.Fallback != nil {
-		fallbackRoute, fallbackErr := s.resolveProxyRoute(*defaults.Fallback)
+		fallbackRoute, fallbackErr := s.resolveProxyRouteFiltered(*defaults.Fallback, allow)
 		if fallbackErr == nil {
 			return fallbackRoute, nil
 		}
@@ -219,6 +224,10 @@ func (s *Server) resolveProxyReference(ref proxyReference) (string, error) {
 }
 
 func (s *Server) resolveProxyRoute(ref proxyReference) (proxyRoute, error) {
+	return s.resolveProxyRouteFiltered(ref, nil)
+}
+
+func (s *Server) resolveProxyRouteFiltered(ref proxyReference, allow func(ProxyNode) bool) (proxyRoute, error) {
 	switch ref.Mode {
 	case "direct":
 		return proxyRoute{}, nil
@@ -235,11 +244,14 @@ func (s *Server) resolveProxyRoute(ref proxyReference) (proxyRoute, error) {
 			}
 			nodes := make([]ProxyNode, 0, len(group.Nodes))
 			for _, node := range group.Nodes {
-				if node.Enabled && strings.TrimSpace(node.URL) != "" && !recentlyUnhealthyProxyNode(node, time.Now()) {
+				if node.Enabled && strings.TrimSpace(node.URL) != "" && !recentlyUnhealthyProxyNode(node, time.Now()) && (allow == nil || allow(node)) {
 					nodes = append(nodes, node)
 				}
 			}
 			if len(nodes) == 0 {
+				if allow != nil {
+					return proxyRoute{}, fmt.Errorf("代理组 %q 没有可用的注册节点（已按名称过滤香港、台湾、HK、TW、不代理、官网）", ref.GroupID)
+				}
 				return proxyRoute{}, fmt.Errorf("代理组 %q 没有可用节点", ref.GroupID)
 			}
 			index := 0
@@ -348,6 +360,10 @@ func (s *Server) selectedProxyForAccount(account Account) (string, error) {
 }
 
 func (s *Server) selectedProxyRouteForAccount(account Account) (proxyRoute, error) {
+	return s.selectedProxyRouteForAccountFiltered(account, nil)
+}
+
+func (s *Server) selectedProxyRouteForAccountFiltered(account Account, allow func(ProxyNode) bool) (proxyRoute, error) {
 	assignment := strings.TrimSpace(account.Proxy)
 	if assignment == "" {
 		if s.store != nil && strings.TrimSpace(account.GroupID) != "" {
@@ -363,7 +379,7 @@ func (s *Server) selectedProxyRouteForAccount(account Account) (proxyRoute, erro
 			}
 		}
 		if assignment == "" {
-			return s.selectedProxyRoute()
+			return s.selectedProxyRouteFiltered(allow)
 		}
 	}
 	if assignment == "direct" {
@@ -373,7 +389,7 @@ func (s *Server) selectedProxyRouteForAccount(account Account) (proxyRoute, erro
 		if s.store == nil {
 			return proxyRoute{}, errors.New("账号代理组需要数据库存储")
 		}
-		route, err := s.resolveProxyRoute(proxyReference{Mode: "group", GroupID: strings.TrimPrefix(assignment, "group:")})
+		route, err := s.resolveProxyRouteFiltered(proxyReference{Mode: "group", GroupID: strings.TrimPrefix(assignment, "group:")}, allow)
 		route.Bound = true
 		return route, err
 	}
@@ -411,6 +427,14 @@ func (s *Store) normalizeAccountProxyAssignment(raw string) (string, error) {
 		return "", errors.New("账号代理组不存在")
 	}
 	return normalizeProxyURL(raw)
+}
+
+func withResidentialProxyScheme(raw string, residential bool) string {
+	raw = strings.TrimSpace(raw)
+	if residential && raw != "" && !strings.Contains(raw, "://") {
+		return "http://" + raw
+	}
+	return raw
 }
 
 func normalizeProxyURL(raw string) (string, error) {
@@ -596,7 +620,7 @@ func (s *Store) SaveProxyGroup(input proxyGroupInput) (ProxyGroup, error) {
 		return ProxyGroup{}, err
 	}
 	for ordinal, item := range input.Nodes {
-		urlValue, err := normalizeProxyURL(item.URL)
+		urlValue, err := normalizeProxyURL(withResidentialProxyScheme(item.URL, input.Name == "住宅"))
 		if err != nil {
 			return ProxyGroup{}, fmt.Errorf("节点 %d：%w", ordinal+1, err)
 		}

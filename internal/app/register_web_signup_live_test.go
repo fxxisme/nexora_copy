@@ -75,7 +75,7 @@ func TestLivePendingWebSignup(t *testing.T) {
 		for _, group := range groups.Groups {
 			if group.ID == id && group.Enabled {
 				for _, node := range group.Nodes {
-					if node.Enabled {
+					if node.Enabled && allowRegisterProxyNode(node) {
 						proxyURL = node.URL
 						break
 					}

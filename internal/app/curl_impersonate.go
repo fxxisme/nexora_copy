@@ -4,9 +4,11 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/textproto"
+	"net/url"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -24,14 +26,27 @@ type curlImpersonateClient struct {
 	proxyURL  string
 }
 
+type curlStartupError struct{ cause error }
+
+func (e *curlStartupError) Error() string { return e.cause.Error() }
+func (e *curlStartupError) Unwrap() error { return e.cause }
+
 func newCurlImpersonateClient(proxyURL string, binGetter func() (string, error)) (*curlImpersonateClient, error) {
-	return &curlImpersonateClient{binGetter: binGetter, proxyURL: strings.TrimSpace(proxyURL)}, nil
+	proxyURL = strings.TrimSpace(proxyURL)
+	// curl's socks5:// resolves destination names locally, unlike the Go
+	// SOCKS dialer. Send hostnames through the same proxy to avoid local DNS
+	// poisoning or fake-IP addresses reaching the residential gateway.
+	if parsed, err := url.Parse(proxyURL); err == nil && (parsed.Scheme == "socks5" || parsed.Scheme == "socks") {
+		parsed.Scheme = "socks5h"
+		proxyURL = parsed.String()
+	}
+	return &curlImpersonateClient{binGetter: binGetter, proxyURL: proxyURL}, nil
 }
 
 func (c *curlImpersonateClient) Do(req *http.Request) (*http.Response, error) {
 	bin, err := c.binGetter()
 	if err != nil {
-		return nil, err
+		return nil, &curlStartupError{cause: err}
 	}
 	bodyBytes, err := readRequestBody(req)
 	if err != nil {
@@ -43,6 +58,7 @@ func (c *curlImpersonateClient) Do(req *http.Request) (*http.Response, error) {
 		"--no-progress-meter",
 		"--compressed",
 		"--http2",
+		"--suppress-connect-headers",
 		"--dump-header", "-",
 		"--request", req.Method,
 	}
@@ -74,14 +90,14 @@ func (c *curlImpersonateClient) Do(req *http.Request) (*http.Response, error) {
 	cmd.Stderr = stderr
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil, err
+		return nil, &curlStartupError{cause: err}
 	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		return nil, err
+		return nil, &curlStartupError{cause: err}
 	}
 	if err := cmd.Start(); err != nil {
-		return nil, err
+		return nil, &curlStartupError{cause: err}
 	}
 	go func() {
 		defer stdin.Close()
@@ -93,12 +109,22 @@ func (c *curlImpersonateClient) Do(req *http.Request) (*http.Response, error) {
 	reader := bufio.NewReader(stdout)
 	statusCode, statusText, header, err := readCurlResponseHeader(reader)
 	if err != nil {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		if stderr.Len() > 0 {
-			return nil, fmt.Errorf("curl-impersonate failed: %w: %s", err, strings.TrimSpace(stderr.String()))
+		// On EOF curl is finishing. Wait for stderr before diagnosing CONNECT
+		// failures; killing it here can discard its actual rejection reason.
+		if !errors.Is(err, io.EOF) {
+			_ = cmd.Process.Kill()
 		}
-		return nil, err
+		waitErr := cmd.Wait()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if waitErr != nil {
+			err = waitErr
+		}
+		if stderr.Len() > 0 {
+			err = fmt.Errorf("curl-impersonate failed: %w: %s", err, strings.TrimSpace(stderr.String()))
+		}
+		return nil, diagnoseProxyTransportError(err, c.proxyURL)
 	}
 	body := &curlResponseBody{reader: reader, cmd: cmd, stderr: stderr}
 	return &http.Response{

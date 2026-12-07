@@ -194,6 +194,7 @@ Content-Type: application/json
 | `n` | int |   | 1-4，默认 1。**会按 n 整体预扣额度**，详见下方"额度与失败退额度"|
 | `size` | string |   | 支持 `1:1` `16:9` `9:16` `4:3` `3:4`，其它字符串会原样注入 prompt |
 | `resolution` | string |   | 支持 `1k` `2k` `4k`。`2k` / `4k` 需要高级用户密钥，后端会强制校验 |
+| `quality` | string |   | 支持 `auto` `low` `medium` `high`，控制生成质量偏好；与 `resolution` 独立。 |
 | `response_format` | string |   | `url` 或 `b64_json`，默认 `b64_json`。**安卓端强烈建议 `url`**（解 b64 慢且耗内存） |
 | `stream` | bool |   | 见下文流式说明 |
 
@@ -257,6 +258,7 @@ Content-Type: multipart/form-data
 | `n` | int |   | 1-4 |
 | `size` | string |   | 同上 |
 | `resolution` | string |   | 同上，multipart 表单字段名就是 `resolution` |
+| `quality` | string |   | `auto` `low` `medium` `high`，multipart 表单字段名就是 `quality` |
 | `response_format` | string |   | 同上 |
 | `stream` | string |   | `true`/`false` |
 

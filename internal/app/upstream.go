@@ -1149,9 +1149,9 @@ func (c *UpstreamClient) GetUserInfo(ctx context.Context) (Account, error) {
 	if c.token == "" {
 		return Account{}, errors.New("access_token is required")
 	}
-	me, meErr := c.getJSON(ctx, http.MethodGet, "/backend-api/me", map[string]string{"Accept": "application/json"}, nil)
+	me, meErr := c.getAccountJSON(ctx, "/backend-api/me", map[string]string{"Accept": "application/json"})
 	initPayload, initErr := c.getJSON(ctx, http.MethodPost, "/backend-api/conversation/init", map[string]string{"Content-Type": "application/json", "Accept": "application/json"}, map[string]any{"gizmo_id": nil, "requested_default_model": nil, "conversation_id": nil, "timezone_offset_min": -480})
-	accountPayload, accountErr := c.getJSON(ctx, http.MethodGet, "/backend-api/accounts/check/v4-2023-04-27?timezone_offset_min=-480", map[string]string{"Accept": "application/json", "X-OpenAI-Target-Path": "/backend-api/accounts/check/v4-2023-04-27", "X-OpenAI-Target-Route": "/backend-api/accounts/check/v4-2023-04-27"}, nil)
+	accountPayload, accountErr := c.getAccountJSON(ctx, "/backend-api/accounts/check/v4-2023-04-27?timezone_offset_min=-480", map[string]string{"Accept": "application/json", "X-OpenAI-Target-Path": "/backend-api/accounts/check/v4-2023-04-27", "X-OpenAI-Target-Route": "/backend-api/accounts/check/v4-2023-04-27"})
 	checks := []struct {
 		path string
 		err  error
@@ -1263,6 +1263,21 @@ func parseAccountTrial(entry map[string]any) (state, promoID, label string) {
 		return "discount", promoID, fmt.Sprintf("%d个月%g折", periods, 10-float64(percentage)/10)
 	}
 	return "discount", promoID, "优惠券"
+}
+
+func (c *UpstreamClient) getAccountJSON(ctx context.Context, path string, headers map[string]string) (map[string]any, error) {
+	var data map[string]any
+	err := runAccountNetworkRetry(ctx, "GET "+strings.Split(path, "?")[0], func() error {
+		var err error
+		data, err = c.getJSON(ctx, http.MethodGet, path, headers, nil)
+		return err
+	}, nil, func(context.Context) error {
+		if closer, ok := c.client.(interface{ CloseIdleConnections() }); ok {
+			closer.CloseIdleConnections()
+		}
+		return nil
+	})
+	return data, err
 }
 
 func (c *UpstreamClient) getJSON(ctx context.Context, method, path string, headers map[string]string, body any) (map[string]any, error) {
@@ -2106,6 +2121,20 @@ func buildImagePromptWithOptions(prompt, size, resolution string) string {
 		return final + "\n\n目标输出分辨率为 4K 级别，尽可能输出接近 3840px 长边的超清图片，保留丰富细节和干净边缘。"
 	default:
 		return final
+	}
+}
+
+func appendImageQualityPrompt(prompt, quality string) string {
+	quality = strings.ToLower(strings.TrimSpace(quality))
+	switch quality {
+	case "low":
+		return strings.TrimSpace(prompt) + "\n\n采用较快的低质量输出，优先保证生成速度。"
+	case "medium":
+		return strings.TrimSpace(prompt) + "\n\n采用平衡质量输出，在生成速度和细节之间保持平衡。"
+	case "high":
+		return strings.TrimSpace(prompt) + "\n\n采用高质量输出，优先保留丰富细节、纹理和干净边缘。"
+	default:
+		return prompt
 	}
 }
 

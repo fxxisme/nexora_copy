@@ -10,6 +10,16 @@ import (
 	"time"
 )
 
+// handleAccountsImport exposes a dedicated batch-import path while reusing
+// the existing account import, refresh and email-deduplication pipeline.
+func (s *Server) handleAccountsImport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	s.handleAccounts(w, r)
+}
+
 func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAdmin(w, r); !ok {
 		return
@@ -28,9 +38,25 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 			Accounts       []map[string]any `json:"accounts"`
 			AccountRecords []map[string]any `json:"account_records"`
 			SourceType     string           `json:"source_type"`
+			Data           *struct {
+				Tokens         []string         `json:"tokens"`
+				Accounts       []map[string]any `json:"accounts"`
+				AccountRecords []map[string]any `json:"account_records"`
+				SourceType     string           `json:"source_type"`
+			} `json:"data"`
 		}
 		if !readBody(w, r, &body) {
 			return
+		}
+		// Accept the Sub2API export envelope ({"data":{"accounts":[...]}})
+		// in addition to Nexora's existing top-level import shape.
+		if body.Data != nil {
+			body.Tokens = append(body.Tokens, body.Data.Tokens...)
+			body.Accounts = append(body.Accounts, body.Data.Accounts...)
+			body.AccountRecords = append(body.AccountRecords, body.Data.AccountRecords...)
+			if strings.TrimSpace(body.SourceType) == "" {
+				body.SourceType = body.Data.SourceType
+			}
 		}
 		source := strings.ToLower(strings.TrimSpace(body.SourceType))
 		if source == "" {
@@ -52,6 +78,7 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		for _, rec := range append(body.Accounts, body.AccountRecords...) {
+			rec = normalizeAccountImportRecord(rec)
 			t := strings.TrimSpace(strAny(rec["access_token"], strAny(rec["accessToken"], "")))
 			if t != "" {
 				if _, ok := tokset[t]; !ok {
@@ -104,7 +131,7 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 			rec["proxy"] = normalized
 		}
 		added, skipped, signupTokens := 0, 0, 0
-		recovery := s.registerRecoveryEmailSet()
+		recovery := s.registerRecoveryStates()
 		newTokens := map[string]bool{}
 		for token := range tokset {
 			if isSignupAccessToken(token) {
@@ -129,7 +156,7 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 					added++
 				}
 			}
-			return markIncompleteRegisterAccounts(accounts, recovery)
+			return markRegisteredRecoveryAccounts(accounts, recovery)
 		}); err != nil {
 			writeErr(w, http.StatusInternalServerError, "保存账号失败: "+err.Error())
 			return
@@ -140,11 +167,11 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 			failed[strAny(item["token"], "")] = true
 		}
 		merged := 0
-		recovery = s.registerRecoveryEmailSet()
+		recovery = s.registerRecoveryStates()
 		if err := s.store.UpdateAccounts(func(accounts []Account) []Account {
 			preserveImportedPasswordEvidence(accounts, tokset, finalTokens)
 			accounts, merged = mergeImportedEmails(accounts, importedTokens, finalTokens, newTokens, failed)
-			return markIncompleteRegisterAccounts(accounts, recovery)
+			return markRegisteredRecoveryAccounts(accounts, recovery)
 		}); err != nil {
 			writeErr(w, http.StatusInternalServerError, "合并同邮箱账号失败: "+err.Error())
 			return
@@ -155,42 +182,24 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 		s.logSvc.add("account", "新增账号", map[string]any{"added": added, "skipped": skipped, "merged": merged, "refreshed": refreshed})
 		writeJSON(w, 200, map[string]any{"added": added, "skipped": skipped, "merged": merged, "refreshed": refreshed, "signup_tokens": signupTokens, "errors": errs, "items": accounts})
 	case http.MethodDelete:
-		var body struct {
-			Tokens []string `json:"tokens"`
-		}
-		if !readBody(w, r, &body) {
+		selection, ok := readAccountEmailSelection(w, r, false)
+		if !ok {
 			return
 		}
-		targets := map[string]bool{}
-		for _, t := range body.Tokens {
-			if strings.TrimSpace(t) != "" {
-				targets[strings.TrimSpace(t)] = true
-			}
-		}
-		removed := 0
-		var out []Account
-		if err := s.store.UpdateAccounts(func(accounts []Account) []Account {
-			out = make([]Account, 0, len(accounts))
-			for _, a := range accounts {
-				if targets[a.AccessToken] {
-					removed++
-				} else {
-					out = append(out, a)
-				}
-			}
-			return out
-		}); err != nil {
-			writeErr(w, http.StatusInternalServerError, "删除账号失败: "+err.Error())
+		removed, err := s.deleteAccountsByEmail(r.Context(), selection.Emails)
+		if err != nil {
+			writeErr(w, http.StatusConflict, "删除账号失败: "+err.Error())
 			return
 		}
-		writeJSON(w, 200, map[string]any{"removed": removed, "items": out})
+		items := s.store.LoadAccounts()
+		writeJSON(w, 200, map[string]any{"removed": removed, "items": items, "pending_registrations": s.pendingRegisterAccountsFrom(items)})
 	default:
 		writeErr(w, 405, "method not allowed")
 	}
 }
 
 func accountEmailKey(email *string) string {
-	return strings.ToLower(strings.TrimSpace(ptrString(email)))
+	return normalizeAccountEmail(ptrString(email))
 }
 
 func mergeImportedEmails(accounts []Account, importedTokens []string, finalTokens map[string]string, newTokens, failed map[string]bool) ([]Account, int) {
@@ -250,6 +259,12 @@ func mergeImportedEmails(accounts []Account, importedTokens []string, finalToken
 
 func accountFromRecord(token, source string, rec map[string]any) Account {
 	typ := strings.TrimSpace(strAny(rec["type"], strAny(rec["plan_type"], "free")))
+	// Sub2API uses type=oauth to describe the credential mechanism. Nexora's
+	// Type field is the account plan, so an OAuth record without plan metadata
+	// must remain a free account until the profile refresh supplies the plan.
+	if strings.EqualFold(typ, "oauth") || strings.EqualFold(typ, "setup-token") || strings.EqualFold(typ, "apikey") {
+		typ = strings.TrimSpace(strAny(rec["plan_type"], "free"))
+	}
 	if strings.EqualFold(typ, "codex") {
 		typ = "free"
 		source = "codex"
@@ -321,6 +336,7 @@ func accountFromRecord(token, source string, rec map[string]any) Account {
 		a.Email = &v
 	}
 	a.MFAStatus = strings.TrimSpace(strAny(rec["mfa_status"], ""))
+	a.RegistrationCompleted = boolAny(rec["registration_completed"], false)
 	if v := strings.TrimSpace(strAny(rec["mfa_secret"], "")); v != "" {
 		a.MFASecret = &v
 	}
@@ -338,6 +354,9 @@ func accountFromRecord(token, source string, rec map[string]any) Account {
 	}
 	if v := strings.TrimSpace(strAny(rec["client_id"], "")); v != "" {
 		a.ClientID = &v
+	}
+	if v, ok := rec["expires_at"]; ok && v != nil {
+		a.ExpiresAt = v
 	}
 	if v := strings.TrimSpace(strAny(rec["default_model_slug"], "")); v != "" {
 		a.DefaultModelSlug = &v
@@ -445,6 +464,7 @@ func mergeImportedAccount(dst *Account, src Account, rec map[string]any, explici
 }
 
 func mergeAccount(dst *Account, src Account) {
+	dst.RegistrationCompleted = dst.RegistrationCompleted || src.RegistrationCompleted
 	if src.Proxy != "" {
 		dst.Proxy = src.Proxy
 	}
@@ -524,6 +544,9 @@ func mergeAccount(dst *Account, src Account) {
 	}
 	if src.ClientID != nil {
 		dst.ClientID = src.ClientID
+	}
+	if src.ExpiresAt != nil {
+		dst.ExpiresAt = src.ExpiresAt
 	}
 	if src.DefaultModelSlug != nil {
 		dst.DefaultModelSlug = src.DefaultModelSlug
@@ -856,29 +879,25 @@ func (s *Server) handleAccountsRefresh(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 405, "method not allowed")
 		return
 	}
-	var body struct {
-		AccessTokens []string `json:"access_tokens"`
-	}
-	if !readBody(w, r, &body) {
+	selection, ok := readAccountEmailSelection(w, r, true)
+	if !ok {
 		return
 	}
-	want := map[string]bool{}
-	for _, t := range body.AccessTokens {
-		if strings.TrimSpace(t) != "" {
-			want[strings.TrimSpace(t)] = true
+	selected, missing := selectAccountsForRefresh(s.store.LoadAccounts(), selection.Emails)
+	refreshed := 0
+	errs := []map[string]any{}
+	for range missing {
+		errs = append(errs, map[string]any{"email": "已删除账号", "error": "account not found"})
+	}
+	results := runAccountRefreshBatch(r.Context(), selected, s.refreshAccountByEmail)
+	for i, err := range results {
+		account := selected[i]
+		if err != nil {
+			errs = append(errs, map[string]any{"email": ptrString(account.Email), "error": redactAccountManagementError(err, account, s.cfg.Proxy)})
+		} else {
+			refreshed++
 		}
 	}
-	if len(body.AccessTokens) > 0 && len(want) == 0 {
-		writeErr(w, http.StatusBadRequest, "no valid accounts selected")
-		return
-	}
-	var tokens []string
-	if len(want) > 0 {
-		for token := range want {
-			tokens = append(tokens, token)
-		}
-	}
-	refreshed, errs := s.refreshAccountInfos(r.Context(), tokens)
 	writeJSON(w, 200, map[string]any{"refreshed": refreshed, "errors": errs, "items": s.store.LoadAccounts()})
 }
 func (s *Server) handleAccountsUpdate(w http.ResponseWriter, r *http.Request) {
@@ -893,10 +912,13 @@ func (s *Server) handleAccountsUpdate(w http.ResponseWriter, r *http.Request) {
 	if !readBody(w, r, &body) {
 		return
 	}
-	if rawTokens, ok := body["access_tokens"]; ok {
-		values, ok := rawTokens.([]any)
+	if !rejectAccountTokenSelectors(w, body) {
+		return
+	}
+	if rawEmails, ok := body["emails"]; ok {
+		values, ok := rawEmails.([]any)
 		if !ok || len(values) == 0 {
-			writeErr(w, http.StatusBadRequest, "access_tokens is required")
+			writeErr(w, http.StatusBadRequest, "emails is required")
 			return
 		}
 		status := strings.TrimSpace(strAny(body["status"], ""))
@@ -924,18 +946,18 @@ func (s *Server) handleAccountsUpdate(w http.ResponseWriter, r *http.Request) {
 		}
 		targets := make(map[string]bool, len(values))
 		for _, value := range values {
-			token, ok := value.(string)
-			if !ok || strings.TrimSpace(token) == "" {
-				writeErr(w, http.StatusBadRequest, "access_tokens contains an invalid token")
+			email, ok := value.(string)
+			if !ok || !validAccountEmail(email) {
+				writeErr(w, http.StatusBadRequest, "emails contains an invalid email")
 				return
 			}
-			targets[strings.TrimSpace(token)] = true
+			targets[normalizeAccountEmail(email)] = true
 		}
 		updated := 0
-		recovery := s.registerRecoveryEmailSet()
+		recovery := s.registerRecoveryStates()
 		if err := s.store.UpdateAccounts(func(accounts []Account) []Account {
 			for i := range accounts {
-				if targets[accounts[i].AccessToken] {
+				if targets[accountEmailKey(accounts[i].Email)] {
 					if hasStatus {
 						accounts[i].Status = status
 					}
@@ -945,7 +967,7 @@ func (s *Server) handleAccountsUpdate(w http.ResponseWriter, r *http.Request) {
 					updated++
 				}
 			}
-			return markIncompleteRegisterAccounts(accounts, recovery)
+			return markRegisteredRecoveryAccounts(accounts, recovery)
 		}); err != nil {
 			writeErr(w, http.StatusInternalServerError, "update accounts failed")
 			return
@@ -953,9 +975,9 @@ func (s *Server) handleAccountsUpdate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"updated": updated, "items": s.store.LoadAccounts()})
 		return
 	}
-	token := strings.TrimSpace(strAny(body["access_token"], ""))
-	if token == "" {
-		writeErr(w, 400, "access_token is required")
+	email := normalizeAccountEmail(strAny(body["email"], ""))
+	if !validAccountEmail(email) {
+		writeErr(w, 400, "email is required")
 		return
 	}
 	if raw, ok := body["proxy"]; ok {
@@ -1006,10 +1028,10 @@ func (s *Server) handleAccountsUpdate(w http.ResponseWriter, r *http.Request) {
 		body["mfa_secret"] = secret
 	}
 	var updated *Account
-	recovery := s.registerRecoveryEmailSet()
+	recovery := s.registerRecoveryStates()
 	if err := s.store.UpdateAccounts(func(accounts []Account) []Account {
 		for i, a := range accounts {
-			if a.AccessToken != token {
+			if accountEmailKey(a.Email) != email {
 				continue
 			}
 			if v, ok := body["type"]; ok {
@@ -1044,10 +1066,9 @@ func (s *Server) handleAccountsUpdate(w http.ResponseWriter, r *http.Request) {
 					a.MFAStatus = "enabled"
 				}
 			}
-			a = markIncompleteRegisterAccounts([]Account{a}, recovery)[0]
+			a = markRegisteredRecoveryAccounts([]Account{a}, recovery)[0]
 			accounts[i] = a
 			updated = &a
-			break
 		}
 		return accounts
 	}); err != nil {
