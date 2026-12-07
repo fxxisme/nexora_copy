@@ -270,7 +270,7 @@ curl -fsSL https://raw.githubusercontent.com/zoreAI/nexora/main/scripts/install_
 bash scripts/install_latest.sh
 ```
 
-脚本会保留已安装目录中的 `config.json` 和 `data/`。首次安装后先设置 `config.json` 中的 `auth-key`，或导出 `CHATGPT2API_AUTH_KEY`，再按提示运行：
+脚本会保留已安装目录中的 `.env`、`config.json` 和 `data/`。首次安装后先设置 `config.json` 中的 `auth-key`，或导出 `CHATGPT2API_AUTH_KEY`，再按提示运行：
 
 ```bash
 cd ./nexora-install
@@ -280,13 +280,15 @@ cd ./nexora-install
 ### 使用发布包运行
 
 ```bash
-tar -xzf nexora-linux-amd64.tar.gz
-cd nexora-linux-amd64
+tar -xzf nexora-v1.3.2-linux-amd64.tar.gz
+cd nexora-v1.3.2-linux-amd64
 cp config.example.json config.json
 ./start.sh --port 3000
 ```
 
 启动前请编辑 `config.json`，设置 `auth-key`。
+
+使用 PostgreSQL 或其他环境变量配置时，先执行 `cp .env.example .env`，编辑 `.env` 中的 `DATABASE_URL` 和认证配置后再启动。升级时沿用已有 `.env`。发布包附带 `.env.example`，本机实际 `.env` 不进入发布包。
 
 访问地址：
 
@@ -325,9 +327,10 @@ backup_dir="../nexora-backup-$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$backup_dir"
 cp -a data "$backup_dir/"
 if [ -f config.json ]; then cp -a config.json "$backup_dir/"; fi
+if [ -f .env ]; then cp -a .env "$backup_dir/"; fi
 ```
 
-SQLite 的数据库及其 WAL 文件都在 `data/` 中；账号密码、2FA 密钥、邮箱 provider 配置和注册状态也保存在数据库。不要让新旧版本同时写入同一个数据库。更新程序和前端后重新启动，访问 `http://localhost:3000/` 确认页面正常，再在管理面板检查账号池与注册配置。升级失败时先停止新进程，恢复旧程序和前端，再恢复同一份备份中的 `data/` 与 `config.json`，最后启动旧版本。
+SQLite 的数据库及其 WAL 文件都在 `data/` 中；账号密码、2FA 密钥、邮箱 provider 配置和注册状态也保存在数据库。不要让新旧版本同时写入同一个数据库。更新程序和前端后重新启动，访问 `http://localhost:3000/` 确认页面正常，再在管理面板检查账号池与注册配置。升级失败时先停止新进程，恢复旧程序和前端，再恢复同一份备份中的 `data/`、`config.json` 与 `.env`，最后启动旧版本。
 
 注册中断的记录会在号池页作为“注册未完成”的异常账号显示，可单个或批量修复。号池页面仅显示密码是否已保存，密码设置结果由注册或修复流程记录。本地保存的密码可能只是待提交的候选值；旧记录没有设置成功的状态时，由修复流程按实际步骤处理。修复按上游当前步骤接续：进入设置密码页时才提交候选密码，进入邮箱验证页时读取原邮箱验证码，再补完资料并保存 token。若 Platform 接续返回 `registration_disallowed`，会使用同一邮箱、候选密码及代理，从 ChatGPT Web 建立独立授权并按实际页面完成注册；这一步需要本机 Chrome/Chromium。验证码登录成功本身不会确认密码，只有注册、密码验证或密码设置接口明确接受后才确认。若密码尚未确认，会检查添加密码资格，通过浏览器完成邮箱验证并补设或重置密码，然后启用并保存 2FA，全部完成后才转为正常。没有候选密码时会生成并保存一个，供接续使用。浏览器密码设置需要本机 Chrome 支持的代理地址；带认证的远程代理应通过 Mihomo 本地监听端口接入。任何步骤失败都会保留已取得的 token、候选密码及异常状态供重试；邮箱保留供接续。无 token 的记录不参与聊天、生图账号调度。
 
@@ -397,14 +400,35 @@ make package-web
 
 每个发布包都会包含：
 
-- 对应目标的 `nexora` 主程序二进制。
+- 对应目标的主程序 `bin/nexora`，通过根目录的 `start.sh` 启动。
 - 已构建的前端静态文件 `web_dist/`。
 - 对应目标可用的 `curl-impersonate` 二进制目录 `data/bin/curl-impersonate/`。
+- 环境配置模板 `.env.example`，用于部署时填写数据库连接等配置。
+
+打包目录和压缩包名称会读取根目录的 `VERSION`，格式为 `nexora-v<版本号>-<系统>-<架构>`。例如 `VERSION` 为 `1.3.2` 时，发布目录为：
+
+```text
+nexora-v1.3.2-linux-amd64/
+├── bin/
+│   └── nexora
+├── web_dist/
+├── data/
+│   └── bin/
+│       └── curl-impersonate/
+├── start.sh
+├── config.example.json
+├── .env.example
+├── GO_MIGRATION.md
+├── LICENSE
+└── VERSION
+```
+
+主程序只保留 `bin/nexora` 一份。解压后在发布目录运行 `./start.sh --port 3000`；直接运行可使用 `./bin/nexora`，工作目录同样保持在发布目录。
 
 发布包会生成到：
 
 ```text
-release/nexora-linux-amd64.tar.gz
+release/nexora-v1.3.2-linux-amd64.tar.gz
 ```
 
 ## 配置
