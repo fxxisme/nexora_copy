@@ -28,9 +28,9 @@ type Server struct {
 	accountRecoveryLocks       accountOperationLocks
 	taskMu                     sync.Mutex
 	galleryMu                  sync.Mutex
+	logRetentionDays           atomic.Int64
 	logMu                      sync.Mutex
 	imageCleanupMu             sync.Mutex
-	imageStorageMu             sync.Mutex
 	lastImageCleanup           time.Time
 	proxyCursor                uint64
 	mihomoMu                   sync.Mutex
@@ -41,13 +41,17 @@ type Server struct {
 	taskCancels                map[imageTaskKey]context.CancelFunc
 	taskRunnerOnce             sync.Once
 	imageTasks                 *imageTaskRunner
+	stopBackground             context.CancelFunc
+	backgroundDone             chan struct{}
 	accountPool                *accountPool
 	accountRefreshJobs         accountRefreshJobs
+	accountImportLocks         accountOperationLocks
 	accountRepairJobs          accountRefreshJobs
 	codexAuthJobs              codexAuthBatchJobs
 	quotaRefreshInterval       atomic.Int64
 	quotaRefreshChanged        chan struct{}
 	accountLoginSessionFactory func(string, int) (*registerSession, error)
+	accountLoginClientFactory  func(context.Context, Account) (*UpstreamClient, error)
 	logSvc                     *logService
 	register                   *registerService
 }
@@ -71,6 +75,9 @@ func NewServer(root string) (*Server, error) {
 	}
 	if cfg.ImageRetentionDays <= 0 {
 		cfg.ImageRetentionDays = 15
+	}
+	if cfg.ImageUploadTimeoutSecs <= 0 {
+		cfg.ImageUploadTimeoutSecs = 120
 	}
 	if cfg.ImagePollTimeoutSecs <= 0 {
 		cfg.ImagePollTimeoutSecs = 120
@@ -118,8 +125,46 @@ func NewServer(root string) (*Server, error) {
 	s.mux = http.NewServeMux()
 	s.routes()
 	s.maybeStartRegister()
-	s.startLimitedAccountWatcher()
+	s.logRetentionDays.Store(int64(cfg.LogRetentionDays))
+	s.startBackground()
 	return s, nil
+}
+
+func (s *Server) startBackground() {
+	ctx, stop := context.WithCancel(context.Background())
+	s.stopBackground = stop
+	s.backgroundDone = make(chan struct{})
+	s.quotaRefreshChanged = make(chan struct{}, 1)
+	s.setAccountQuotaRefreshInterval(s.cfg.RefreshAccountIntervalMinute)
+	watcherDone := make(chan struct{})
+	go func() {
+		defer close(watcherDone)
+		s.runAccountQuotaWatcher(ctx, nil, s.refreshAccountInfo)
+	}()
+	go func() {
+		defer close(s.backgroundDone)
+		s.runMaintenance(ctx)
+		<-watcherDone
+	}()
+}
+
+// Shutdown is called after the HTTP listener has drained. Keep storage open
+// until the workers have finished their last updates and quota refunds.
+func (s *Server) Shutdown(ctx context.Context) error {
+	if s.stopBackground != nil {
+		s.stopBackground()
+	}
+	if err := s.ShutdownImageTasks(ctx); err != nil {
+		return err
+	}
+	if s.backgroundDone != nil {
+		select {
+		case <-s.backgroundDone:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return s.store.Close()
 }
 
 func loadConfig(path string) (Config, error) {
@@ -168,8 +213,10 @@ func (s *Server) configMap(includeSecrets bool) map[string]any {
 		delete(m, "sentinel_solver_key")
 	}
 	m["refresh_account_interval_minute"] = s.cfg.RefreshAccountIntervalMinute
+	m["log_retention_days"] = s.cfg.LogRetentionDays
 	m["image_retention_days"] = s.cfg.ImageRetentionDays
 	m["image_poll_timeout_secs"] = s.cfg.ImagePollTimeoutSecs
+	m["image_upload_timeout_secs"] = s.cfg.ImageUploadTimeoutSecs
 	m["image_poll_interval_secs"] = s.cfg.ImagePollIntervalSecs
 	m["image_poll_initial_wait_secs"] = s.cfg.ImagePollInitialWaitSecs
 	m["auto_remove_rate_limited_accounts"] = s.cfg.AutoRemoveRateLimitedAccounts
@@ -192,12 +239,15 @@ func (s *Server) configMap(includeSecrets bool) map[string]any {
 
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		traceID := firstNonEmpty(r.Header.Get("X-Request-Id"), r.Header.Get("X-Trace-Id"), newTraceID())
+		traceID := newTraceID()
 		ctx := withTraceID(r.Context(), traceID)
 		r = r.WithContext(ctx)
 		tw := &traceResponseWriter{ResponseWriter: w}
 		start := time.Now()
 		traceLogf(ctx, "┌─ client request %s %s remote=%s ua=%q", r.Method, r.URL.RequestURI(), r.RemoteAddr, truncateText(r.UserAgent(), 160))
+		if clientID := firstNonEmpty(r.Header.Get("X-Request-Id"), r.Header.Get("X-Trace-Id"), r.Header.Get("X-Oneapi-Request-Id")); strings.TrimSpace(clientID) != "" {
+			traceLogf(ctx, "│  client request id=%q", truncateText(clientID, 200))
+		}
 		defer func() {
 			status := tw.status
 			if status == 0 {
@@ -207,7 +257,10 @@ func (s *Server) Handler() http.Handler {
 		}()
 		tw.Header().Set("Access-Control-Allow-Origin", "*")
 		tw.Header().Set("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS")
-		tw.Header().Set("Access-Control-Allow-Headers", "Authorization,Content-Type,x-api-key,anthropic-version")
+		tw.Header().Set("Access-Control-Allow-Headers", "Authorization,Content-Type,x-api-key,anthropic-version,X-Request-Id,X-Trace-Id,X-Oneapi-Request-Id")
+		tw.Header().Set("Access-Control-Expose-Headers", "X-Request-Id,X-Oneapi-Request-Id")
+		tw.Header().Set("X-Request-Id", traceID)
+		tw.Header().Set("X-Oneapi-Request-Id", traceID)
 		if r.Method == http.MethodOptions {
 			tw.WriteHeader(204)
 			return
@@ -228,7 +281,13 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/auth/users", s.handleAuthUsers)
 	s.mux.HandleFunc("/api/auth/users/", s.handleAuthUserID)
 	s.mux.HandleFunc("/api/accounts", s.handleAccounts)
+	s.mux.HandleFunc("/api/accounts/health", s.handleAccountHealth)
+	s.mux.HandleFunc("/api/accounts/history", s.handleAccountHistory)
+	s.mux.HandleFunc("/api/accounts/query", s.handleAccountQuery)
+	s.mux.HandleFunc("/api/accounts/selected", s.handleSelectedAccounts)
 	s.mux.HandleFunc("/api/accounts/import", s.handleAccountsImport)
+	s.mux.HandleFunc("/api/accounts/import/history", s.handleImportHistory)
+	s.mux.HandleFunc("/api/accounts/unidentified/", s.handleDeleteUnidentifiedAccount)
 	s.mux.HandleFunc("/api/accounts/sends", s.handleRegistrationDelivery)
 	// Compatibility alias for clients that already target Sub2API's admin
 	// batch-import endpoint. It returns the same Nexora import response.

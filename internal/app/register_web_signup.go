@@ -126,7 +126,7 @@ func webRegisterPageDecision(state webRegisterPage) string {
 	case "/about-you":
 		return state.Path + "（账号已创建，补全资料）"
 	case "/verify-your-identity":
-		return state.Path + "（身份验证终态，标记封号）"
+		return state.Path + "（身份验证未完成，已暂停自动修复）"
 	default:
 		return firstNonEmpty(state.Path, "未知页面") + "（等待页面分支）"
 	}

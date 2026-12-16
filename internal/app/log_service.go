@@ -1,7 +1,10 @@
 package app
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"log"
 	"os"
 	"path/filepath"
@@ -15,6 +18,39 @@ type logService struct {
 	mu    sync.Mutex
 	path  string
 	store *Store
+}
+
+type logPage struct {
+	FirstSeq int64            `json:"first_seq,string,omitempty"`
+	LastSeq  int64            `json:"last_seq,string,omitempty"`
+	Items    []map[string]any `json:"items"`
+	Total    int              `json:"total"`
+	Page     int              `json:"page"`
+	PageSize int              `json:"page_size"`
+}
+
+func (l *logService) listPage(q logQuery, page, pageSize int) (logPage, error) {
+	page = max(1, page)
+	pageSize = min(200, max(1, pageSize))
+	if l.store != nil {
+		return l.store.queryLogPage(q, page, pageSize)
+	}
+	items := l.listFiltered(q.typ, q.startDate, q.endDate, q.status, q.endpoint, q.model, q.search, int(^uint(0)>>1))
+	page = min(page, max(1, (len(items)+pageSize-1)/pageSize))
+	start := (page - 1) * pageSize
+	return logPage{Items: items[start:min(start+pageSize, len(items))], Total: len(items), Page: page, PageSize: pageSize}, nil
+}
+
+func (l *logService) listIDs(q logQuery) ([]string, error) {
+	if l.store != nil {
+		return l.store.queryLogIDs(q)
+	}
+	items := l.listFiltered(q.typ, q.startDate, q.endDate, q.status, q.endpoint, q.model, q.search, int(^uint(0)>>1))
+	ids := make([]string, 0, len(items))
+	for _, item := range items {
+		ids = append(ids, strAny(item["id"], ""))
+	}
+	return ids, nil
 }
 
 func newLogService(dataDir string) *logService {
@@ -34,8 +70,6 @@ func (l *logService) addWithID(id, typ, summary string, detail map[string]any) {
 		"summary": summary,
 		"detail":  detail,
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
 	if l.store != nil {
 		data, err := json.Marshal(item)
 		if err != nil {
@@ -49,13 +83,15 @@ func (l *logService) addWithID(id, typ, summary string, detail map[string]any) {
 		outcome := strAny(detail["status"], "")
 		endpoint := strAny(detail["endpoint"], "")
 		model := strAny(detail["model"], "")
-		search := strings.ToLower(strings.Join([]string{summary, strAny(detail["request_text"], ""), strAny(detail["error"], "")}, " "))
+		search := callLogSearch(item)
 		stmt := "INSERT INTO app_logs (id, payload, event_time, event_day, log_type, outcome, endpoint, model, search_text) VALUES (" + l.store.bind(1) + ", " + l.store.bind(2) + ", " + l.store.bind(3) + ", " + l.store.bind(4) + ", " + l.store.bind(5) + ", " + l.store.bind(6) + ", " + l.store.bind(7) + ", " + l.store.bind(8) + ", " + l.store.bind(9) + ")"
 		if _, err := l.store.db.Exec(stmt, item["id"], string(data), timeValue, day, typ, outcome, endpoint, model, search); err != nil {
 			log.Printf("storage append log: %v", err)
 		}
 		return
 	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	f, err := os.OpenFile(l.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
 		return
@@ -66,21 +102,18 @@ func (l *logService) addWithID(id, typ, summary string, detail map[string]any) {
 	f.Write([]byte{'\n'})
 }
 
-func (s *Server) logCallStart(id *Identity, endpoint, model, action, requestText string, taskID ...string) string {
+func (s *Server) logCallStart(ctx context.Context, id *Identity, endpoint, model, action, requestText string, taskID ...string) string {
 	callID := randID(8)
 	s.logMu.Lock()
-	if s.callStarts != nil {
-		s.callStarts[callID] = time.Now()
+	if s.callStarts == nil {
+		s.callStarts = make(map[string]time.Time)
 	}
+	s.callStarts[callID] = time.Now()
 	s.logMu.Unlock()
-	detail := map[string]any{"call_id": callID, "endpoint": endpoint, "model": model, "action": action, "status": "started"}
+	detail := callLogDetail(ctx, id, callID, endpoint, model, action)
+	detail["status"] = "started"
 	if len(taskID) > 0 && taskID[0] != "" {
 		detail["task_id"] = taskID[0]
-	}
-	if id != nil {
-		detail["subject_id"] = id.ID
-		detail["role"] = id.Role
-		detail["name"] = id.Name
 	}
 	if strings.TrimSpace(requestText) != "" {
 		detail["request_text"] = truncateText(requestText, 500)
@@ -89,21 +122,35 @@ func (s *Server) logCallStart(id *Identity, endpoint, model, action, requestText
 	return callID
 }
 
-func (l *logService) startedImageTaskCallID(ownerID, taskID string) string {
-	if l == nil || l.store == nil || ownerID == "" || taskID == "" {
-		return ""
+func callLogDetail(ctx context.Context, id *Identity, callID, endpoint, model, action string) map[string]any {
+	detail := map[string]any{"call_id": callID, "endpoint": endpoint, "model": model, "action": action}
+	if requestID := traceIDFromContext(ctx); requestID != "" {
+		detail["request_id"] = requestID
+	}
+	if id != nil {
+		detail["subject_id"] = id.ID
+		detail["role"] = id.Role
+		detail["name"] = id.Name
+	}
+	return detail
+}
+
+func (l *logService) reconcileImageTaskCalls() {
+	if l == nil || l.store == nil {
+		return
 	}
 	rows, err := l.store.db.Query("SELECT id, payload FROM app_logs WHERE log_type = 'call' AND outcome = 'started' AND endpoint IN ('/api/image-tasks/generations', '/api/image-tasks/edits')")
 	if err != nil {
 		log.Printf("storage find image task call: %v", err)
-		return ""
+		return
 	}
 	defer rows.Close()
+	calls := make(map[imageTaskKey][]string)
 	for rows.Next() {
 		var id, payload string
 		if err := rows.Scan(&id, &payload); err != nil {
 			log.Printf("storage scan image task call: %v", err)
-			return ""
+			return
 		}
 		var item struct {
 			Detail struct {
@@ -111,14 +158,42 @@ func (l *logService) startedImageTaskCallID(ownerID, taskID string) string {
 				SubjectID string `json:"subject_id"`
 			} `json:"detail"`
 		}
-		if json.Unmarshal([]byte(payload), &item) == nil && item.Detail.TaskID == taskID && item.Detail.SubjectID == ownerID {
-			return id
+		if json.Unmarshal([]byte(payload), &item) == nil && item.Detail.TaskID != "" && item.Detail.SubjectID != "" {
+			key := imageTaskKey{item.Detail.SubjectID, item.Detail.TaskID}
+			calls[key] = append(calls[key], id)
 		}
 	}
 	if err := rows.Err(); err != nil {
 		log.Printf("storage read image task calls: %v", err)
 	}
-	return ""
+	for key, ids := range calls {
+		var status, reason string
+		var count int
+		err := l.store.db.QueryRow("SELECT status,error,succeeded_count FROM app_image_tasks WHERE owner_id="+l.store.bind(1)+" AND id="+l.store.bind(2), key.ownerID, key.id).Scan(&status, &reason, &count)
+		if err != nil {
+			if err != sql.ErrNoRows {
+				log.Printf("storage reconcile image task: %v", err)
+			}
+			continue
+		}
+		for _, id := range ids {
+			detail := map[string]any{"task_id": key.id, "image_count": count}
+			summary := "图片任务失败"
+			switch status {
+			case "success", "partial_success":
+				summary = "图片任务完成"
+				detail["status"] = "success"
+			case "error", "canceled":
+				if reason == "" {
+					reason = status
+				}
+				detail["status"], detail["error"] = "failed", reason
+			default:
+				continue
+			}
+			l.finishCall(id, summary, detail)
+		}
+	}
 }
 
 func (s *Server) logCallSuccess(callID, endpoint, model, action string, extra map[string]any) {
@@ -139,6 +214,10 @@ func (s *Server) logCallFailure(callID, endpoint, model, action string, err erro
 	}
 	if err != nil {
 		detail["error"] = err.Error()
+		var textReply *imageTextReplyError
+		if errors.As(err, &textReply) {
+			detail["upstream_message"] = textReply.message
+		}
 	}
 	for k, v := range extra {
 		detail[k] = v
@@ -147,27 +226,15 @@ func (s *Server) logCallFailure(callID, endpoint, model, action string, err erro
 }
 
 func (l *logService) finishCall(callID, summary string, detail map[string]any) {
+	if l.store != nil {
+		if err := l.store.finishCallLog(callID, summary, detail); err != nil {
+			log.Printf("storage finish call: %v", err)
+		}
+		return
+	}
 	l.mu.Lock()
 	updated := false
-	if l.store != nil {
-		var payload string
-		if err := l.store.db.QueryRow("SELECT payload FROM app_logs WHERE id = "+l.store.bind(1)+" AND log_type = 'call' AND outcome = 'started' ORDER BY seq DESC LIMIT 1", callID).Scan(&payload); err == nil {
-			var item map[string]any
-			if json.Unmarshal([]byte(payload), &item) == nil {
-				mergeCallLog(item, summary, detail)
-				if data, err := json.Marshal(item); err == nil {
-					search := callLogSearch(item)
-					query := "UPDATE app_logs SET payload = " + l.store.bind(1) + ", outcome = " + l.store.bind(2) + ", search_text = " + l.store.bind(3) + " WHERE id = " + l.store.bind(4) + " AND log_type = 'call' AND outcome = 'started'"
-					if result, err := l.store.db.Exec(query, string(data), strAny(detail["status"], ""), search, callID); err == nil {
-						n, _ := result.RowsAffected()
-						updated = n > 0
-					} else {
-						log.Printf("storage finish call: %v", err)
-					}
-				}
-			}
-		}
-	} else if data, err := os.ReadFile(l.path); err == nil {
+	if data, err := os.ReadFile(l.path); err == nil {
 		lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
 		for i := len(lines) - 1; i >= 0; i-- {
 			var item map[string]any
@@ -204,7 +271,7 @@ func mergeCallLog(item map[string]any, summary string, detail map[string]any) {
 
 func callLogSearch(item map[string]any) string {
 	detail, _ := item["detail"].(map[string]any)
-	return strings.ToLower(strings.Join([]string{strAny(item["summary"], ""), strAny(detail["request_text"], ""), strAny(detail["error"], "")}, " "))
+	return strings.ToLower(strings.Join([]string{strAny(item["summary"], ""), strAny(detail["request_text"], ""), strAny(detail["error"], ""), strAny(detail["request_id"], "")}, " "))
 }
 
 func (s *Server) callDurationMS(callID string) int64 {
@@ -221,6 +288,16 @@ func (s *Server) callDurationMS(callID string) int64 {
 	return time.Since(start).Milliseconds()
 }
 
+// The owner of the call defers this guard. Normal completion already consumed
+// the timer; an early return or panic must not leave a permanent started row.
+func (s *Server) finishPendingCall(callID string) {
+	if ms := s.callDurationMS(callID); ms >= 0 {
+		s.logSvc.finishCall(callID, "请求中断", map[string]any{
+			"status": "failed", "error": "请求未正常结束", "duration_ms": ms,
+		})
+	}
+}
+
 func truncateText(s string, n int) string {
 	r := []rune(strings.TrimSpace(s))
 	if len(r) <= n {
@@ -234,8 +311,6 @@ func (l *logService) list(typ, startDate, endDate string, limit int) []map[strin
 }
 
 func (l *logService) listFiltered(typ, startDate, endDate, status, endpoint, model, query string, limit int) []map[string]any {
-	l.mu.Lock()
-	defer l.mu.Unlock()
 	if limit <= 0 {
 		limit = 200
 	}
@@ -246,13 +321,15 @@ func (l *logService) listFiltered(typ, startDate, endDate, status, endpoint, mod
 		}
 		return items
 	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	b, err := os.ReadFile(l.path)
 	if err != nil {
 		return []map[string]any{}
 	}
 	lines := strings.Split(strings.TrimRight(string(b), "\n"), "\n")
 	// 从后往前读，取 limit 条
-	var items []map[string]any
+	items := []map[string]any{}
 	for i := len(lines) - 1; i >= 0 && len(items) < limit; i-- {
 		line := strings.TrimSpace(lines[i])
 		if line == "" {
@@ -281,7 +358,7 @@ func (l *logService) listFiltered(typ, startDate, endDate, status, endpoint, mod
 			continue
 		}
 		if query != "" {
-			blob := strings.ToLower(strAny(item["summary"], "") + " " + strAny(detail["request_text"], "") + " " + strAny(detail["error"], ""))
+			blob := callLogSearch(item)
 			if !strings.Contains(blob, strings.ToLower(query)) {
 				continue
 			}
@@ -308,16 +385,15 @@ func (l *logService) delete(ids []string) int {
 	if len(ids) == 0 {
 		return 0
 	}
-	del := map[string]bool{}
-	for _, id := range ids {
-		del[id] = true
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
 	if l.store != nil {
 		removed := 0
-		for _, id := range ids {
-			result, err := l.store.db.Exec("DELETE FROM app_logs WHERE id = "+l.store.bind(1), id)
+		for len(ids) > 0 {
+			args := make([]any, min(500, len(ids)))
+			for i := range args {
+				args[i] = ids[i]
+			}
+			ids = ids[len(args):]
+			result, err := l.store.db.Exec("DELETE FROM app_logs WHERE id IN ("+l.store.placeholders(len(args), 1)+")", args...)
 			if err != nil {
 				log.Printf("storage delete log: %v", err)
 				continue
@@ -327,6 +403,12 @@ func (l *logService) delete(ids []string) int {
 		}
 		return removed
 	}
+	del := map[string]bool{}
+	for _, id := range ids {
+		del[id] = true
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	b, err := os.ReadFile(l.path)
 	if err != nil {
 		return 0
@@ -355,4 +437,58 @@ func (l *logService) delete(ids []string) int {
 		return 0
 	}
 	return removed
+}
+
+func (s *Server) runMaintenance(ctx context.Context) {
+	logTicker := time.NewTicker(time.Hour)
+	importTicker := time.NewTicker(importStaleAfter / 2)
+	defer logTicker.Stop()
+	defer importTicker.Stop()
+	cleanupLogs := func() {
+		if _, err := s.cleanupExpiredLogs(time.Now()); err != nil {
+			log.Printf("清理过期日志失败: %v", err)
+		}
+	}
+	recoverImports := func() {
+		if err := s.store.interruptStaleImports(ctx, time.Now()); err != nil && ctx.Err() == nil {
+			log.Printf("更新中断导入任务失败: %v", err)
+		}
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	recoverImports()
+	cleanupLogs()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-logTicker.C:
+			cleanupLogs()
+		case now := <-importTicker.C:
+			s.pruneJobCaches(now)
+			recoverImports()
+			pruneIdleBrowsers(now)
+		}
+	}
+}
+
+func (s *Server) cleanupExpiredLogs(now time.Time) (int64, error) {
+	days := int(s.logRetentionDays.Load())
+	if days <= 0 || days > 36500 {
+		return 0, nil
+	}
+	cutoff := now.AddDate(0, 0, 1-days).Format(time.DateOnly)
+	var removed int64
+	for {
+		result, err := s.store.db.Exec("DELETE FROM app_logs WHERE seq IN (SELECT seq FROM app_logs WHERE event_day <> '' AND event_day < "+s.store.bind(1)+" AND outcome <> 'started' ORDER BY event_day,seq LIMIT 500)", cutoff)
+		if err != nil {
+			return removed, err
+		}
+		n, err := result.RowsAffected()
+		removed += n
+		if err != nil || n < 500 {
+			return removed, err
+		}
+	}
 }

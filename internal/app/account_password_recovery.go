@@ -118,7 +118,7 @@ func (s *registerService) confirmRecoveredPasswordMode(ctx context.Context, sess
 	next.AccessToken = newToken
 	next.PasswordStatus = "confirmed"
 	if !next.RegistrationCompleted {
-		next.Status = "异常" // Legacy recovery retains its serving restriction.
+		next.Status = AccountAbnormal // Legacy recovery retains its serving restriction.
 	}
 	// A ChatGPT browser token does not come with the platform token's RT.
 	if newToken != account.AccessToken {
@@ -140,16 +140,16 @@ func (s *registerService) confirmRecoveredPasswordMode(ctx context.Context, sess
 // Retain concurrent changes to unrelated account fields.
 func (s *Server) persistConfirmedPassword(before, next Account) (Account, error) {
 	var saved Account
-	err := s.store.UpdateAccounts(func(items []Account) []Account {
+	err := s.store.updateObservedAccount(before, func(items []Account) []Account {
 		for i := range items {
 			current := items[i]
-			if current.AccessToken != before.AccessToken || ptrString(current.Password) != ptrString(before.Password) || !strings.EqualFold(ptrString(current.Email), ptrString(before.Email)) {
+			if current.repairWriteBlocked() || !sameAccountSession(current, before) || ptrString(current.Password) != ptrString(before.Password) || !strings.EqualFold(ptrString(current.Email), ptrString(before.Email)) {
 				continue
 			}
 			current.AccessToken = next.AccessToken
 			current.PasswordStatus = "confirmed"
 			if !current.RegistrationCompleted {
-				current.Status = "异常"
+				current.Status = AccountAbnormal
 			}
 			current.RefreshToken = next.RefreshToken
 			current.IDToken = next.IDToken

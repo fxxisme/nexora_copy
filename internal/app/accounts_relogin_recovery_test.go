@@ -38,12 +38,12 @@ func TestPooledAbnormalRepairFollowsCurrentAuthorizationStep(t *testing.T) {
 			}
 			s.register.cfg.Proxy = "group:" + group.ID
 			email, password := "truck-09.linings@icloud.com", "saved-password"
-			old := Account{AccessToken: "old-token", Email: &email, Password: &password, Status: "异常", MFAStatus: tc.mfa, SourceType: "web", Proxy: "direct"}
+			old := Account{AccessToken: "old-token", Email: &email, Password: &password, Status: "abnormal", MFAStatus: tc.mfa, SourceType: "web", Proxy: "direct"}
 			if tc.missingPassword {
 				old.Password = nil
 			}
 			if tc.normal {
-				old.Status = "正常"
+				old.Status = "active"
 			}
 			if tc.recovery {
 				if err := s.register.recordRecoveryEmail(email, "账号已注册，密码和 2FA 待完成"); err != nil {
@@ -85,7 +85,7 @@ func TestPooledAbnormalRepairFollowsCurrentAuthorizationStep(t *testing.T) {
 					t.Fatal("expected add-password branch")
 				}
 				stored := s.store.LoadAccounts()[0]
-				if ptrString(account.Password) == "" || ptrString(stored.Password) != ptrString(account.Password) || stored.Status != "异常" {
+				if ptrString(account.Password) == "" || ptrString(stored.Password) != ptrString(account.Password) || stored.Status != "abnormal" {
 					t.Fatal("password candidate must be persisted before password setup")
 				}
 				if tc.failAdd {
@@ -140,7 +140,7 @@ func TestPooledAbnormalRepairFollowsCurrentAuthorizationStep(t *testing.T) {
 					case "/backend-api/accounts/mfa/enroll":
 						enrolled = true
 						current := s.store.LoadAccounts()[0]
-						if current.AccessToken != "new-token" || current.Status != "异常" {
+						if current.AccessToken != "new-token" || current.Status != "abnormal" {
 							t.Error("refreshed token must be saved before pending MFA is completed")
 						}
 						body = `{"secret":"GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ","session_id":"session"}`
@@ -158,7 +158,7 @@ func TestPooledAbnormalRepairFollowsCurrentAuthorizationStep(t *testing.T) {
 			err = s.repairAccountTarget(context.Background(), accountRepairTarget{account: old, email: email, pending: tc.normal}, 1)
 			if tc.failAdd {
 				current := s.store.LoadAccounts()[0]
-				if err == nil || enrolled || current.Status != "异常" || current.PasswordStatus == "confirmed" || ptrString(current.Password) == "" || !s.register.hasRecoveryEmail(email) {
+				if err == nil || enrolled || current.Status != "abnormal" || current.PasswordStatus == "confirmed" || ptrString(current.Password) == "" || !s.register.hasRecoveryEmail(email) {
 					t.Fatal("failed password setup lost the candidate or completed registration prematurely")
 				}
 				return
@@ -173,7 +173,7 @@ func TestPooledAbnormalRepairFollowsCurrentAuthorizationStep(t *testing.T) {
 			if current.Proxy != "direct" {
 				t.Fatal("repair persisted its temporary proxy over the account assignment")
 			}
-			if current.AccessToken != "new-token" || current.Status != "正常" || ptrString(current.Password) == "" || (!tc.missingPassword && ptrString(current.Password) != password) || codeRequests != 1 || !exchanged {
+			if current.AccessToken != "new-token" || current.Status != "active" || ptrString(current.Password) == "" || (!tc.missingPassword && ptrString(current.Password) != password) || codeRequests != 1 || !exchanged {
 				t.Fatalf("repair incomplete: account=%+v codeRequests=%d exchanged=%t", current, codeRequests, exchanged)
 			}
 			wantMFA := tc.mfa == "pending" || tc.mfa == "failed" || (tc.recovery && tc.mfa != "enabled")

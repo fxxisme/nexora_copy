@@ -2,8 +2,7 @@ package app
 
 import "strings"
 
-// gpt-image-2 uses the auto Web route. Versioned Web model slugs are sent
-// unchanged so the upstream can select the requested model.
+// Supported Web image models are sent upstream by name.
 var webImageModels = []string{
 	"gpt-image-2",
 	"gpt-image-2.5",

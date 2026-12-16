@@ -32,21 +32,39 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid range", http.StatusBadRequest)
 		return
 	}
-	accounts := s.store.LoadAccounts()
-	statuses := map[string]int{"正常": 0, "限流": 0, "异常": 0, "封号": 0, "禁用": 0}
+	rows, err := s.store.db.QueryContext(r.Context(), `SELECT status,COUNT(*),
+	 SUM(CASE WHEN image_quota_unknown OR type IN ('pro','prolite') THEN 1 ELSE 0 END),
+	 SUM(CASE WHEN NOT image_quota_unknown AND type NOT IN ('pro','prolite') AND quota>0 THEN quota ELSE 0 END)
+	 FROM app_account_records GROUP BY status`)
+	if err != nil {
+		writeErr(w, 500, "读取账号统计失败")
+		return
+	}
+	defer rows.Close()
+	total := 0
+	statuses := map[AccountStatus]int{AccountActive: 0, AccountLimited: 0, AccountAbnormal: 0, AccountBanned: 0, AccountDisabled: 0}
 	quota := 0
 	unknownQuota := 0
-	for _, account := range accounts {
-		statuses[account.Status]++
-		if account.ImageQuotaUnknown || account.Type == "pro" || account.Type == "prolite" {
-			unknownQuota++
+	for rows.Next() {
+		var status AccountStatus
+		var count, unknown, remaining int
+		if err := rows.Scan(&status, &count, &unknown, &remaining); err != nil {
+			writeErr(w, 500, "读取账号统计失败")
+			return
 		}
-		if account.Type != "pro" && account.Type != "prolite" && !account.ImageQuotaUnknown && account.Quota > 0 {
-			quota += account.Quota
+		if status.valid() {
+			statuses[status] = count
 		}
+		total += count
+		quota += remaining
+		unknownQuota += unknown
+	}
+	if rows.Err() != nil {
+		writeErr(w, 500, "读取账号统计失败")
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"accounts": map[string]any{"total": len(accounts), "statuses": statuses, "remaining_quota": quota, "unknown_quota": unknownQuota},
+		"accounts": map[string]any{"total": total, "statuses": statuses, "remaining_quota": quota, "unknown_quota": unknownQuota},
 		"range":    rangeName,
 		"buckets":  s.logSvc.dashboardBuckets(rangeName, time.Now()),
 	})

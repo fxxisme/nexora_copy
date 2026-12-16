@@ -27,7 +27,8 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Textarea } from "@/components/ui/textarea";
-import { createAccounts, type Account, type AccountImportRecord } from "@/lib/api";
+import { createAccounts, previewAccounts, type AccountImportRecord } from "@/lib/api";
+import { ImportHistoryDialog } from "./import-history-dialog";
 import { parseAccountImportJSON } from "@/lib/account-import";
 import { cn } from "@/lib/utils";
 
@@ -36,11 +37,10 @@ type AccountSourceType = "web" | "codex";
 
 type AccountImportDialogProps = {
   disabled?: boolean;
-  onImported: (items: Account[]) => void;
+  onImported: (progressId?: string) => void;
 };
 
 type PendingCpaImport = {
-  tokens: string[];
   records: AccountImportRecord[];
   parsedFileCount: number;
   errorCount: number;
@@ -117,6 +117,7 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [pendingCpaImport, setPendingCpaImport] = useState<PendingCpaImport | null>(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [preview,setPreview]=useState<{data:Awaited<ReturnType<typeof previewAccounts>>; tokens:string[]; source:AccountSourceType; records:AccountImportRecord[]}|null>(null);
 
   const txtInputRef = useRef<HTMLInputElement | null>(null);
   const cpaInputRef = useRef<HTMLInputElement | null>(null);
@@ -128,6 +129,7 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
     setSourceType("web");
     setPendingCpaImport(null);
     setConfirmOpen(false);
+    setPreview(null);
   };
 
   const handleOpenChange = (nextOpen: boolean) => {
@@ -142,25 +144,37 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
     successText?: string,
     overrideSourceType?: AccountSourceType,
     accountRecords: AccountImportRecord[] = [],
+    confirmed = false,
   ) => {
     const normalizedTokens = tokens.map((item) => item.trim()).filter(Boolean);
-    const normalizedRecords = accountRecords.filter((item) => getCpaAccessToken(item));
-
-    if (normalizedTokens.length === 0 && normalizedRecords.length === 0) {
+    if (normalizedTokens.length === 0 && !accountRecords.some(getCpaAccessToken)) {
       toast.error("请先提供至少一个可用 Token");
       return;
     }
 
     setIsSubmitting(true);
     try {
-      const data = await createAccounts(normalizedTokens, overrideSourceType ?? sourceType, normalizedRecords);
-      onImported(data.items);
+      if (!confirmed) {
+        const source=overrideSourceType??sourceType;
+        const data = await previewAccounts(normalizedTokens, source, accountRecords);
+        setPreview({ data, tokens: normalizedTokens, source, records: accountRecords });
+        setConfirmOpen(true);
+        return;
+      }
+      const data = await createAccounts(normalizedTokens, overrideSourceType ?? sourceType, accountRecords);
+      onImported(data.progress_id);
       setOpen(false);
       resetState();
 
       const signupCount = data.signup_tokens ?? 0;
+      if (data.progress_id) {
+        toast.success(`已接收 ${data.total} 条记录，正在后台核验${signupCount ? `，其中 ${signupCount} 个带注册阶段标记` : ""}`);
+        return;
+      }
       const mergedNote = data.merged ? `，同邮箱合并 ${data.merged} 个` : "";
-      const summary = `${successText ?? "导入完成"}，新增 ${data.added ?? 0} 个${mergedNote}，资料刷新 ${data.refreshed ?? 0} 个`;
+      const duplicateNote = data.duplicates ? `，批内去重 ${data.duplicates} 条` : "";
+      const existingNote = data.skipped ? `，已有账号 ${data.skipped} 个` : "";
+      const summary = `${successText ?? "导入完成"}，新增 ${data.added ?? 0} 个${existingNote}${duplicateNote}${mergedNote}，资料刷新 ${data.refreshed ?? 0} 个`;
       const signupNote = signupCount > 0 ? `，其中 ${signupCount} 个带注册阶段标记` : "";
       if ((data.errors?.length ?? 0) > 0) {
         const firstError = data.errors?.[0]?.error;
@@ -170,9 +184,7 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
       } else if (signupCount > 0) {
         toast.warning(`${summary}${signupNote}`);
       } else {
-        toast.success(
-          `${summary}，跳过 ${data.skipped ?? 0} 个重复项`,
-        );
+        toast.success(summary);
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : "导入账户失败";
@@ -253,9 +265,8 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
         }),
       );
 
-      const records = results.flatMap((item) => item.records);
-      const tokens = records.map(getCpaAccessToken);
-      const parsedFileCount = records.length;
+      const records = results.flatMap((item) => item.rows);
+      const parsedFileCount = results.reduce((count, item) => count + item.records.length, 0);
       const errorCount = results.reduce((count, item) => count + item.rejected, 0);
 
       if (parsedFileCount === 0) {
@@ -264,12 +275,11 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
       }
 
       setPendingCpaImport({
-        tokens,
         records,
         parsedFileCount,
         errorCount,
       });
-      setConfirmOpen(true);
+      await submitTokens([],undefined,"web",records);
     } catch (error) {
       const message = error instanceof Error ? error.message : "读取账号 JSON 文件失败";
       toast.error(message);
@@ -566,7 +576,7 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
                   "h-10 rounded-xl bg-stone-950 px-5 text-white hover:bg-stone-800",
                   !pendingCpaImport ? "hidden" : "",
                 )}
-                onClick={() => setConfirmOpen(true)}
+                onClick={() => void submitTokens([],undefined,"web",pendingCpaImport?.records)}
                 disabled={footerDisabled || !pendingCpaImport}
               >
                 查看导入确认
@@ -581,12 +591,8 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
           <DialogHeader className="gap-2">
             <DialogTitle>确认导入账号</DialogTitle>
             <DialogDescription className="text-sm leading-6">
-              {pendingCpaImport
-                ? `确认识别到 ${pendingCpaImport.parsedFileCount} 个账号，是否确认导入？`
-                : "尚未读取到可导入的账号。"}
-              {pendingCpaImport?.errorCount
-                ? `，另有 ${pendingCpaImport.errorCount} 条记录未提取成功。`
-                : "。"}
+              {preview && `预计新增 ${preview.data.summary.added} · 已有 ${preview.data.summary.existing} · 批内重复 ${preview.data.summary.duplicates} · 无效 ${preview.data.summary.invalid} · 待识别邮箱 ${preview.data.unknown}`}
+              {preview?.data.errors?.map((row,i)=><span key={i} className="block text-destructive">{row.account}：{row.error}</span>)}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter className="pt-2">
@@ -600,22 +606,16 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
             </Button>
             <Button
               className="h-10 rounded-xl bg-stone-950 px-5 text-white hover:bg-stone-800"
-              onClick={() =>
-                void submitTokens(
-                  pendingCpaImport?.tokens ?? [],
-                  "账号 JSON 导入完成",
-                  "web",
-                  pendingCpaImport?.records ?? [],
-                )
-              }
-              disabled={isSubmitting || !pendingCpaImport}
+              onClick={() => {if(preview) void submitTokens(preview.tokens,undefined,preview.source,preview.records,true)}}
+              disabled={isSubmitting || !preview || preview.data.summary.added+preview.data.summary.existing===0}
             >
               {isSubmitting ? <LoaderCircle className="size-4 animate-spin" /> : null}
-              确认导入
+              确认导入有效账号
             </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
+      <ImportHistoryDialog />
     </>
   );
 }

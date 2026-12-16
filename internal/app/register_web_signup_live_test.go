@@ -147,7 +147,7 @@ func TestLivePendingWebSignup(t *testing.T) {
 		message := strings.ReplaceAll(err.Error(), pending.Password, "[redacted]")
 		t.Fatal(message)
 	}
-	if len(result) != 1 || result[0].PasswordStatus != "confirmed" || result[0].MFAStatus != "enabled" || result[0].Status != "正常" {
+	if len(result) != 1 || result[0].PasswordStatus != "confirmed" || result[0].MFAStatus != "enabled" || result[0].Status != "active" {
 		t.Fatal("account/password/MFA recovery is incomplete; inspect private result store")
 	}
 	t.Log("real recovery, confirmed password and saved MFA completed for", email)

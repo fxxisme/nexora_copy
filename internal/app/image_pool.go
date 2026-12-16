@@ -17,13 +17,19 @@ func (s *Server) imageGenerationOptions() imageGenerationOptions {
 		Timeout:         time.Duration(s.cfg.ImagePollTimeoutSecs) * time.Second,
 		PollInterval:    time.Duration(s.cfg.ImagePollIntervalSecs) * time.Second,
 		PollInitialWait: time.Duration(s.cfg.ImagePollInitialWaitSecs) * time.Second,
-		UploadTimeout:   time.Duration(s.cfg.ImagePollTimeoutSecs) * time.Second,
+		UploadTimeout:   time.Duration(s.cfg.ImageUploadTimeoutSecs) * time.Second,
 	})
 }
 
 func (s *Server) generateImageWithPool(ctx context.Context, prompt, model, size, resolution string, refs [][]byte) ([]upstreamImageResult, error) {
-	accounts := s.store.LoadAccounts()
-	maxAttempts := len(accounts)
+	return s.generateImageWithInputLoader(ctx, prompt, model, size, resolution, func() ([][]byte, error) { return refs, nil })
+}
+
+func (s *Server) generateImageWithInputLoader(ctx context.Context, prompt, model, size, resolution string, load func() ([][]byte, error)) ([]upstreamImageResult, error) {
+	maxAttempts := 0
+	if err := s.store.db.QueryRow("SELECT COUNT(*) FROM app_account_records").Scan(&maxAttempts); err != nil {
+		return nil, err
+	}
 	if maxAttempts < 1 {
 		maxAttempts = 1
 	}
@@ -31,26 +37,30 @@ func (s *Server) generateImageWithPool(ctx context.Context, prompt, model, size,
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		traceLogf(ctx, "├─ image account attempt %d/%d model=%s resolution=%s excluded=%d", attempt+1, maxAttempts, model, resolution, len(excluded))
-		account, err := s.pickAccountExcluding(model, resolution, excluded)
+		account, err := s.waitImageAccount(ctx, model, resolution, excluded)
 		if err != nil {
 			if lastErr != nil {
 				return nil, lastErr
 			}
+			return nil, err
+		}
+		release := sync.OnceFunc(func() { _ = s.store.releaseImageAccount(account) })
+		defer release()
+		// Spooled edit inputs must not occupy heap while waiting for an account.
+		refs, err := load()
+		if err != nil {
 			return nil, err
 		}
 		client, actualAccount, err := s.upstreamClientForImageAccount(model, resolution, account)
 		if err != nil {
-			s.accountPool.releaseToken(account.AccessToken)
+			release()
 			if lastErr != nil {
 				return nil, lastErr
 			}
 			return nil, err
 		}
-		poolToken := account.AccessToken
-		token := actualAccount.AccessToken
 		traceLogf(ctx, "│  ├─ selected image account %s", accountLabel(actualAccount))
-		excluded[poolToken] = true
-		excluded[token] = true
+		excluded[accountImageKey(account)] = true
 		items, client, err := s.generateImageWithReservedEgress(ctx, client, actualAccount, prompt, model, size, resolution, refs)
 		attemptedRoutes := map[string]bool{}
 		if client != nil {
@@ -80,17 +90,18 @@ func (s *Server) generateImageWithPool(ctx context.Context, prompt, model, size,
 				items, _, err = s.generateImageWithReservedEgress(ctx, fallback, actualAccount, prompt, model, size, resolution, refs)
 			}
 		}
-		s.accountPool.releaseToken(poolToken)
 		if err == nil && len(items) == 0 {
 			err = errNoImageGenerated
 		}
 		if err == nil {
 			traceLogf(ctx, "└─ image account attempt %d success images=%d", attempt+1, len(items))
-			s.markAccountSuccess(token, true)
+			s.markAccountSuccessFor(actualAccount, true)
+			release()
 			return items, nil
 		}
 		traceLogf(ctx, "│  └─ image account attempt %d failed error=%v", attempt+1, err)
-		s.markAccountFailure(token, err, true, "")
+		s.markAccountFailureFor(actualAccount, err, true, "")
+		release()
 		lastErr = err
 		if !shouldRetryImageAccount(err) {
 			return nil, err
@@ -188,13 +199,13 @@ func (s *Server) generateImagesWithPool(ctx context.Context, prompt, model, size
 }
 
 func shouldRetryImageAccount(err error) bool {
-	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if err == nil || errors.Is(err, errImageStoragePUT) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
 	if isImageDeliveryFailure(err) {
 		return true
 	}
-	if isImageTextReplyFailure(err) {
+	if isImageTextReplyFailure(err) || isImagePrepareRejection(err) {
 		return false
 	}
 	if errors.Is(err, errNoImageGenerated) {

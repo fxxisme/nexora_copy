@@ -39,11 +39,11 @@ func TestImageProxyRouteUsesOtherNodeAndWaitsForCapacity(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) || !isProxyConnectionFailure(err) {
 		t.Fatalf("full group should respect request deadline: %v", err)
 	}
-	if err := store.SaveAccounts([]Account{{AccessToken: "token", Status: "正常", Quota: 3}}); err != nil {
+	if err := store.SaveAccounts([]Account{{AccessToken: "token", Status: "active", Quota: 3}}); err != nil {
 		t.Fatal(err)
 	}
-	s.markAccountFailure("token", err, true, "")
-	if account := store.LoadAccounts()[0]; account.Fail != 0 || account.Status != "正常" {
+	s.markAccountFailureFor(s.store.LoadAccounts()[0], err, true, "")
+	if account := store.LoadAccounts()[0]; account.Fail != 0 || account.Status != "active" {
 		t.Fatalf("egress capacity wait changed account health: %+v", account)
 	}
 	releaseFirst()

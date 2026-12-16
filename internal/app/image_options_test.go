@@ -23,10 +23,10 @@ func TestNormalizeImageGenerationOptionsDefaults(t *testing.T) {
 }
 
 func TestImageGenerationOptionsFromConfig(t *testing.T) {
-	s := &Server{cfg: Config{ImagePollTimeoutSecs: 600, ImagePollIntervalSecs: 7, ImagePollInitialWaitSecs: 5}}
+	s := &Server{cfg: Config{ImagePollTimeoutSecs: 600, ImageUploadTimeoutSecs: 90, ImagePollIntervalSecs: 7, ImagePollInitialWaitSecs: 5}}
 	opts := s.imageGenerationOptions()
-	if opts.Timeout != 600*time.Second || opts.UploadTimeout != 600*time.Second {
-		t.Fatalf("timeout opts = %#v, want 600s", opts)
+	if opts.Timeout != 600*time.Second || opts.UploadTimeout != 90*time.Second {
+		t.Fatalf("timeout opts = %#v, want 600s poll and 90s upload", opts)
 	}
 	if opts.PollInterval != 7*time.Second {
 		t.Fatalf("PollInterval = %s, want 7s", opts.PollInterval)

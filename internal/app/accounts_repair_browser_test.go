@@ -28,7 +28,7 @@ func TestRepairBrowserFallbackContinuesPasswordAndMFA(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := pendingRecoveryTestServer(t)
 			email, password, rt := "recovery@example.com", "candidate-password", "old-refresh"
-			old := Account{AccessToken: "old-token", Email: &email, Password: &password, RefreshToken: &rt, SourceType: "web", Status: "异常", PasswordStatus: "unverified", MFAStatus: "pending"}
+			old := Account{AccessToken: "old-token", Email: &email, Password: &password, RefreshToken: &rt, SourceType: "web", Status: "abnormal", PasswordStatus: "unverified", MFAStatus: "pending"}
 			if tc.mfaEnabled {
 				old.MFAStatus = "enabled"
 				secret := "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
@@ -54,7 +54,7 @@ func TestRepairBrowserFallbackContinuesPasswordAndMFA(t *testing.T) {
 			s.register.passwordBrowserFactory = func(_ context.Context, _ *registerSession, account Account, add bool, _ func(context.Context, time.Time) (string, error)) (map[string]any, error) {
 				passwordCalls++
 				current := s.store.LoadAccounts()[0]
-				if !add || current.AccessToken != "browser-token" || current.Status != "异常" {
+				if !add || current.AccessToken != "browser-token" || current.Status != "abnormal" {
 					t.Fatal("password setup ran without saving recovered token")
 				}
 				return map[string]any{"access_token": "password-token", "email": ptrString(account.Email)}, nil
@@ -91,7 +91,7 @@ func TestRepairBrowserFallbackContinuesPasswordAndMFA(t *testing.T) {
 					if strings.HasSuffix(req.URL.Path, "/enroll") {
 						mfaCalls++
 						current := s.store.LoadAccounts()[0]
-						if current.PasswordStatus != "confirmed" || current.Status != "异常" {
+						if current.PasswordStatus != "confirmed" || current.Status != "abnormal" {
 							t.Error("MFA ran before password confirmation")
 						}
 						if tc.mfaFails {
@@ -108,7 +108,7 @@ func TestRepairBrowserFallbackContinuesPasswordAndMFA(t *testing.T) {
 				t.Fatalf("browser calls=%d", browserCalls)
 			}
 			if tc.browserFails {
-				if err == nil || !strings.Contains(err.Error(), "browser transition failed") || current.AccessToken != old.AccessToken || current.Status != "异常" || passwordCalls != 0 || mfaCalls != 0 {
+				if err == nil || !strings.Contains(err.Error(), "browser transition failed") || current.AccessToken != old.AccessToken || current.Status != "abnormal" || passwordCalls != 0 || mfaCalls != 0 {
 					t.Fatal("browser failure did not preserve original account")
 				}
 				return
@@ -122,12 +122,12 @@ func TestRepairBrowserFallbackContinuesPasswordAndMFA(t *testing.T) {
 				t.Fatal("browser recovery did not finish password setup or retained stale refresh token")
 			}
 			if tc.mfaFails {
-				if err == nil || current.Status != "异常" || current.MFAStatus == "enabled" || mfaCalls == 0 {
+				if err == nil || current.Status != "abnormal" || current.MFAStatus == "enabled" || mfaCalls == 0 {
 					t.Fatal("MFA failure lost recovered credentials or marked account normal")
 				}
 				return
 			}
-			if err != nil || current.Status != "正常" || current.MFAStatus != "enabled" || (mfaCalls == 0) != tc.mfaEnabled || s.hasRegisterRecovery(current) {
+			if err != nil || current.Status != "active" || current.MFAStatus != "enabled" || (mfaCalls == 0) != tc.mfaEnabled || s.hasRegisterRecovery(current) {
 				t.Fatalf("browser fallback did not finish recovery: err=%v status=%s mfa=%s", err, current.Status, current.MFAStatus)
 			}
 		})

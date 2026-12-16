@@ -46,7 +46,7 @@ func TestAccountManagementRejectsTokenSelectors(t *testing.T) {
 func TestEmailManagementSurvivesTokenRotation(t *testing.T) {
 	s := pendingRecoveryTestServer(t)
 	email, secret := "One@Example.com", "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
-	if err := s.store.SaveAccounts([]Account{{AccessToken: "old-token", Email: &email, Status: "异常", MFAStatus: "enabled", MFASecret: &secret}}); err != nil {
+	if err := s.store.SaveAccounts([]Account{{AccessToken: "old-token", Email: &email, Status: "abnormal", MFAStatus: "enabled", MFASecret: &secret}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.store.UpdateAccounts(func(items []Account) []Account { items[0].AccessToken = "rotated-token"; return items }); err != nil {
@@ -83,9 +83,8 @@ func TestEmailDeletionCleansPoolAndPendingAtomically(t *testing.T) {
 		}
 	}
 	if err := s.store.SaveAccounts([]Account{
-		{AccessToken: "first", Email: emailIdentityTestPtr("pooled@example.com"), Status: "异常"},
-		{AccessToken: "duplicate", Email: emailIdentityTestPtr("POOLED@example.com"), Status: "异常"},
-		{AccessToken: "banned", Email: emailIdentityTestPtr("banned@example.com"), Status: "封号"},
+		{AccessToken: "first", Email: emailIdentityTestPtr("pooled@example.com"), Status: "abnormal"},
+		{AccessToken: "banned", Email: emailIdentityTestPtr("banned@example.com"), Status: "banned"},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +99,7 @@ func TestEmailDeletionCleansPoolAndPendingAtomically(t *testing.T) {
 	if rec.Code != 200 || result.Removed != 2 || len(result.Pending) != 1 || result.Pending[0].Email != "keep@example.com" {
 		t.Fatalf("incorrect deletion result: %d removed=%d pending=%d", rec.Code, result.Removed, len(result.Pending))
 	}
-	if items := s.store.LoadAccounts(); len(items) != 1 || items[0].Status != "封号" {
+	if items := s.store.LoadAccounts(); len(items) != 1 || items[0].Status != "banned" {
 		t.Fatal("deletion changed unrelated account")
 	}
 	cfg := newRegisterService(t.TempDir(), s.store).snapshot()
@@ -138,5 +137,23 @@ func TestEmailDeletionDoesNotRaceActiveRepair(t *testing.T) {
 	defer release()
 	if _, err = s.deleteAccountsByEmail(context.Background(), []string{"one@example.com"}); err == nil || errors.Is(err, context.Canceled) {
 		t.Fatal("deletion ignored active repair")
+	}
+}
+
+func TestPendingMFACodePreservesStatus(t *testing.T) {
+	s := pendingRecoveryTestServer(t)
+	email, secret := "pending@example.com", "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+	if err := s.store.SaveAccounts([]Account{{AccessToken: "test-token", Email: &email, MFAStatus: "pending"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.store.saveRegisterMFAEnrollment(registerMFAEnrollmentCheckpoint{Email: email, Secret: secret}); err != nil {
+		t.Fatal(err)
+	}
+	rec := emailIdentityRequest(t, s, "POST", "/api/accounts/mfa/code", `{"email":"pending@example.com"}`, s.handleAccountMFACode)
+	var result struct {
+		Code string `json:"code"`
+	}
+	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &result) != nil || len(result.Code) != 6 || s.store.LoadAccounts()[0].MFAStatus != "pending" {
+		t.Fatalf("pending 2FA code request failed: HTTP %d", rec.Code)
 	}
 }

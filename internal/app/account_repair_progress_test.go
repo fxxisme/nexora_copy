@@ -11,6 +11,43 @@ import (
 	"time"
 )
 
+func TestAccountPageTracksActiveRepairsOnly(t *testing.T) {
+	s := importSafetyServer(t, "sqlite", "test@example.com")
+	check := func(body string, want bool) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/accounts/query", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer admin-key")
+		rec := httptest.NewRecorder()
+		s.handleAccountQuery(rec, req)
+		var page map[string]any
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &page) != nil {
+			t.Fatalf("account query failed: HTTP %d", rec.Code)
+		}
+		running, present := page["repair_running"]
+		if present != want || (want && running != true) {
+			t.Fatalf("unexpected repair marker: %v, want running=%v", running, want)
+		}
+	}
+	s.register.cfg.Enabled = true
+	s.register.cfg.Stats.JobKind = "register"
+	check(`{}`, false)
+	s.register.cfg.Stats.JobKind = "repair_abnormal"
+	check(`{"compact":true,"skip_stats":true}`, true)
+	check(`{"emails_only":true}`, false)
+	s.register.cfg.Enabled = false
+	s.register.cfg.Stats.Running = 1
+	check(`{}`, true)
+	s.register.cfg.Stats.Running = 0
+	check(`{}`, false)
+	id, err := s.accountRepairJobs.create(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(`{}`, true)
+	s.accountRepairJobs.finish(id)
+	check(`{}`, false)
+}
+
 func TestAccountRepairStartOnlySelectsAbnormalAccounts(t *testing.T) {
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "config.json"), []byte(`{"auth-key":"admin-key"}`), 0600); err != nil {
@@ -20,10 +57,10 @@ func TestAccountRepairStartOnlySelectsAbnormalAccounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.store.Close()
+	defer s.Shutdown(t.Context())
 	if err := s.store.SaveAccounts([]Account{
-		{AccessToken: "normal", Email: emailIdentityTestPtr("normal@example.com"), Status: "正常"},
-		{AccessToken: "abnormal", Email: emailIdentityTestPtr("abnormal@example.com"), Status: "异常"},
+		{AccessToken: "normal", Email: emailIdentityTestPtr("normal@example.com"), Status: "active"},
+		{AccessToken: "abnormal", Email: emailIdentityTestPtr("abnormal@example.com"), Status: "abnormal"},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +117,7 @@ func TestAccountRepairStartOnlySelectsAbnormalAccounts(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	if accounts := s.store.LoadAccounts(); len(accounts) != 2 || accounts[0].Status != "正常" || accounts[1].Status != "异常" {
+	if accounts := s.store.LoadAccounts(); len(accounts) != 2 || accounts[0].Status != "active" || accounts[1].Status != "abnormal" {
 		t.Fatalf("repair changed unrelated accounts: %+v", accounts)
 	}
 }

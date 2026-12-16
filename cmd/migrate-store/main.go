@@ -30,6 +30,11 @@ var tables = []tableSpec{
 	{"app_documents", "name"},
 	{"app_migrations", "name"},
 	{"app_accounts", "token_hash"},
+	{"app_account_records", "id"},
+	{"app_image_account_leases", "id"},
+	{"app_image_task_owners", "owner_id"},
+	{"app_image_tasks", "owner_id,id"},
+	{"app_image_index", "rel"},
 	{"app_auth_keys", "key_id"},
 	{"app_logs", "seq"},
 }
@@ -101,6 +106,9 @@ func migrate(sourcePath, destinationURL string) error {
 		}
 	}
 	for _, table := range tables {
+		if optionalStructuredTable(table.name) && !sourceTableExists(source, table.name) {
+			continue
+		}
 		count, err := copyTable(source, tx, table)
 		if err != nil {
 			return err
@@ -110,7 +118,13 @@ func migrate(sourcePath, destinationURL string) error {
 	if _, err := tx.Exec("SELECT setval(pg_get_serial_sequence('app_logs', 'seq'), COALESCE((SELECT MAX(seq) FROM app_logs), 1), EXISTS(SELECT 1 FROM app_logs))"); err != nil {
 		return fmt.Errorf("reset log sequence: %w", err)
 	}
+	if _, err := tx.Exec("SELECT setval(pg_get_serial_sequence('app_account_records','id'),COALESCE((SELECT MAX(id) FROM app_account_records),1),EXISTS(SELECT 1 FROM app_account_records))"); err != nil {
+		return fmt.Errorf("reset account sequence: %w", err)
+	}
 	for _, table := range tables {
+		if optionalStructuredTable(table.name) && !sourceTableExists(source, table.name) {
+			continue
+		}
 		columns, err := tableColumns(source, table.name)
 		if err != nil {
 			return err
@@ -194,7 +208,7 @@ func canonicalValue(column string, value any) any {
 	if bytes, ok := value.([]byte); ok {
 		value = string(bytes)
 	}
-	if column == "enabled" {
+	if map[string]bool{"webdav": true, "r2": true, "enabled": true, "is_signup_token": true, "image_quota_unknown": true, "registration_completed": true, "terminal": true, "quota_settled": true}[column] {
 		if number, ok := value.(int64); ok {
 			return number != 0
 		}
@@ -240,4 +254,17 @@ func digestTable(db queryer, table tableSpec, columns []string) (int, [32]byte, 
 	var digest [32]byte
 	copy(digest[:], checksum.Sum(nil))
 	return count, digest, nil
+}
+
+func optionalStructuredTable(name string) bool {
+	switch name {
+	case "app_image_index", "app_account_records", "app_image_account_leases", "app_image_task_owners", "app_image_tasks":
+		return true
+	}
+	return false
+}
+func sourceTableExists(source *sql.DB, name string) bool {
+	var count int
+	err := source.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?", name).Scan(&count)
+	return err == nil && count > 0
 }

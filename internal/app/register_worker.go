@@ -853,7 +853,20 @@ func resolveRedirectURL(baseURL, location string) (string, error) {
 	return base.ResolveReference(loc).String(), nil
 }
 
+type registrationHTTPFailure struct {
+	status int
+	code   string
+	detail string
+}
+
+func (e *registrationHTTPFailure) Error() string { return e.detail }
+
 func registerHTTPError(method, rawURL string, status int, body string) error {
+	code, _ := accountResponseFields(body)
+	return &registrationHTTPFailure{status, code, registerHTTPErrorDetail(method, rawURL, status, body).Error()}
+}
+
+func registerHTTPErrorDetail(method, rawURL string, status int, body string) error {
 	body = strings.TrimSpace(body)
 	lower := strings.ToLower(body)
 	detail := body
@@ -2070,7 +2083,7 @@ func registerAuthErrorFromLocation(location string) error {
 func registerIdentityVerificationError(raw string) error {
 	u, err := url.Parse(raw)
 	if err == nil && (u.Host == "" || u.Host == "auth.openai.com") && strings.TrimRight(u.Path, "/") == "/verify-your-identity" {
-		return errors.New("当前授权流程返回身份验证步骤（/verify-your-identity），账号标记为封号")
+		return errors.New("当前授权流程返回身份验证步骤（/verify-your-identity），身份验证未完成，已暂停自动修复")
 	}
 	return nil
 }
@@ -2449,14 +2462,16 @@ func (s *registerService) runRepairAbnormalJob(ctx context.Context) {
 	threads := maxInt(cfg.Threads, 1)
 	targets := []accountRepairTarget{}
 	if s.server != nil && s.server.store != nil {
-		accounts := s.server.store.LoadAccounts()
+		accounts, loadErr := readAccountRecords(s.server.store.db, `WHERE access_token<>'' AND (status='abnormal' OR (status='active' AND registration_completed AND
+		(COALESCE(TRIM(password),'')='' OR password_status<>'confirmed' OR mfa_status<>'enabled' OR COALESCE(TRIM(mfa_secret),'')=''))) ORDER BY ordinal,id`)
+		if loadErr != nil {
+			s.appendLog("读取待修复账号失败", "red")
+		}
 		pending := []string{}
-		for _, item := range s.server.pendingRegisterAccountsFrom(accounts) {
-			if item.Status == "封号" {
+		for _, item := range s.server.pendingRegisterAccounts() {
+			if !item.repairable() {
 				continue
 			}
-			// Identity-verification records are terminal and remain available for
-			// audit/manual handling, but must not re-enter automatic repair.
 			pending = append(pending, item.Email)
 		}
 		targets = accountRepairTargets(accounts, pending)
@@ -2810,32 +2825,27 @@ func (s *registerService) registerTargetReached(cfg RegisterConfig, submitted in
 }
 
 func (s *registerService) currentRegisterQuota() int {
-	accounts := s.loadCurrentAccounts()
 	sum := 0
-	for _, a := range accounts {
-		if a.Status == "正常" {
-			sum += a.Quota
-		}
+	if s != nil && s.server != nil && s.server.store != nil {
+		_ = s.server.store.db.QueryRow("SELECT COALESCE(SUM(quota),0) FROM app_account_records WHERE status='active'").Scan(&sum)
 	}
 	return sum
 }
 
 func (s *registerService) currentRegisterAvailable() int {
-	accounts := s.loadCurrentAccounts()
 	count := 0
-	for _, a := range accounts {
-		if a.Status == "正常" {
-			count++
-		}
+	if s != nil && s.server != nil && s.server.store != nil {
+		_ = s.server.store.db.QueryRow("SELECT COUNT(*) FROM app_account_records WHERE status='active'").Scan(&count)
 	}
 	return count
 }
 
-func (s *registerService) loadCurrentAccounts() []Account {
+func (s *registerService) accountsForEmail(email string) []Account {
 	if s == nil || s.server == nil || s.server.store == nil {
 		return nil
 	}
-	return s.server.store.LoadAccounts()
+	items, _ := s.server.store.selectedAccounts(context.Background(), []string{normalizeAccountEmail(email)})
+	return items
 }
 
 func (s *registerService) importRegisterAccount(rec map[string]any) error {
@@ -2851,16 +2861,20 @@ func (s *registerService) importRegisterAccount(rec map[string]any) error {
 		source = "web"
 	}
 	next := accountFromRecord(token, source, rec)
-	conflict := false
-	err := s.server.store.UpdateAccounts(func(accounts []Account) []Account {
-		for _, account := range accounts {
-			if account.AccessToken == token && accountEmailKey(account.Email) != "" && accountEmailKey(account.Email) != accountEmailKey(next.Email) {
-				conflict = true
-				return accounts
-			}
-		}
+	err := s.server.store.updateIdentities([]Account{next}, func(accounts []Account) []Account {
 		for i, account := range accounts {
-			if account.AccessToken == token || (accountEmailKey(account.Email) != "" && accountEmailKey(account.Email) == accountEmailKey(next.Email) && account.SourceType == next.SourceType) {
+			if accountEmailKey(account.Email) != "" && accountEmailKey(account.Email) == accountEmailKey(next.Email) {
+				// Recheck the current row under lock: registration defaults are
+				// not evidence that an existing restriction or factor changed.
+				if account.Status == AccountDisabled || account.Status == AccountBanned {
+					next.Status = account.Status
+				}
+				if account.PasswordStatus == "confirmed" && ptrString(account.Password) != "" && ptrString(next.Password) == ptrString(account.Password) {
+					next.PasswordStatus = "confirmed"
+				}
+				if account.MFAStatus == "enabled" && ptrString(account.MFASecret) != "" && next.MFAStatus != "enabled" {
+					next.MFASecret, next.MFAStatus = account.MFASecret, account.MFAStatus
+				}
 				account.AccessToken = token
 				mergeAccount(&account, next)
 				accounts[i] = account
@@ -2871,9 +2885,6 @@ func (s *registerService) importRegisterAccount(rec map[string]any) error {
 	})
 	if err != nil {
 		return err
-	}
-	if conflict {
-		return errors.New("注册令牌已属于其他邮箱，未覆盖原账号")
 	}
 	return nil
 }
@@ -2891,16 +2902,17 @@ func (s *registerService) refreshRegisteredAccountAsync(_ context.Context, acces
 		// the completed job's cancellation.
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
-		if _, errs := s.server.refreshAccountInfos(ctx, []string{accessToken}); len(errs) > 0 {
-			s.appendLog(fmt.Sprintf("[任务%d] %s 账号已保存，后台刷新状态暂未成功: %s", index, email, strAny(errs[0]["error"], "未知错误")), "yellow")
+		current, ok, err := s.server.store.resolveAccount(Account{Email: &email, AccessToken: accessToken})
+		if err != nil || !ok || current.AccessToken != accessToken {
 			return
 		}
-		for _, account := range s.server.store.LoadAccounts() {
-			if account.AccessToken == accessToken {
-				label := firstNonEmpty(account.TrialPromoLabel, "未判定")
-				s.appendLog(fmt.Sprintf("[任务%d] %s 优惠检查: %s", index, email, label), "yellow")
-				break
-			}
+		if err := s.server.refreshAccountInfo(ctx, current); err != nil {
+			s.appendLog(fmt.Sprintf("[任务%d] %s 账号已保存，后台刷新状态暂未成功: %s", index, email, accountFailureReason(err)), "yellow")
+			return
+		}
+		if account, ok, _ := s.server.store.AccountByID(current.ID); ok {
+			label := firstNonEmpty(account.TrialPromoLabel, "未判定")
+			s.appendLog(fmt.Sprintf("[任务%d] %s 优惠检查: %s", index, email, label), "yellow")
 		}
 	}()
 }
@@ -3218,7 +3230,7 @@ func (s *registerService) recoverPendingRegisterAccount(ctx context.Context, pro
 		if err := s.resumePendingRegisterAccount(ctx, provider, mailbox, password, index); err == nil {
 			return nil
 		} else {
-			for _, account := range s.loadCurrentAccounts() {
+			for _, account := range s.accountsForEmail(email) {
 				if strings.EqualFold(ptrString(account.Email), email) {
 					return err
 				}

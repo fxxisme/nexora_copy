@@ -728,7 +728,7 @@ func (s *Store) DeleteProxyGroup(id string) error {
 	if inUse > 0 {
 		return errors.New("代理组正在被账号组使用")
 	}
-	accounts, _, err := readCollectionRows[Account](tx, accountRows)
+	accounts, err := readAccountRecords(tx, "")
 	if err != nil {
 		return err
 	}

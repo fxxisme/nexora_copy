@@ -53,13 +53,11 @@ func TestLivePasswordMFAOAuth(t *testing.T) {
 		t.Fatal("start read-only database transaction")
 	}
 	defer tx.Rollback()
-	var raw string
-	err = tx.QueryRowContext(ctx, `SELECT payload FROM app_accounts WHERE lower(payload::jsonb->>'email') = lower($1) LIMIT 1`, email).Scan(&raw)
+	account, err := scanAccount(tx.QueryRowContext(ctx, "SELECT "+accountSelectColumns()+" FROM app_account_records WHERE email=$1 ORDER BY id LIMIT 1", normalizeAccountEmail(email)))
 	if err != nil {
 		t.Fatal("selected account not found in database")
 	}
-	var account Account
-	if json.Unmarshal([]byte(raw), &account) != nil || ptrString(account.Password) == "" || ptrString(account.MFASecret) == "" {
+	if ptrString(account.Password) == "" || ptrString(account.MFASecret) == "" {
 		t.Fatal("selected account must have saved password and 2FA")
 	}
 	_ = tx.Rollback()

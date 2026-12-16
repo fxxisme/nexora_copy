@@ -54,7 +54,8 @@ Nexora 的目标是把 ChatGPT 网页端能力封装成可自托管的 API 服�
 - ChatGPT 网页端图片编辑。
 - 普通 1K 图片生成路线。
 - Codex 高清图片生成路线，支持 2K 和 4K 规格。
-- 参考图上传到 ChatGPT 文件系统后再发起图生图请求。
+- ChatGPT Web 图生图：服务端下载 `image_url` 或读取上传的参考图，先上传文件，再用 `sediment://<file_id>` 在对话中引用。静态 JPEG、PNG 会尝试以质量 85 转为 WebP，保持原始分辨率，仅在文件变小时使用。此质量值与生图请求的 `quality` 参数无关。
+- 参考图转码使用内置的纯 Go 编码器 `github.com/kolesa-team/go-webp/v2`，独立部署和 Docker 均无需安装 `cwebp` 或 `libwebp`。每进程最多同时转码 2 张，单张排队和转码共用 10 秒超时。超过 1600 万像素、任一边超过 16383 像素、带 EXIF 或 ICC 配置、动画图、已有 WebP 以及转码失败的图片均按原图上传。跟踪日志中可搜索 `reference webp` 查看压缩结果。普通聊天和 Codex 生图不执行此转码。
 - 对话触发图片工具后解析并下载最终图片。
 - Sentinel proof token、Turnstile token、SO token、Conduit token 和 trace id 请求头处理。
 - 账号指纹复用，包括 `user-agent`、`oai-device-id`、`oai-session-id`、`sec-ch-ua` 等字段。
@@ -115,6 +116,8 @@ Nexora 的目标是把 ChatGPT 网页端能力封装成可自托管的 API 服�
 - 支持失败账号标记。
 - 支持按账号类型筛选文本请求。
 
+账号 `status` 在数据库、API 和 JSON 导出中统一使用 `active`（正常）、`limited`（限流）、`abnormal`（异常）、`banned`（封号）、`disabled`（禁用）。页面显示中文。升级后首次启动自动迁移旧库；调用方需改用英文值，中文和数字状态均会被拒绝。筛选示例：`GET /api/accounts?status=abnormal`。具体规则见[账号状态与迁移](docs/account-image-storage.md#账号状态)。
+
 账号管理以邮箱作为稳定标识，去除首尾空白并忽略大小写。单条编辑和 2FA 验证码使用 `{"email":"user@example.com"}`；删除、批量状态/分组和刷新使用 `{"emails":["user@example.com"]}`。密码登录、邮箱验证码登录、2FA 登录和账号修复统一由注册模块处理，入口为 `POST /api/register/repair`。管理接口拒绝 `access_token`、`access_tokens` 和 `tokens` 作为选择条件。导入和投递接收接口接收 Token 凭据，访问上游时仍使用账号当前凭据。
 
 刷新接口的空对象或 `{"emails":[]}` 表示刷新全部可刷新账号，跳过异常、封号和缺少邮箱的记录。注册修复会从注册配置中统一选择已入池异常账号和注册待接续记录。删除会在同一事务内清理该邮箱的号池记录、待接续记录和未入池密码记录；封号不包含在异常修复范围内。正在注册或修复中的账号会保留当前状态，等待注册页任务结束后再处理。
@@ -134,7 +137,11 @@ Nexora 的目标是把 ChatGPT 网页端能力封装成可自托管的 API 服�
 
 ### 日志和可视化链路追踪
 
+日志管理支持输入请求 ID 后回车或点击“查询”，可与类型、日期筛选组合使用。页面显示筛选后的真实总数，每页查询 10 条，支持查看超过 200 条的历史日志。“本页全选”仅选择当前页，“全选结果”选择当前筛选下的全部日志；翻页保留搜索条件和选择，变更筛选会清除选择。
+
 终端会打印同一个 trace id 下的完整处理链路，便于排查请求失败原因。
+
+每次 HTTP 请求都会生成独立的 Nexora 请求 ID，通过响应头 `X-Request-Id` 和 `X-Oneapi-Request-Id` 返回，成功、失败和流式响应均携带。NewAPI 可从 `X-Oneapi-Request-Id` 记录“上游请求 ID”；该 ID 与 Nexora 终端 trace 及调用日志详情中的 `request_id` 对应，可通过日志接口的 `q` 参数查询。客户端传入的请求 ID 单独记录在终端，不替代 Nexora 的请求 ID。
 
 可看到的步骤包括：
 
@@ -187,7 +194,7 @@ CHATGPT2API_NETWORK_TRACE=0 ./start.sh --port 3000
 
 - 服务端缓存生成图片。
 - 可在系统设置中选择仅本机、WebDAV、Cloudflare R2 或本机加远端双份保存生成图片；提供连接测试和历史图片同步。R2 需填写 S3 Endpoint、Bucket、Access Key ID 和 Secret Access Key；公开访问前缀可留空，由服务端读取私有 Bucket。
-- 生成 PNG 上传 WebDAV/R2 前使用 `pngquant --quality=65-85 --speed=6 --skip-if-larger` 压缩，历史图片同步也执行此步骤；参考图原样上传。URL、Base64 与新保存的图片使用同一份数据。服务运行环境需在 `PATH` 中提供 `pngquant`（可用 `pngquant --version` 检查）；不可用、压缩失败或文件未变小时保留原图，并在跟踪日志中记录跳过原因。发布包不内置 `pngquant`。
+- 生成 PNG 上传 WebDAV/R2 前使用 `pngquant --quality=65-85 --speed=6 --skip-if-larger` 压缩，历史图片同步也执行此步骤。每个服务进程最多同时运行 2 个 `pngquant` 子进程，子进程设置 `OMP_NUM_THREADS=1`、`OMP_THREAD_LIMIT=1` 和 `RAYON_NUM_THREADS=1` 限制量化线程数；输出写入临时文件，结束后自动清理。等待和压缩合计最多 30 秒。URL、Base64 与新保存的图片使用同一份数据。服务运行环境需在 `PATH` 中提供 `pngquant`（可用 `pngquant --version` 检查）；不可用、压缩失败或文件未变小时保留原图，并在跟踪日志中记录跳过原因。发布包不内置 `pngquant`。
 - 支持图片浏览和下载。
 - 支持图片归属记录。
 - 支持提示词记录。
@@ -289,8 +296,8 @@ cd ./nexora-install
 ### 使用发布包运行
 
 ```bash
-tar -xzf nexora-v1.3.2-linux-amd64.tar.gz
-cd nexora-v1.3.2-linux-amd64
+tar -xzf nexora-v1.3.3-linux-amd64.tar.gz
+cd nexora-v1.3.3-linux-amd64
 cp .env.example .env
 # 编辑 .env，填写管理员密钥及数据库连接
 ./start.sh --port 3000
@@ -320,7 +327,7 @@ docker run --rm \
 
 ## 部署与升级
 
-源码部署需要 `go.mod` 指定的 Go 版本和 Node.js 22。首次部署复制 `.env.example` 为 `.env` 并填写 `CHATGPT2API_AUTH_KEY`，然后执行：
+源码部署需要 Go 1.27 或更高版本（以 `go.mod` 为准）和 Node.js 22。首次部署复制 `.env.example` 为 `.env` 并填写 `CHATGPT2API_AUTH_KEY`，然后执行：
 
 ```bash
 make web
@@ -343,6 +350,8 @@ if [ -f .env ]; then cp -a .env "$backup_dir/"; fi
 SQLite 的数据库及其 WAL 文件都在 `data/` 中；账号密码、2FA 密钥、邮箱 provider 配置和注册状态也保存在数据库。不要让新旧版本同时写入同一个数据库。更新程序和前端后重新启动，访问 `http://localhost:3000/` 确认页面正常，再在管理面板检查账号池与注册配置。升级失败时先停止新进程，恢复旧程序和前端，再恢复同一份备份中的 `data/`、`config.json` 与 `.env`，最后启动旧版本。
 
 注册中断的记录会在注册页作为待接续异常记录处理。注册页的“账号修复”统一接管密码登录、邮箱验证码登录、密码补设、2FA 登录和 2FA 激活，不再把这些流程分散到号池页面。注册控制台按上游当前步骤接续：进入设置密码页时才提交候选密码，进入邮箱验证页时读取原邮箱验证码，再补完资料并保存 token。若 Platform 接续返回 `registration_disallowed`，会使用同一邮箱、候选密码及代理，从 ChatGPT Web 建立独立授权并按实际页面完成注册；这一步需要本机 Chrome/Chromium。验证码登录成功本身不会确认密码，只有注册、密码验证或密码设置接口明确接受后才确认。若密码尚未确认，会检查添加密码资格，通过浏览器完成邮箱验证并补设或重置密码，然后启用并保存 2FA，全部完成后才转为正常。没有候选密码时会生成并保存一个，供接续使用。浏览器密码设置及 Web 接续支持带账密的 HTTP/SOCKS5 代理：服务端自动建立仅监听 127.0.0.1 的 HTTP 转发，由 Go 完成远程代理认证，Chrome 使用不含凭据的本地地址。配置了系统代理时继续经过系统代理到住宅网关；同一任务复用原会话，切换代理或结束任务时关闭旧转发。任何步骤失败都会保留已取得的 token、候选密码及异常状态供注册页下次修复；邮箱保留供接续。无 token 的记录不参与聊天、生图账号调度。
+
+注册与修复浏览器按完整主机名分流：仅 `chatgpt.com`、`auth.openai.com`、`sentinel.openai.com`、`platform.openai.com`、`api.openai.com` 使用当前任务的代理链路。其他域名直连，包括非名单域名的静态资源和统计请求，且不继承 `HTTP_PROXY` / `HTTPS_PROXY`。HTTP 请求和 HTTPS CONNECT 隧道使用相同规则；不使用子域通配或字符串包含匹配。名单内请求代理失败时直接报错。
 
 已入池且仍有注册待接续记录的账号，先通过 `/backend-api/me` 校验现有 Token 和邮箱。会话校验的每次请求（含读取响应正文）最多等待 45 秒，临时连接故障最多尝试 3 次；每次尝试使用独立期限，并受整个修复任务的取消和总超时约束。住宅代理模式重试时切换独占出口，代理组沿用协调器的故障切换；不会嵌套放大重试次数。会话有效时直接补全密码与 2FA，减少重复登录和发码；Token 失效时再重新授权，身份不匹配或网络故障时保留原记录，单纯超时不触发重新登录或发码。Platform 取码期间邮箱接口正常但一直返回无新验证码时，可回退至正常的 ChatGPT Web 浏览器授权；已有此类失败记录的未入池账号会直接使用该浏览器分支。邮箱服务故障、取消、限流及封号不会触发无验证码回退。密码重置授权若进入密码登录页，会沿页面的“忘记密码”入口处理邮箱表单或确认页。旧版待修复记录只要已有非空登录令牌，启动时会按邮箱自动补记 `registration_completed=true`；仅因密码或 2FA 未补齐而处于异常的账号恢复为正常并显示在号池，补全记录继续保留。已封号、禁用或已有令牌无效、身份验证错误的账号保留原状态。迁移后若令牌失效，后续启动不会将其重新恢复为正常。接口明确返回 `account_deactivated` 时保存为封号。已成功保存的密码、Token 和 2FA 状态不会因后续步骤失败而丢弃。
 
@@ -414,6 +423,17 @@ make package
 make package-web
 ```
 
+`curl-impersonate` 的原始压缩包保存在根目录的 `public/`，解压缓存保存在 `public/curl-impersonate/<版本>/<系统>-<架构>/`。也可以预先把对应的 `.tar.gz` 放进 `public/`，打包时会直接复用。后续打包只复制完整的解压缓存；解压缓存不完整时先用本地压缩包恢复，没有可用压缩包时再下载。各版本和目标架构的依赖独立保存。
+
+也可以先下载打包依赖，再执行打包：
+
+```bash
+make package-deps
+make package
+```
+
+默认准备 Linux x86_64 依赖，其他目标同样通过 `TARGET_OS` 和 `TARGET_ARCH` 选择。GitHub Actions 发布流程也复用该缓存。
+
 手动打包支持以下目标：
 
 | 目标 | 环境变量 |
@@ -429,10 +449,10 @@ make package-web
 - 对应目标可用的 `curl-impersonate` 二进制目录 `data/bin/curl-impersonate/`。
 - 环境配置模板 `.env.example`，用于部署时填写数据库连接等配置。
 
-打包目录和压缩包名称会读取根目录的 `VERSION`，格式为 `nexora-v<版本号>-<系统>-<架构>`。例如 `VERSION` 为 `1.3.2` 时，发布目录为：
+打包目录和压缩包名称会读取根目录的 `VERSION`，格式为 `nexora-v<版本号>-<系统>-<架构>`。例如 `VERSION` 为 `1.3.3` 时，发布目录为：
 
 ```text
-nexora-v1.3.2-linux-amd64/
+nexora-v1.3.3-linux-amd64/
 ├── bin/
 │   └── nexora
 ├── web_dist/
@@ -452,7 +472,7 @@ nexora-v1.3.2-linux-amd64/
 发布包会生成到：
 
 ```text
-release/nexora-v1.3.2-linux-amd64.tar.gz
+release/nexora-v1.3.3-linux-amd64.tar.gz
 ```
 
 ## 配置
@@ -502,7 +522,7 @@ release/nexora-v1.3.2-linux-amd64.tar.gz
 | 尚无 `quota_checked_at` 的旧账号 | 升级启动后的首次扫描 |
 | 异常、封号、禁用或没有 access token | 不参与额度自动刷新 |
 
-额度以真实上游响应为准，不在零点直接补满。后台刷新最多并发 8 个账号，与手动刷新共用并发限制，并复用令牌续期及重新登录流程。普通网络错误会保留当前额度，后续扫描重试；确认令牌无效且重新授权失败时，账号可能转入异常状态，需要修复。刷新期间账号已被使用、状态变更或凭据更新时，会放弃过时的结果。
+额度以真实上游响应为准，不在零点直接补满。后台刷新最多并发 8 个账号，与手动刷新共用并发限制。手动和后台刷新只查询账号信息、额度，并在需要时使用 `refresh_token` 续期；不会在令牌失效后自动使用密码、2FA 或邮箱验证码重新登录。普通网络错误或临时续期故障保留当前额度，后续扫描重试；确认令牌失效且无法续期时记录异常，需在注册页手动执行账号修复。刷新期间账号已被使用、状态变更或凭据更新时，会放弃过时的结果。
 
 刷新账号的 `/backend-api/me` 和账号方案 GET 请求遇到 EOF、连接重置或单次连接超时，会在原代理上最多尝试 3 次（含首次请求），重试间隔为 1、2 秒，并遵守账号刷新总超时。HTTP 401、403、429 等响应不套用网络重试。添加密码资格检查和密码浏览器启动也采用有限网络重试；注册配置启用了动态住宅代理或代理组时，可在重试前更新当前任务的代理。浏览器重试仅限授权前的打开阶段，`net::ERR_SOCKS_CONNECTION_FAILED` 也按连接失败处理，在动态代理模式下切换独占出口后重试；密码或验证码提交后的失败不会重放整个流程。
 
@@ -538,18 +558,22 @@ curl 使用 SOCKS5 代理时自动按 `socks5h://` 连接，由代理解析目�
 
 也可选择“账密轮换 IP”，填写供应商 Rotating IP 的完整账密地址，例如 `socks5://用户名-region-US:密码@us.1024proxy.io:3000`，保存为 `proxy_api: {enabled: true, mode: "rotating", template: "..."}`。此模式保留原始账密，不插入 `sid`、`t` 或 `{session}`，不调用提取 API，不领取 Sticky 独占租约。仍使用“系统代理 → 住宅网关 → 上游”链路，浏览器通过本地认证转发接入；网络重试重建当前任务连接。公网出口由供应商为新连接分配，任务中可能更换，也不保证不同任务的出口不重复。
 
-注册页展开配置，将“注册代理”选择为“动态住宅代理 API”，粘贴 1024proxy 等供应商后台生成的完整提取链接，并按其端口选择 HTTP/SOCKS5 默认协议。1024proxy 的 API 模式按提取链接中的 `num` 决定每批数量，不覆盖该参数；未填写时沿用供应商默认值，填写时必须是正整数。请求启用 Sticky：保留已有 `time=1..120`（分钟），未填写时使用 `time=120`。鉴权和地区参数保留，保存的原始链接不被改写。无需先复制大量节点到代理池。
+注册页展开配置，将“注册代理”选择为“动态住宅代理 API”，粘贴供应商后台生成的完整提取链接，并按其端口选择 HTTP/SOCKS5 默认协议。API 模式按提取链接中的 `num` 或 `count` 决定每批数量，不覆盖该参数；未填写时沿用供应商默认值，填写时必须是正整数。`white.1024proxy.com` 请求自动启用 Sticky：保留已有 `time=1..120`（分钟），未填写时使用 `time=120`。其他供应商的 URL、签名、鉴权、地区和 Sticky 参数原样发送，不添加或修改 `time`；请在供应商后台选择 Sticky。缓存有效期按 `sessTime`（正整数分钟）处理，未提供时保守使用 5 分钟。保存的原始链接不被改写。无需先复制大量节点到代理池。
 
 - 配置通过 `/api/register` 的 `proxy_api: {enabled, url, protocol}` 保存，包含在现有注册配置持久化中，不需要新增数据库表。启用时优先于原有固定代理/代理组，关闭后恢复原配置。
-- 注册和修复共用进程内的 Sticky 代理缓存：每批按 API 链接的 `num` 请求，按供应商实际返回数量入缓存，耗尽或过期后再提取；并发领取只允许一个批量提取请求。接受每行一个地址、完整代理 URL、JSON 数组及 `data`/`list`/`proxies` 内的全部地址，响应上限 8 MiB。当前批量参数适配 `white.1024proxy.com`；其他供应商会明确提示不支持。
+- 注册和修复共用进程内的 Sticky 代理缓存：每批按 API 链接的 `num` 或 `count` 请求，按供应商实际返回数量入缓存，耗尽或过期后再提取；并发领取只允许一个批量提取请求，不限制供应商域名。接受每行一个地址、完整代理 URL、JSON 数组及 `data`/`list`/`proxies` 内的全部地址，响应上限 8 MiB。
 - 缓存候选按需检测，通过与任务相同的“系统代理 → 住宅网关”线路连续建立两个新连接获取公网 IP。两次出口不一致、无有效公网 IP、与其他注册/修复任务的在用出口重复时，跳过该候选。同一网关 IP 的不同端口不能当作出口不同的证明。单次领取最多检查 12 个候选、最多补充 3 批，失败时保留当前进度，不共享出口或回退直连。
 - 每个任务独占一个真实出口；登录、添加密码、2FA 沿用同一个租约。任务结束或取消后释放占用，已消费或失败的候选不放回缓存。缓存、占用和去重记录不落库，服务重启后重新提取；隔离范围是当前服务进程。有效期从提取请求开始保守计时，剩余不足 30 秒的缓存项丢弃；任务的租约即将过期时，在下一次请求发送前更换为新的独占出口。出口稳定以供应商遵守 Sticky 有效期为前提，双次检测只验证领取时的状态。
 - 注册请求遇到明确的 Cloudflare 挑战页面或 `cf-mitigated: challenge` 时，从缓存领取并校验新的独占出口，更新该任务的连接后重试当前请求，每个注册会话最多切换 2 次，保留已有授权状态和邮箱记录。普通 HTTP 403、账号封禁和代理 CONNECT 拒绝不会触发此切换。
-- API 提取使用已配置的全局代理。注册/修复会话通过“全局代理 → 住宅网关 → 上游”连接，Go、curl 和添加/重置密码、Web 接续的无头浏览器使用相同的本地转发入口，切换住宅节点后浏览器启动会重新读取当前入口，保留全局代理这一跳。会话日志显示不含凭据的代理地址。`num>1` 的提取请求最多 60 秒（单条或未填写数量时为 12 秒）；网络连接失败、读取中断及临时 HTTP 408/500/502/503/504 最多尝试 5 次，重试分别等待 1、2、3、4 秒，并显示任务重试进度。取消任务会中断请求和重试等待。白名单拒绝、鉴权失败、HTTP 429 和返回格式错误直接报错；白名单错误显示供应商识别到的出口 IP。提取失败不会回退直连或静态注册代理，日志不输出提取链接和代理凭据。
+- API 提取使用已配置的全局代理。注册/修复会话通过“全局代理 → 住宅网关 → 上游”连接，Go、curl 和添加/重置密码、Web 接续的无头浏览器使用相同的本地转发入口，切换住宅节点后浏览器启动会重新读取当前入口，保留全局代理这一跳。会话日志显示不含凭据的代理地址。`num` 或 `count` 大于 1 的提取请求最多 60 秒（单条或未填写数量时为 12 秒）；网络连接失败、读取中断及临时 HTTP 408/500/502/503/504 最多尝试 5 次，重试分别等待 1、2、3、4 秒，并显示任务重试进度。取消任务会中断请求和重试等待。白名单拒绝、鉴权失败、HTTP 429 和返回格式错误直接报错；白名单错误显示供应商识别到的出口 IP。提取失败不会回退直连或静态注册代理，日志不输出提取链接和代理凭据。
 - 注册与修复请求遇到连接故障时，最多尝试 3 次（含首次请求）：Sticky 独占模式的每次安全重试都会领取不同出口，并排除本任务此前用过的出口。新出口检测并建立传输成功后才释放旧占用；失败时保留旧租约和已有进度。每个会话的网络故障切换最多 2 次，保留原邮箱、Cookie、已保存密码和授权进度；代理组仍由原有协调流程切换并记录健康状态。GET 可重试临时连接错误，POST 仅在确认请求尚未写入连接时重试；密码、验证码或资料可能已经提交的错误保留接续状态，不重放整段流程。明确的 HTTP 拒绝不触发这类网络重试，嵌套调用也不会将 3 次尝试放大为 9 次。提取连接错误会显示 DNS、超时、连接重置等分类。
 - 动态模式不启动 Mihomo 节点准备或分波调度，沿用当前连续 worker 模式。API 模式日志分别显示住宅网关地址与检测到的真实出口 IP，重试通过同一个分配池领取替代出口。账密会话模式仍由供应商分配出口，不提供 API 模式的实际出口独占保证。
 
-图片任务后台队列默认使用 16 个 worker，最多接收 256 个待处理任务。队列满时接口返回 `503`，不会创建任务或扣除额度。可通过环境变量调整：
+后台图片任务按进程限制并发，默认同时执行 8 个、最多再排队 256 个，分别通过 `CHATGPT2API_IMAGE_TASK_MAX_RUNNING` 和 `CHATGPT2API_IMAGE_TASK_MAX_QUEUED` 调整。队列满时新任务返回 HTTP 503 和 `Retry-After: 3`，不扣额度；同一用户重复提交 `client_task_id` 仍返回已有任务。实际生图还受 `image_account_concurrency` 和代理并发限制。取消、失败、部分成功和服务重启按已保存的扣费记录结算，取消后迟到的结果不会重复结算。
+
+账号的身份、凭据、状态、额度、窗口计数和生图并发槽使用结构化数据库列；令牌刷新保留稳定账号 ID，单账号更新只修改对应行。生图槽通过数据库租约跨连接协调，释放幂等，异常中断后按请求超时自动回收，不会因另一个实例启动而清空正在使用的槽。Web 生图尺寸通过用户消息中的 `image_generation_settings.aspect_ratio` 传递，像素尺寸匹配最接近的 `1:1`、`4:3`、`3:4`、`16:9` 或 `9:16`；实际像素由上游决定。
+
+迁移步骤和并发、结算规则见 [账号与后台图片任务存储](docs/account-image-storage.md)。
 
 图片相关超时说明：
 
@@ -568,8 +592,6 @@ curl 使用 SOCKS5 代理时自动按 `socks5h://` 连接，由代理解析目�
 | `CHATGPT2API_UPSTREAM_TRANSPORT` | 上游传输方式，支持 `tls-client`、`curl-impersonate` |
 | `CHATGPT2API_CURL_IMPERSONATE_BIN` | 指定 `curl-impersonate` 二进制路径 |
 | `CHATGPT2API_CURL_IMPERSONATE_URL` | 指定 `curl-impersonate` 下载地址 |
-| `CHATGPT2API_IMAGE_TASK_WORKERS` | 图片任务后台 worker 数量，默认 `16` |
-| `CHATGPT2API_IMAGE_TASK_QUEUE_SIZE` | worker 之外的排队容量，默认 `256` |
 | `CHATGPT2API_TLS_PROFILE` | 指定 tls-client 指纹 profile |
 | `CHATGPT2API_SENTINEL_MODE` | 默认 `goja`，仅需 Go 进程；可选 `browser` 或试验性 `node` |
 | `CHATGPT2API_CHROME_BIN` | `browser` 模式使用的 Chrome/Chromium 可执行文件 |
@@ -739,7 +761,37 @@ curl http://localhost:3000/v1/images/edits \
 
 `/v1/images/generations` 和 `/v1/images/edits` 的响应包含 `created`、`data` 和标准图片用量结构的 `usage`（`input_tokens`、`input_tokens_details`、`output_tokens`、`output_tokens_details`、`total_tokens`）。上游提供 token 用量时优先使用上游数值。上游未提供时，响应顶层另带 `usage_estimated=true`、`usage_estimation_method=chatgpt2api_patch_proxy` 和 `usage_text_tokenizer=o200k_base`；本地使用 `o200k_base` 计算发送的提示词，参考 chatgpt2api 的 32px patch 规则计算输入图和实际输出图。输出按当前上游使用的 `quality=auto` 估算。该估算并非 GPT Image 模型的实际计费 token。若文本编码失败，`usage_text_tokenizer=character_fallback` 表示采用字符数回退。多图响应汇总各张图片的用量；流式生成在每个 `image.generation.result` 事件附带对应 `usage` 和估算标记。
 
-图片模型支持 `gpt-image-2.6-sunburst` 和 `gpt-image-2.6-flare`。版本模型名会原样传给 ChatGPT Web；`gpt-image-2` 使用 `auto`。指定版本模型时，`2k` / `4k` 作为提示词中的尺寸要求发送，不会切换到 Codex，实际尺寸由上游决定；`gpt-image-2` 的高分辨率请求仍使用原有 Codex 路径。
+`/v1/images/edits` 在生图前下载参考图。下载失败时接口返回 HTTP 400，`error.message` 固定为「参考图下载失败」，不扣图片额度，不申请生图账号。响应示例：
+
+```json
+{"error":{"message":"参考图下载失败","type":"invalid_request_error","param":"image_url","code":"image_url_fetch_failed"}}
+```
+
+可用响应头 `X-Request-Id` 在调用日志中查看失败的参考图序号（从 1 开始）或 `markup`，以及源站状态码或网络错误原因。错误消息和调用日志不包含参考图链接或签名参数。
+
+同一次编辑中的多张参考图和 `markup` 若使用相同域名，会复用本次请求已校验的公网地址。DNS 首次解析最多等待 2 秒；遇到超时、临时错误或空结果，等 200 毫秒后再解析一次，最多等待 6 秒。请求取消、域名不存在或解析到非公网地址时不会重试。该重试只发生在 DNS 阶段，不会重放图片下载或生图请求。
+
+DNS 失败时调用日志另有 `dns_reason`、`dns_attempts`、`dns_duration_ms`。`timeout` 表示解析超时，`temporary_failure` 表示解析服务临时故障，`not_found` 表示未找到域名或地址记录，`empty_response` 表示无地址，`lookup_failed` 表示其他解析错误。`request_canceled` 和 `request_deadline` 表示请求本身已取消或超时。`dns_duration_ms` 包含该域名解析的重试等待时间，`duration_ms` 则包含此前的请求解析、排队和其他参考图下载时间。
+
+图片编辑输入解析失败和生图执行失败使用 `error.message`、`error.type`、`error.param` 和 `error.code`：
+
+| HTTP | `error.type` | `error.code` | 含义 |
+|---|---|---|---|
+| 400 | `invalid_request_error` | `image_url_fetch_failed` | 图生图参考图或标注图下载失败，如源站拒绝、超时、空响应；`param` 为 `image_url` 或 `markup` |
+| 400 | `invalid_request_error` | `invalid_image_url` | 图生图链接校验失败，如地址非公网、内容不是图片或单图过大 |
+| 400 | `invalid_request_error` | `invalid_image_input` | 图生图请求解析或标注处理失败，如缺少参考图、Base64 无效或标注尺寸不匹配 |
+| 400 | `invalid_request_error` | `content_policy_violation` | 内容拒绝或只返回普通文字；上游仅返回对话文字时统一提示“非常抱歉，生成的图片可能违反了关于与第三方内容相似性的防护限制。如果你认为此判断有误，请重试或修改提示语。” |
+| 422 | `invalid_request_error` | `upstream_prepare_rejected` | 上游会话准备请求返回 400/422；提示减少参考图或稍后重试，不换号重试 |
+| 429 | `insufficient_quota` | `insufficient_quota` | 号池没有可用图片额度，或换号后仍然额度不足；提示 `no available image quota` |
+| 502 | `server_error` | `upstream_error` | 其他上游错误及超时；默认保留原始错误，包含上游接口路径或响应正文时统一提示 `The image generation request failed. Please try again later.` |
+
+`error.param` 默认为 `null`。生图超时返回 502 `upstream_error`，消息统一为“上游图像结果获取超时，请稍后重试”；`context deadline exceeded`、网络超时等底层错误仅保留在日志中。其他错误消息中包含 `backend-api/`、`status=`、`body=`、`chatgpt.com` 或 `upstreamhttperror` 时采用通用英文提示；422 始终提示 `The upstream rejected the conversation preparation request. Try again with fewer reference images, or retry later.`。
+
+流式 `image.generation.message` 事件携带同样的 `error` 对象，并保留原有顶层 `message`；流已开始后通过事件传递错误，HTTP 状态不再变更。文生图入口参数校验、本地敏感词检查、鉴权和本系统用户额度不足仍使用 `detail.error`（分别为 400、400、401、402）；单个上游账号额度不足仍先尝试其他账号。
+
+只有对话文字、没有图片的失败不向用户返回上游对话正文；调用失败日志的 `upstream_message` 字段保留原文供排查。此类失败不换号重试、不影响账号状态，并退还失败张数对应的本系统预扣额度。
+
+图片模型支持 `gpt-image-2.6-sunburst` 和 `gpt-image-2.6-flare`。走 ChatGPT Web 时，`gpt-image-2` 和各版本模型名均原样发送。指定版本模型时，`2k` / `4k` 作为提示词中的尺寸要求发送，不会切换到 Codex，实际尺寸由上游决定；`gpt-image-2` 的高分辨率请求仍使用原有 Codex 路径。
 
 生成 GIF 时，在提示词中说明动画内容、时长和循环方式。若上游返回当前轮次的 GIF 附件，接口会下载真实 GIF，按 `.gif` 保存并返回其 URL 或原始 `b64_json`；不会用静态预览图代替下载失败的 GIF。本地、WebDAV 和 R2 均保留原始动画。模型可能无法按要求生成动画，不能仅凭提示词保证输出格式。
 

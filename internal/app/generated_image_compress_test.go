@@ -50,6 +50,9 @@ test "$1" = "--quality=65-85" &&
 test "$2" = "--speed=6" &&
 test "$3" = "--skip-if-larger" &&
 test "$4" = "-" || exit 9
+test "$OMP_NUM_THREADS" = "1" &&
+test "$OMP_THREAD_LIMIT" = "1" &&
+test "$RAYON_NUM_THREADS" = "1" || exit 10
 : > "$PNGQUANT_GENERATED_CALLED"
 `
 	if fail {
@@ -206,4 +209,58 @@ func TestGeneratedPNGCompressionRejectsInvalidOutput(t *testing.T) {
 			t.Fatal("missing pngquant did not preserve original")
 		}
 	})
+}
+
+func TestGeneratedPNGCompressionBoundsChildThreads(t *testing.T) {
+	original, compressed := generatedPNGCompressionFixture(t)
+	for _, key := range []string{"OMP_NUM_THREADS", "OMP_THREAD_LIMIT", "RAYON_NUM_THREADS"} {
+		t.Setenv(key, "32")
+	}
+	calledFile := generatedPNGQuantFixture(t, compressed, false)
+	if got := compressPNGForUpload(context.Background(), original); !bytes.Equal(got, compressed) {
+		t.Fatal("child did not receive single-thread settings or inherited fixture environment")
+	}
+	if _, err := os.Stat(calledFile); err != nil {
+		t.Fatalf("compressor was not invoked: %v", err)
+	}
+	for _, key := range []string{"OMP_NUM_THREADS", "OMP_THREAD_LIMIT", "RAYON_NUM_THREADS"} {
+		if os.Getenv(key) != "32" {
+			t.Fatalf("child thread setting changed parent environment: %s", key)
+		}
+	}
+}
+
+func TestGeneratedPNGCompressionCleansTemporaryOutput(t *testing.T) {
+	original, compressed := generatedPNGCompressionFixture(t)
+	for _, fail := range []bool{false, true} {
+		t.Run(map[bool]string{false: "success", true: "failure"}[fail], func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("TMPDIR", dir)
+			generatedPNGQuantFixture(t, compressed, fail)
+			got := compressPNGForUpload(context.Background(), original)
+			want := compressed
+			if fail {
+				want = original
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatal("compression output or fallback changed")
+			}
+			files, err := filepath.Glob(filepath.Join(dir, "nexora-pngquant-*.png"))
+			if err != nil || len(files) != 0 {
+				t.Fatalf("compression leaked temporary files: %v, err=%v", files, err)
+			}
+		})
+	}
+}
+
+func TestGeneratedPNGCompressionKeepsOriginalWhenTempDirUnavailable(t *testing.T) {
+	original, compressed := generatedPNGCompressionFixture(t)
+	calledFile := generatedPNGQuantFixture(t, compressed, false)
+	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing"))
+	if got := compressPNGForUpload(context.Background(), original); !bytes.Equal(got, original) {
+		t.Fatal("temporary output failure did not preserve original")
+	}
+	if _, err := os.Stat(calledFile); !os.IsNotExist(err) {
+		t.Fatalf("compressor ran without an output file: %v", err)
+	}
 }

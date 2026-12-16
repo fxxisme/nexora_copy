@@ -6,7 +6,6 @@
     "model": "",
     "prompt": ""
   },
-  "auth-key": "chatgpt2api",
   "auto_remove_invalid_accounts": true,
   "auto_remove_rate_limited_accounts": false,
   "backup": {
@@ -43,11 +42,13 @@
   "image_poll_interval_secs": 4,
   "image_poll_timeout_secs": 120,
   "image_retention_days": 15,
+  "image_upload_timeout_secs": 120,
   "log_levels": [
     "error",
     "info",
     "warning"
   ],
+  "log_retention_days": 0,
   "proxy": "http://127.0.0.1:7897",
   "refresh_account_interval_minute": 5,
   "sensitive_words": [],

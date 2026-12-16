@@ -38,7 +38,7 @@ func (s *registerService) saveRegisteredAccountAndCompleteCredentials(ctx contex
 	record := map[string]any{
 		"access_token": token, "refresh_token": strAny(tokens["refresh_token"], ""),
 		"id_token": strAny(tokens["id_token"], ""), "email": email, "password": password,
-		"password_status": passwordStatus, "type": "free", "status": "正常", "registration_completed": true,
+		"password_status": passwordStatus, "type": "free", "status": AccountActive, "registration_completed": true,
 		"image_quota_unknown": true,
 		"mfa_status":          "pending", "source_type": "web", "created_at": nowISO(),
 		"mailbox_provider": mailbox.Provider, "mailbox_client_id": mailbox.ClientID,
@@ -50,8 +50,8 @@ func (s *registerService) saveRegisteredAccountAndCompleteCredentials(ctx contex
 			break
 		}
 	}
-	for _, existing := range s.loadCurrentAccounts() {
-		if accountEmailKey(existing.Email) != email || existing.SourceType != "web" {
+	for _, existing := range s.accountsForEmail(email) {
+		if accountEmailKey(existing.Email) != email {
 			continue
 		}
 		if ptrString(existing.Password) == password && existing.PasswordStatus == "confirmed" {
@@ -61,7 +61,7 @@ func (s *registerService) saveRegisteredAccountAndCompleteCredentials(ctx contex
 		if existing.MFAStatus == "enabled" && ptrString(existing.MFASecret) != "" {
 			record["mfa_status"], record["mfa_secret"] = existing.MFAStatus, ptrString(existing.MFASecret)
 			if passwordStatus == "confirmed" {
-				record["status"] = "正常"
+				record["status"] = AccountActive
 			}
 		}
 	}
@@ -124,11 +124,11 @@ func (s *registerService) saveRegisteredAccountAndCompleteCredentials(ctx contex
 		current = *latest
 	}
 	if completionErr == nil {
-		completionErr = s.server.store.UpdateAccounts(func(accounts []Account) []Account {
+		completionErr = s.server.store.updateObservedAccount(current, func(accounts []Account) []Account {
 			for i := range accounts {
 				if accountEmailKey(accounts[i].Email) == email && accounts[i].AccessToken == current.AccessToken &&
-					registerCredentialsComplete(accounts[i]) && accounts[i].Status != "封号" && accounts[i].Status != "禁用" {
-					accounts[i].Status = "正常"
+					registerCredentialsComplete(accounts[i]) && accounts[i].StatusReason == "" {
+					accounts[i].finishAuthorization()
 				}
 			}
 			return accounts
@@ -158,7 +158,7 @@ func (s *registerService) saveRegisteredAccountAndCompleteCredentials(ctx contex
 		// No replay or loss of a successfully saved token on cancellation.
 		return nil
 	}
-	s.server.clearCompletedRegisterRecovery(s.loadCurrentAccounts())
+	s.server.clearCompletedRegisterRecovery(s.accountsForEmail(email))
 	s.refreshRegisteredAccountAsync(ctx, current.AccessToken, email, index)
 	s.appendLog(fmt.Sprintf("[任务%d] %s 密码和 2FA 已补全并保存", index, email), "green")
 	return nil

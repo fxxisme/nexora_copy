@@ -12,7 +12,7 @@ func TestAccountsUpdateLoginCredentials(t *testing.T) {
 	defer store.Close()
 	s := &Server{cfg: Config{AuthKey: "admin-key"}, store: store, mux: http.NewServeMux()}
 	s.routes()
-	if err := store.SaveAccounts([]Account{{AccessToken: "token", Email: emailIdentityTestPtr("token@example.com"), Status: "异常"}}); err != nil {
+	if err := store.SaveAccounts([]Account{{AccessToken: "token", Email: emailIdentityTestPtr("token@example.com"), Status: "abnormal"}}); err != nil {
 		t.Fatal(err)
 	}
 	request := func(body string) int {
@@ -29,7 +29,7 @@ func TestAccountsUpdateLoginCredentials(t *testing.T) {
 	if ptrString(account.Password) != "new-password" || ptrString(account.MFASecret) != "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ" || account.MFAStatus != "enabled" {
 		t.Fatal("credentials were not saved and normalized")
 	}
-	if got := request(`{"email":"token@example.com","status":"正常"}`); got != http.StatusOK {
+	if got := request(`{"email":"token@example.com","status":"active"}`); got != http.StatusOK {
 		t.Fatalf("update without credentials status = %d", got)
 	}
 	account = store.LoadAccounts()[0]
@@ -47,7 +47,7 @@ func TestAccountsUpdateLoginCredentials(t *testing.T) {
 func TestEditingSamePasswordPreservesAcceptedStatus(t *testing.T) {
 	s := pendingRecoveryTestServer(t)
 	password := "accepted-password"
-	if err := s.store.SaveAccounts([]Account{{AccessToken: "token", Email: emailIdentityTestPtr("token@example.com"), Password: &password, PasswordStatus: "confirmed", Status: "正常"}}); err != nil {
+	if err := s.store.SaveAccounts([]Account{{AccessToken: "token", Email: emailIdentityTestPtr("token@example.com"), Password: &password, PasswordStatus: "confirmed", Status: "active"}}); err != nil {
 		t.Fatal(err)
 	}
 	req := httptest.NewRequest(http.MethodPost, "/api/accounts/update", strings.NewReader(`{"email":"token@example.com","password":"accepted-password"}`))

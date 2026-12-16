@@ -55,26 +55,13 @@ func (s *Server) handleWebAuthBatchImport(w http.ResponseWriter, r *http.Request
 		return
 	}
 	added, updated := 0, 0
-	conflict := false
-	err := s.store.UpdateAccounts(func(accounts []Account) []Account {
-		// Validate identities before changing any records in this transaction.
-		for _, next := range results {
-			for _, current := range accounts {
-				if current.AccessToken == next.AccessToken && accountEmailKey(current.Email) != "" && accountEmailKey(current.Email) != accountEmailKey(next.Email) {
-					conflict = true
-					return accounts
-				}
-			}
-		}
+	err := s.store.updateIdentities(results, func(accounts []Account) []Account {
 		for _, next := range results {
 			index := -1
 			for i := range accounts {
 				if accountEmailKey(accounts[i].Email) == accountEmailKey(next.Email) {
 					index = i
 					break
-				}
-				if accounts[i].AccessToken == next.AccessToken {
-					index = i
 				}
 			}
 			if index < 0 {
@@ -104,33 +91,19 @@ func (s *Server) handleWebAuthBatchImport(w http.ResponseWriter, r *http.Request
 			if next.Type != "" {
 				current.Type = next.Type
 			}
-			if current.Status == "异常" || current.Status == "封号" {
-				current.Status = "正常"
+			if current.Status == AccountAbnormal {
+				current.Status = AccountActive
 				current.ImageQuotaUnknown = true
 				current.QuotaCheckedAt = ""
 				current.RateLimitedAt, current.RateLimitResetAt, current.RestoreAt = nil, nil, nil
 			}
 			accounts[index] = current
-			// A previous token-only import may coexist with this email's old
-			// record. Keep the email record and collapse either duplicate.
-			for i := len(accounts) - 1; i >= 0; i-- {
-				if i != index && (accounts[i].AccessToken == next.AccessToken || accountEmailKey(accounts[i].Email) == accountEmailKey(next.Email)) {
-					accounts = append(accounts[:i], accounts[i+1:]...)
-					if i < index {
-						index--
-					}
-				}
-			}
 			updated++
 		}
 		return accounts
 	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "保存登录账号失败")
-		return
-	}
-	if conflict {
-		writeErr(w, http.StatusConflict, "登录结果的令牌与已有邮箱冲突，未添加账号")
 		return
 	}
 	s.clearCompletedRegisterRecovery(results)

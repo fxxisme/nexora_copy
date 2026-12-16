@@ -51,20 +51,20 @@ func TestAccountWindowStatsPersistAndRollOverOnCalls(t *testing.T) {
 	defer store.Close()
 	s := &Server{store: store}
 	reset := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
-	a := Account{AccessToken: "token", Status: "正常", Quota: 5, Success: 50, Fail: 12, RestoreAt: &reset}
+	a := Account{AccessToken: "token", Status: "active", Quota: 5, Success: 50, Fail: 12, RestoreAt: &reset}
 	if err := store.SaveAccounts([]Account{a}); err != nil {
 		t.Fatal(err)
 	}
-	s.markAccountSuccess("token", false)
-	s.markAccountSuccess("token", true)
-	s.markAccountFailure("token", errors.New("upstream failed"), true, "gpt-image-2")
-	s.markAccountFailure("token", context.Canceled, true, "gpt-image-2")
+	s.markAccountSuccessFor(s.store.LoadAccounts()[0], false)
+	s.markAccountSuccessFor(s.store.LoadAccounts()[0], true)
+	s.markAccountFailureFor(s.store.LoadAccounts()[0], errors.New("upstream failed"), true, "gpt-image-2")
+	s.markAccountFailureFor(s.store.LoadAccounts()[0], context.Canceled, true, "gpt-image-2")
 	current := store.LoadAccounts()[0]
 	if current.Success != 52 || current.Fail != 13 || current.WindowSuccess != 2 || current.WindowFail != 1 || current.Quota != 4 {
 		t.Fatal("window call counts did not persist independently from lifetime totals")
 	}
 	// A temporary local rate limit must not change the upstream stats boundary.
-	s.markAccountFailure("token", errors.New("status=429 try again in 5 minutes"), true, "gpt-image-2")
+	s.markAccountFailureFor(s.store.LoadAccounts()[0], errors.New("status=429 try again in 5 minutes"), true, "gpt-image-2")
 	current = store.LoadAccounts()[0]
 	if current.WindowResetAt != reset || current.WindowSuccess != 2 || current.WindowFail != 2 {
 		t.Fatal("local cooldown started a different statistics window")
@@ -76,7 +76,7 @@ func TestAccountWindowStatsPersistAndRollOverOnCalls(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	s.markAccountSuccess("token", true)
+	s.markAccountSuccessFor(s.store.LoadAccounts()[0], true)
 	current = store.LoadAccounts()[0]
 	if current.WindowSuccess != 1 || current.WindowFail != 0 || current.Success != 53 || current.Fail != 14 {
 		t.Fatal("new-window call did not reset the window counts")
@@ -91,7 +91,7 @@ func TestAccountListHidesExpiredWindowStatsWithoutErasingTotals(t *testing.T) {
 	store := NewStore(t.TempDir())
 	defer store.Close()
 	s := &Server{store: store, cfg: Config{AuthKey: "admin"}}
-	a := Account{AccessToken: "token", Status: "正常", Success: 50, Fail: 12, WindowSuccess: 5, WindowFail: 4,
+	a := Account{AccessToken: "token", Status: "active", Success: 50, Fail: 12, WindowSuccess: 5, WindowFail: 4,
 		WindowStartedAt: time.Now().Add(-2 * time.Hour).UTC().Format(time.RFC3339), WindowResetAt: time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)}
 	if err := store.SaveAccounts([]Account{a}); err != nil {
 		t.Fatal(err)

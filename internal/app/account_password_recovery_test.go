@@ -27,7 +27,7 @@ func TestRecoveredCandidatePasswordConfirmation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := pendingRecoveryTestServer(t)
 			email, password, rt := "partial@icloud.com", "candidate-password", "platform-rt"
-			old := Account{Email: &email, Password: &password, AccessToken: "old-at", RefreshToken: &rt, Status: "异常", MFAStatus: "pending"}
+			old := Account{Email: &email, Password: &password, AccessToken: "old-at", RefreshToken: &rt, Status: "abnormal", MFAStatus: "pending"}
 			if err := s.store.SaveAccounts([]Account{old}); err != nil {
 				t.Fatal(err)
 			}
@@ -43,7 +43,7 @@ func TestRecoveredCandidatePasswordConfirmation(t *testing.T) {
 			called := false
 			s.register.passwordBrowserFactory = func(_ context.Context, browserSession *registerSession, account Account, add bool, _ func(context.Context, time.Time) (string, error)) (map[string]any, error) {
 				called = true
-				if add != tc.add || account.PasswordStatus == "confirmed" || s.store.LoadAccounts()[0].Status != "异常" {
+				if add != tc.add || account.PasswordStatus == "confirmed" || s.store.LoadAccounts()[0].Status != "abnormal" {
 					t.Fatal("candidate was prematurely confirmed or wrong password flow selected")
 				}
 				if tc.outcome == "failure" {
@@ -85,7 +85,7 @@ func TestRecoveredCandidatePasswordConfirmation(t *testing.T) {
 				t.Fatalf("unexpected confirmation outcome: success=%t called=%t", err == nil, called)
 			}
 			current := s.store.LoadAccounts()[0]
-			if current.Status != "异常" {
+			if current.Status != "abnormal" {
 				t.Fatal("password step must not complete pending MFA")
 			}
 			if tc.success {
@@ -105,7 +105,7 @@ func TestRecoveredCandidatePasswordConfirmation(t *testing.T) {
 func TestPasswordReuseRejectionAloneDoesNotConfirmCandidate(t *testing.T) {
 	s := pendingRecoveryTestServer(t)
 	email, password := "already-used@icloud.com", "candidate-password"
-	account := Account{Email: &email, Password: &password, AccessToken: "old-at", Status: "异常", PasswordStatus: "unverified", MFAStatus: "pending"}
+	account := Account{Email: &email, Password: &password, AccessToken: "old-at", Status: "abnormal", PasswordStatus: "unverified", MFAStatus: "pending"}
 	if err := s.store.SaveAccounts([]Account{account}); err != nil {
 		t.Fatal(err)
 	}
@@ -120,7 +120,7 @@ func TestPasswordReuseRejectionAloneDoesNotConfirmCandidate(t *testing.T) {
 		t.Fatal("password reuse rejection was treated as proof of the current password")
 	}
 	current := s.store.LoadAccounts()[0]
-	if current.PasswordStatus == "confirmed" || current.Status != "异常" {
+	if current.PasswordStatus == "confirmed" || current.Status != "abnormal" {
 		t.Fatalf("persisted candidate status=%+v", current)
 	}
 }
@@ -167,7 +167,7 @@ func TestPendingMFASecretDoesNotClearRecovery(t *testing.T) {
 			if err := s.register.recordRecoveryEmail(email, "账号已入池，2FA 待完成"); err != nil {
 				t.Fatal(err)
 			}
-			a := Account{AccessToken: "existing-token", Email: &email, Password: &password, PasswordStatus: "confirmed", Status: "异常", MFAStatus: tc.status}
+			a := Account{AccessToken: "existing-token", Email: &email, Password: &password, PasswordStatus: "confirmed", Status: "abnormal", MFAStatus: tc.status}
 			if tc.secret {
 				a.MFASecret = &secret
 			}

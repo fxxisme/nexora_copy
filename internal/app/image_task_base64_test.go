@@ -32,13 +32,16 @@ func TestMigrateImageTaskBase64PreservesImages(t *testing.T) {
 		{ID: "missing", Data: []map[string]any{{"url": "http://localhost:3000/images/2026/10/missing.png", "b64_json": encoded}}},
 		{ID: "invalid-url", Data: []map[string]any{{"b64_json": encoded}}},
 	}
-	if err := store.SaveTasks(tasks); err != nil {
+	if err := store.SaveDocument("image_tasks.json", tasks); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.db.Exec("DELETE FROM app_migrations WHERE name = 'image_task_base64_v1'"); err != nil {
+	if _, err := store.db.Exec("DELETE FROM app_migrations WHERE name IN ('image_task_base64_v1','image_task_rows_v2')"); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.migrateImageTaskBase64(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.migrateImageTaskRows(); err != nil {
 		t.Fatal(err)
 	}
 	for _, task := range store.LoadTasks() {

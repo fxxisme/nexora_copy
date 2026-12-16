@@ -251,8 +251,8 @@ func TestImageConversationPrepareAndSendStates(t *testing.T) {
 			if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
 				t.Fatalf("decode %s: %v", req.URL.Path, err)
 			}
-			if body["model"] != "auto" {
-				t.Errorf("%s model = %v, want auto", req.URL.Path, body["model"])
+			if body["model"] != "gpt-image-2" {
+				t.Errorf("%s model = %v, want gpt-image-2", req.URL.Path, body["model"])
 			}
 			name, offset, _ := (&UpstreamClient{timezone: "America/Los_Angeles"}).timezoneInfo()
 			if body["timezone"] != name || body["timezone_offset_min"] != float64(offset) {
@@ -353,8 +353,21 @@ func TestImageIDsAfterSSEPollsTextOnlyTurn(t *testing.T) {
 	state.ToolInvoked = true
 	state.TurnUseCase = "image gen"
 	_, _, err = client.imageIDsAfterSSE(context.Background(), "conversation-1", "你已达到 Free 套餐的图像生成请求上限。", state, nil, nil, imageGenerationOptions{Timeout: time.Second})
-	if err != nil || requests != 1 {
+	if err == nil || !isRateLimitErrorText(err) || requests != 1 {
 		t.Fatalf("Chinese quota message should not poll: requests=%d err=%v", requests, err)
+	}
+}
+
+func TestImagePollStopsOnLocalizedQuotaReply(t *testing.T) {
+	const message = "你的套餐目前额度不足，暂时无法创建图像，不过 明天 14:11 后 会有更多额度可用。想试试其他内容吗？"
+	requests := 0
+	client := &UpstreamClient{client: upstreamDoerFunc(func(req *http.Request) (*http.Response, error) {
+		requests++
+		return upstreamTestResponse(200, `{"current_node":"assistant","mapping":{"assistant":{"parent":"user","message":{"author":{"role":"assistant"},"content":{"parts":["`+message+`"]}}},"user":{"message":{"author":{"role":"user"}}}}}`), nil
+	})}
+	_, _, err := client.pollImageIDsWithError(context.Background(), "conversation", time.Second, time.Millisecond, 0)
+	if requests != 1 || err == nil || err.Error() != message || !shouldRetryImageAccount(err) {
+		t.Fatalf("quota poll requests=%d err=%v, want immediate quota failure", requests, err)
 	}
 }
 
@@ -550,6 +563,40 @@ func TestImageDownloadURLIncludesFileAndSediment(t *testing.T) {
 	urls, err := client.resolveImageURLs(context.Background(), "conversation-1", []string{"file-generated"}, []string{"sediment-generated"})
 	if err != nil || len(urls) != 2 {
 		t.Fatalf("resolved URLs=%v err=%v, want both sources", urls, err)
+	}
+}
+
+func TestImageDownloadSedimentFileFallback(t *testing.T) {
+	const id = "file_00000000aaaaaaaaaaaaaaaaaaaaaaaa"
+	for _, tc := range []struct {
+		name, cid string
+		files     []string
+		want404s  int
+	}{
+		{"no conversation ID", "", nil, 0},
+		{"attachment missing", "turn", nil, 2},
+		{"both pointers", "turn", []string{id}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var attachments, files int
+			client := &UpstreamClient{client: upstreamDoerFunc(func(req *http.Request) (*http.Response, error) {
+				switch req.URL.Path {
+				case "/backend-api/files/" + id + "/download":
+					files++
+					return upstreamTestResponse(200, `{"download_url":"https://storage.example/generated.png"}`), nil
+				case "/backend-api/conversation/turn/attachment/" + id + "/download":
+					attachments++
+					return upstreamTestResponse(404, `{}`), nil
+				default:
+					t.Fatalf("unexpected path %s", req.URL.Path)
+					return nil, nil
+				}
+			})}
+			urls, err := client.resolveImageURLs(t.Context(), tc.cid, tc.files, []string{id})
+			if err != nil || len(urls) != 1 || files != 1 || attachments != tc.want404s {
+				t.Fatalf("urls=%v files=%d attachments=%d err=%v", urls, files, attachments, err)
+			}
+		})
 	}
 }
 
@@ -937,8 +984,11 @@ func TestExtractFallbackImageIDsSkipsUserReferenceImages(t *testing.T) {
 		"mapping": map[string]any{
 			"node": map[string]any{
 				"message": map[string]any{
-					"author":  map[string]any{"role": "user"},
-					"content": map[string]any{"content_type": "multimodal_text", "parts": []any{map[string]any{"asset_pointer": "file-service://file-user-reference"}}},
+					"author": map[string]any{"role": "user"},
+					"content": map[string]any{"content_type": "multimodal_text", "parts": []any{
+						map[string]any{"asset_pointer": "file-service://file-user-reference"},
+						map[string]any{"asset_pointer": "sediment://file-user-reference-2"},
+					}},
 				},
 			},
 		},
@@ -976,7 +1026,7 @@ func TestImageModelSlug(t *testing.T) {
 		model string
 		want  string
 	}{
-		{model: "gpt-image-2", want: "auto"},
+		{model: "gpt-image-2", want: "gpt-image-2"},
 		{model: "gpt-image-2.5", want: "gpt-image-2.5"},
 		{model: "gpt-image-2.5-flare", want: "gpt-image-2.5-flare"},
 		{model: "gpt-image-2.5-sunburst", want: "gpt-image-2.5-sunburst"},
@@ -1009,9 +1059,9 @@ func TestAccountImageModelSlug(t *testing.T) {
 		defaultSlug string
 		want        string
 	}{
-		{name: "free", defaultSlug: "auto", want: "auto"},
-		{name: "plus", defaultSlug: "gpt-6-thinking", want: "auto"},
-		{name: "unknown", want: "auto"},
+		{name: "free", defaultSlug: "auto", want: "gpt-image-2"},
+		{name: "plus", defaultSlug: "gpt-6-thinking", want: "gpt-image-2"},
+		{name: "unknown", want: "gpt-image-2"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client := &UpstreamClient{defaultModelSlug: tc.defaultSlug}
@@ -1047,11 +1097,30 @@ func TestUpstreamConversationStateExtractsImageIDsFromPatchContext(t *testing.T)
 	if len(ev.FileIDs) != 1 || ev.FileIDs[0] != "file_00000000aaaaaaaaaaaaaaaaaaaaaaaa" {
 		t.Fatalf("FileIDs = %#v, want generated file id", ev.FileIDs)
 	}
+	if ev.Delta != "" || state.Text != "" {
+		t.Fatalf("image pointer leaked into assistant text: %q", state.Text)
+	}
+}
+
+func TestImagePatchSkipsObjectsAndKeepsText(t *testing.T) {
+	payload := `{"o":"patch","v":[{"p":"/message/content/parts/0","o":"replace","v":{"asset_pointer":"sediment://file_upload"}},{"p":"/message/content/parts/0","o":"append","v":" complete"}]}`
+	cid, message := "", "image"
+	updateImageState(payload, &cid, &message)
+	state := newUpstreamConversationState("", nil)
+	state.Text, state.CleanText = "image", "image"
+	ev, _ := state.Apply(payload)
+	if message != "image complete" || state.Text != message || ev.Delta != " complete" {
+		t.Fatalf("message=%q state=%q delta=%q", message, state.Text, ev.Delta)
+	}
+	files, sediments, err := new(UpstreamClient).imageIDsAfterSSE(t.Context(), "", "", state, []string{"file_upload", "input"}, []string{"file_upload", "input", "output"}, imageGenerationOptions{}, "input")
+	if err != nil || len(files) != 0 || len(sediments) != 1 || sediments[0] != "output" {
+		t.Fatalf("files=%v sediments=%v err=%v", files, sediments, err)
+	}
 }
 
 func TestUpstreamConversationStateSkipsUserPatchImageIDs(t *testing.T) {
 	state := newUpstreamConversationState("", nil)
-	payload := `{"o":"patch","v":{"message":{"author":{"role":"user"},"content":{"parts":[{"asset_pointer":"file-service://file_00000000aaaaaaaaaaaaaaaaaaaaaaaa"}]}}}}`
+	payload := `{"o":"patch","v":{"message":{"author":{"role":"user"},"content":{"parts":[{"asset_pointer":"file-service://file_00000000aaaaaaaaaaaaaaaaaaaaaaaa"},{"asset_pointer":"sediment://file_00000000bbbbbbbbbbbbbbbbbbbbbbbb"}]}}}}`
 	ev, _ := state.Apply(payload)
 	if len(ev.FileIDs) != 0 || len(ev.SedimentIDs) != 0 {
 		t.Fatalf("got FileIDs=%#v SedimentIDs=%#v, want empty", ev.FileIDs, ev.SedimentIDs)

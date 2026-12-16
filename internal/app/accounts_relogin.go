@@ -21,18 +21,12 @@ func (s *Server) handleAccountMFALogin(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var account *Account
-	for _, item := range s.store.LoadAccounts() {
-		if accountEmailKey(item.Email) == email {
-			account = &item
-			break
-		}
-	}
+	account := s.accountByEmail(email)
 	if account == nil {
 		writeErr(w, http.StatusNotFound, "account not found")
 		return
 	}
-	if account.Status != "异常" || ptrString(account.Email) == "" || ptrString(account.Password) == "" || ptrString(account.MFASecret) == "" {
+	if account.Status != AccountAbnormal || ptrString(account.Email) == "" || ptrString(account.Password) == "" || ptrString(account.MFASecret) == "" {
 		writeErr(w, http.StatusBadRequest, "仅支持已保存邮箱、密码和 2FA 密钥的异常账号")
 		return
 	}
@@ -40,8 +34,8 @@ func (s *Server) handleAccountMFALogin(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	next, err := s.reLoginAccountWithPasswordSecret(ctx, *account, ptrString(account.MFASecret))
 	if err != nil {
-		if isAccountDeactivatedError(err) {
-			if saveErr := s.recordReLoginFailure(account.AccessToken, err); saveErr != nil {
+		if isAccountDeactivatedError(err) || isIdentityVerificationError(err) {
+			if saveErr := s.recordObservedFailure(*account, err); saveErr != nil {
 				writeErr(w, http.StatusInternalServerError, "保存账号异常状态失败")
 				return
 			}
@@ -157,9 +151,9 @@ func (s *Server) reLoginAccountWithPasswordSecret(ctx context.Context, old Accou
 		next.PasswordStatus = normalizePasswordStatus(old.PasswordStatus)
 	}
 	next.AccessToken = accessToken
-	next.Status = "正常"
+	next.Status = AccountActive
 	if _, repairing := ctx.Value(accountRepairProxyKey{}).(accountRepairProxy); repairing && next.PasswordStatus != "confirmed" && !next.RegistrationCompleted {
-		next.Status = "异常"
+		next.Status = AccountAbnormal
 	}
 	next.SourceType = firstNonEmpty(strings.TrimSpace(next.SourceType), "password")
 	next.RateLimitedAt = nil
@@ -252,7 +246,7 @@ func (s *Server) reLoginAccountWithEmailCode(ctx context.Context, old Account) (
 		next.PasswordStatus = normalizePasswordStatus(old.PasswordStatus)
 	}
 	next.AccessToken = accessToken
-	next.Status = "正常"
+	next.Status = AccountActive
 	next.SourceType = firstNonEmpty(strings.TrimSpace(next.SourceType), "email_code")
 	next.RateLimitedAt = nil
 	next.RateLimitResetAt = nil
@@ -375,32 +369,22 @@ func (s *Server) waitICloudAccountEmailCode(ctx context.Context, session *regist
 	return "", errors.New("iCloud Privacy Mail provider 未启用")
 }
 
-func (s *Server) reLoginAccounts(ctx context.Context, tokens []string) (int, int, []map[string]any, []map[string]any) {
-	want := map[string]bool{}
-	for _, token := range tokens {
-		if strings.TrimSpace(token) != "" {
-			want[strings.TrimSpace(token)] = true
-		}
-	}
-	accounts := s.store.LoadAccounts()
+func (s *Server) reLoginSelected(ctx context.Context, accounts []Account) (int, int, []map[string]any, []map[string]any) {
 	relogined := 0
 	skipped := 0
 	skippedItems := []map[string]any{}
 	errs := []map[string]any{}
 	for i := range accounts {
-		if len(want) > 0 && !want[accounts[i].AccessToken] {
-			continue
-		}
 		if ptrString(accounts[i].Password) == "" {
 			var refreshErr error
 			if ptrString(accounts[i].RefreshToken) != "" {
 				itemCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
-				next, err := s.refreshOAuthAccount(itemCtx, accounts[i].AccessToken)
+				next, err := s.refreshObservedOAuth(itemCtx, accounts[i], codexOAuthTokenURL)
 				cancel()
 				if err != nil {
 					refreshErr = err
 				} else {
-					next.Status = "正常"
+					next.Status = AccountActive
 					if err := s.persistReLoginAccount(next.AccessToken, next); err != nil {
 						errs = append(errs, map[string]any{"token": accounts[i].AccessToken, "email": ptrString(accounts[i].Email), "error": err.Error()})
 						continue
@@ -418,7 +402,7 @@ func (s *Server) reLoginAccounts(ctx context.Context, tokens []string) (int, int
 					if refreshErr != nil {
 						err = fmt.Errorf("%s；邮箱验证码登录失败: %w", refreshErr.Error(), err)
 					}
-					if saveErr := s.recordReLoginFailure(accounts[i].AccessToken, err); saveErr != nil {
+					if saveErr := s.recordObservedFailure(accounts[i], err); saveErr != nil {
 						err = fmt.Errorf("%w；保存账号状态失败: %v", err, saveErr)
 					}
 					errs = append(errs, map[string]any{"token": accounts[i].AccessToken, "email": ptrString(accounts[i].Email), "error": err.Error()})
@@ -432,7 +416,7 @@ func (s *Server) reLoginAccounts(ctx context.Context, tokens []string) (int, int
 				continue
 			}
 			if refreshErr != nil {
-				if saveErr := s.recordReLoginFailure(accounts[i].AccessToken, refreshErr); saveErr != nil {
+				if saveErr := s.recordObservedFailure(accounts[i], refreshErr); saveErr != nil {
 					refreshErr = fmt.Errorf("%w；保存账号状态失败: %v", refreshErr, saveErr)
 				}
 				errs = append(errs, map[string]any{"token": accounts[i].AccessToken, "email": ptrString(accounts[i].Email), "error": refreshErr.Error()})
@@ -459,7 +443,7 @@ func (s *Server) reLoginAccounts(ctx context.Context, tokens []string) (int, int
 		next, err := s.reLoginAccountWithPasswordSecret(itemCtx, accounts[i], ptrString(accounts[i].MFASecret))
 		cancel()
 		if err != nil {
-			if saveErr := s.recordReLoginFailure(accounts[i].AccessToken, err); saveErr != nil {
+			if saveErr := s.recordObservedFailure(accounts[i], err); saveErr != nil {
 				err = fmt.Errorf("%w；保存账号状态失败: %v", err, saveErr)
 			}
 			errs = append(errs, map[string]any{"token": accounts[i].AccessToken, "email": ptrString(accounts[i].Email), "error": err.Error()})
@@ -474,13 +458,14 @@ func (s *Server) reLoginAccounts(ctx context.Context, tokens []string) (int, int
 	return relogined, skipped, errs, skippedItems
 }
 
-func (s *Server) recordReLoginFailure(token string, failure error) error {
-	if errors.Is(failure, context.Canceled) {
+func (s *Server) recordObservedFailure(observed Account, failure error) error {
+	if failure == nil || errors.Is(failure, context.Canceled) {
 		return nil
 	}
-	return s.store.UpdateAccounts(func(accounts []Account) []Account {
+	return s.store.updateObservedAccount(observed, func(accounts []Account) []Account {
 		for i := range accounts {
-			if accounts[i].AccessToken == token {
+			if sameAccountSession(accounts[i], observed) && accounts[i].ImportPendingStatus == observed.ImportPendingStatus &&
+				ptrString(accounts[i].RefreshToken) == ptrString(observed.RefreshToken) {
 				applyAccountFailureState(&accounts[i], failure, nowISO())
 				break
 			}
@@ -491,9 +476,11 @@ func (s *Server) recordReLoginFailure(token string, failure error) error {
 
 func (s *Server) persistReLoginAccount(oldToken string, next Account) error {
 	updated := false
-	err := s.store.UpdateAccounts(func(accounts []Account) []Account {
+	err := s.store.updateObservedAccount(Account{ID: next.ID, Email: next.Email, AccessToken: oldToken}, func(accounts []Account) []Account {
 		for i := range accounts {
-			if accounts[i].AccessToken != oldToken {
+			if accounts[i].AccessToken != oldToken || accounts[i].repairWriteBlocked() ||
+				accountEmailKey(accounts[i].Email) != accountEmailKey(next.Email) ||
+				accounts[i].ImportPendingStatus != next.ImportPendingStatus {
 				continue
 			}
 			current := accounts[i]
@@ -501,9 +488,10 @@ func (s *Server) persistReLoginAccount(oldToken string, next Account) error {
 				current.PasswordStatus = normalizePasswordStatus(next.PasswordStatus)
 			}
 			current.AccessToken = next.AccessToken
-			current.Status = next.Status
-			if next.Status == "正常" && (current.MFAStatus == "pending" || current.MFAStatus == "failed") && !current.RegistrationCompleted {
-				current.Status = "异常"
+			if next.Status == AccountActive && !((current.MFAStatus == "pending" || current.MFAStatus == "failed") && !current.RegistrationCompleted) {
+				current.finishAuthorization()
+			} else {
+				current.Status = AccountAbnormal
 			}
 			current.SourceType = next.SourceType
 			current.RateLimitedAt = next.RateLimitedAt
@@ -524,7 +512,7 @@ func (s *Server) persistReLoginAccount(oldToken string, next Account) error {
 		return err
 	}
 	if !updated {
-		return errors.New("账号已被删除或令牌已变化，重新授权结果未保存")
+		return errors.New("账号已被删除、状态或令牌已变化，重新授权结果未保存")
 	}
 	return nil
 }

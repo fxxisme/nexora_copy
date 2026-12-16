@@ -54,11 +54,20 @@ export function parseAccountImportJSON(value: unknown, fileName: string) {
         ? data.accounts
         : [value];
   const records: AccountImportRecord[] = [];
+  const rows: AccountImportRecord[] = [];
   let rejected = 0;
   for (const item of items) {
     const record = normalizeAccountImportRecord(item);
-    if (record) records.push({ ...record, cpa_file_name: fileName });
-    else rejected++;
+    if (record) {
+      const row = { ...record, cpa_file_name: fileName };
+      records.push(row);
+      rows.push(row);
+    } else {
+      // Preserve the original position for server validation without sending
+      // the contents of a rejected record.
+      rows.push({});
+      rejected++;
+    }
   }
-  return { records, rejected };
+  return { records, rows, rejected };
 }

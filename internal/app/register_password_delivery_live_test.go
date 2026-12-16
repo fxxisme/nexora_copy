@@ -69,7 +69,7 @@ func TestLivePasswordDelivery(t *testing.T) {
 			break
 		}
 	}
-	if account.AccessToken == "" || ptrString(account.Password) == "" || account.Status != "异常" || account.PasswordStatus == "confirmed" || ptrString(account.MFASecret) != "" {
+	if account.AccessToken == "" || ptrString(account.Password) == "" || account.Status != "abnormal" || account.PasswordStatus == "confirmed" || ptrString(account.MFASecret) != "" {
 		t.Fatal("choose one abnormal account with an unconfirmed candidate and no MFA")
 	}
 	proxyURL := state.Register.Proxy
@@ -126,7 +126,7 @@ func TestLivePasswordDelivery(t *testing.T) {
 		return provider.WaitForCode(ctx, mailbox)
 	})
 	if err == nil {
-		err = s.register.enableRegisterMFAWithFailover(ctx, session, recovered.AccessToken, uuid4())
+		err = s.register.enableRegisterMFAWithFailover(ctx, session, recovered, uuid4())
 	}
 	result := s.store.LoadAccounts()
 	if saveErr := writePrivateJSON(filepath.Join(dir, "result-accounts.json"), result); saveErr != nil {

@@ -7,7 +7,7 @@ func TestQuotaRefreshRebasesReferencePercentage(t *testing.T) {
 	nextWindow := "2026-11-08T00:00:00Z"
 	store := NewStore(t.TempDir())
 	defer store.Close()
-	if err := store.SaveAccounts([]Account{{AccessToken: "fixture", Status: "正常", Quota: 5, InitialQuota: 25, RestoreAt: &window}}); err != nil {
+	if err := store.SaveAccounts([]Account{{AccessToken: "fixture", Status: "active", Quota: 5, InitialQuota: 25, RestoreAt: &window}}); err != nil {
 		t.Fatal(err)
 	}
 	s := &Server{store: store}
@@ -28,9 +28,9 @@ func TestQuotaRefreshRebasesReferencePercentage(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			observed := store.LoadAccounts()[0]
-			info := Account{Status: "正常", Quota: tc.quota, RestoreAt: tc.reset, RateLimitResetAt: tc.reset, ImageQuotaUnknown: tc.unknown, QuotaCheckedAt: nowISO()}
+			info := Account{Status: "active", Quota: tc.quota, RestoreAt: tc.reset, RateLimitResetAt: tc.reset, ImageQuotaUnknown: tc.unknown, QuotaCheckedAt: nowISO()}
 			if tc.quota == 0 && !tc.unknown {
-				info.Status = "限流"
+				info.Status = "limited"
 			}
 			if err := s.applyAccountInfoRefresh(observed, info); err != nil {
 				t.Fatal(err)

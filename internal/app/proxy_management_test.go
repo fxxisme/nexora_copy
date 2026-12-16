@@ -60,7 +60,7 @@ func TestAccountProxyUpdateAndImportPreserveAssignment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SaveAccounts([]Account{{AccessToken: "token", Email: emailIdentityTestPtr("token@example.com"), Status: "正常"}}); err != nil {
+	if err := store.SaveAccounts([]Account{{AccessToken: "token", Email: emailIdentityTestPtr("token@example.com"), Status: "active"}}); err != nil {
 		t.Fatal(err)
 	}
 	s := &Server{store: store, cfg: Config{AuthKey: "test-key"}}

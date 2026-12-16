@@ -224,8 +224,9 @@ Content-Type: application/json
 ```json
 {
   "error": {
-    "message": "Image generation was rejected by upstream policy.",
+    "message": "非常抱歉，生成的图片可能违反了关于与第三方内容相似性的防护限制。如果你认为此判断有误，请重试或修改提示语。",
     "type": "invalid_request_error",
+    "param": null,
     "code": "content_policy_violation"
   }
 }
@@ -650,35 +651,49 @@ Authorization: Bearer <token>
 | HTTP | 含义 | 退额度？ | AP 端建议 |
 |---|---|---|---|
 | 200 | 成功 | n/a | |
-| 400 | 参数错误（prompt 为空、size 不合法、image 缺失、image_rel 不存在等） | 不扣不退 | 提示具体 `error` 字段，不重试 |
+| 400 | 参数错误（prompt 为空、size 不合法、image 缺失、image_rel 不存在等）或上游文字拒绝生图（不含账号额度不足） | 入口校验不扣；上游拒绝已退还 | 提示具体错误文案，不重试 |
 | 401 | 密钥无效 | n/a | 清密钥跳登录页（生图链路除外，见鉴权钩子说明） |
 | 402 | **额度不足** | n/a | 弹窗提示"额度不足，请联系管理员"，不要自动重试 |
 | 403 | 权限不足（发布别人的图、user key 调 admin 接口、普通用户请求 2K / 4K 等） | n/a | 提示具体 `error`，不重试 |
 | 404 | 画廊条目不存在 / 已下架 | n/a | 把对应卡片从列表中移除 |
-| 429 | 号池没有可用配额（所有上游账户都被限流） | 已退还 | 提示"服务繁忙，稍后重试"，可定时重试 |
-| 502 | 上游 ChatGPT Web 异常或网络错误 | 已退还 | 自动重试 1 次，仍失败弹错 |
+| 422 | 上游会话准备请求被拒绝，`code=upstream_prepare_rejected` | 已退还 | 提示减少参考图或稍后重试，不自动重复提交 |
+| 429 | 号池没有可用图片额度，`code=insufficient_quota` | 已退还 | 等额度恢复，不立即重复提交 |
+| 502 | 上游 ChatGPT Web 异常、网络错误或生图超时，`code=upstream_error` | 已退还 | 自动重试 1 次，仍失败弹错 |
 | IO 异常 | 后端连不到 / DNS 失败 / TLS 失败 | n/a | 启动体检场景：清密钥跳登录；普通业务请求：错误条提示后保留登录态等下次重试（生图链路也不踢） |
+
+单个上游账号返回“套餐目前额度不足”等图片额度提示时，后端将该账号标记为限流，并尝试其他可用账号；尝试耗尽后返回 429 `insufficient_quota`，不按文字拒绝返回 400。此处的上游账号额度与本系统用户额度不足的 402 分开处理。
 
 **退额度规则总结**：
 
 - 入口扣费：`/v1/images/*` 进入处理流程时按 `n` 整体预扣（admin / unlimited 跳过）
 - 上游真实失败（5xx / 502 / 内容策略 / SE 中途断流 / 取消任务）→ 后端**自动退还**
-- 用户错误（400 / 内容审查命中 / 鉴权失败）→ 走 fail-fast，**根本没扣**所以也不用退
+- 入口校验错误（参数不合法 / 本地敏感词命中 / 鉴权失败）→ 走 fail-fast，**根本没扣**所以也不用退；不能仅凭 HTTP 400 判断是否经过上游，内容拒绝的 400 会退还已预扣额度
 - AP 端不需要做退额度逻辑，但生图链路 finally 里建议主动调一次 `/api/auth/me` 刷新本地 `remaining`，让"可用额度"数字立刻更新
 
-错误响应统一格式：
+管理接口等保留以下错误响应格式：
 
 ```json
 { "detail": { "error": "具体错误信息" } }
 ```
 
-或（部分接口）：
+`/v1/images/edits` 在扣额度前下载参考图。下载失败返回 HTTP 400，`error.message` 固定为「参考图下载失败」，`error.code` 为 `image_url_fetch_failed`，`error.param` 为 `image_url` 或 `markup`。服务端对临时 DNS 解析故障最多重试一次，客户端提示用户检查链接，不自动重放编辑请求。可凭响应头 `X-Request-Id` 在调用日志中查询失败的图片序号和具体原因，DNS 失败另有 `dns_reason`、`dns_attempts`、`dns_duration_ms`。链接校验失败为 `invalid_image_url`，其他图片编辑输入解析或标注处理错误为 `invalid_image_input`。
+
+图片编辑输入解析失败和生图执行失败使用 NewAPI 可读取的 `error.message`，并附带 `type`、`param`、`code`：
 
 ```json
-{ "error": { "message": "...", "type": "...", "code": "..." } }
+{
+  "error": {
+    "message": "The image generation request failed. Please try again later.",
+    "type": "server_error",
+    "param": null,
+    "code": "upstream_error"
+  }
+}
 ```
 
-AP 端解析时两种都要兼容。
+内容拒绝或只有普通文字时为 400 `content_policy_violation`；上游只返回对话文字时，对外统一提示“非常抱歉，生成的图片可能违反了关于与第三方内容相似性的防护限制。如果你认为此判断有误，请重试或修改提示语。”，原文保留在调用失败日志的 `upstream_message` 中，不作为错误消息发送给用户。上游准备请求返回 400/422 时，对外为 422 `upstream_prepare_rejected`，消息为 `The upstream rejected the conversation preparation request. Try again with fewer reference images, or retry later.`。号池图片额度不足的消息为 `no available image quota`。生图超时也返回 502 `upstream_error`，消息统一为“上游图像结果获取超时，请稍后重试”；`context deadline exceeded`、网络超时等底层错误只写日志。其他错误消息中包含 `backend-api/`、`status=`、`body=`、`chatgpt.com` 或 `upstreamhttperror` 时，使用示例中的通用英文消息。
+
+流式 `image.generation.message` 事件保留顶层 `message`，并携带同样的结构化 `error` 对象；流开始后 HTTP 状态保持不变。文本接口的上游失败仍可只包含 `error.message`。AP 端应兼容 `detail.error`、`error.message` 及附加的错误分类字段。
 
 ---
 

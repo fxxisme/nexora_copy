@@ -111,7 +111,7 @@ func (s *Store) DeleteAccountGroup(id string) error {
 	if err := lockCollectionRows(s, tx, accountRows.name); err != nil {
 		return err
 	}
-	accounts, _, err := readCollectionRows[Account](tx, accountRows)
+	accounts, err := readAccountRecords(tx, "")
 	if err != nil {
 		return err
 	}

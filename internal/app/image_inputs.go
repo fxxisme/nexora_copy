@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -39,6 +40,44 @@ type imageEditRequest struct {
 }
 
 var imageFetchSlots = make(chan struct{}, 8)
+
+type imageURLInputError struct {
+	index int // 1-based reference number; zero denotes markup
+	err   error
+}
+
+func (e *imageURLInputError) Error() string {
+	if e.index == 0 {
+		return "markup: " + e.err.Error()
+	}
+	return fmt.Sprintf("reference image %d: %s", e.index, e.err)
+}
+
+func (e *imageURLInputError) Unwrap() error { return e.err }
+
+// Keep remote failures distinct from local URL and size validation errors.
+type imageURLFetchError struct {
+	reason string
+	dns    *imageDNSFailure
+}
+
+func (e *imageURLFetchError) Error() string { return "image_url fetch failed: " + e.reason }
+
+func imageURLNetworkError(err error) error {
+	// url.Error can contain a signed URL. Only expose a bounded reason.
+	var netErr net.Error
+	var certErr *tls.CertificateVerificationError
+	switch {
+	case errors.Is(err, context.Canceled):
+		return &imageURLFetchError{reason: "request canceled"}
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &netErr) && netErr.Timeout():
+		return &imageURLFetchError{reason: "timeout"}
+	case errors.As(err, &certErr):
+		return &imageURLFetchError{reason: "TLS certificate verification failed"}
+	default:
+		return &imageURLFetchError{reason: "connection failed"}
+	}
+}
 
 func parseImageEditRequest(r *http.Request) (imageEditRequest, error) {
 	contentType := strings.ToLower(strings.TrimSpace(strings.Split(r.Header.Get("Content-Type"), ";")[0]))
@@ -102,10 +141,11 @@ func parseJSONImageEditBody(ctx context.Context, body map[string]any) (imageEdit
 	}
 	remaining := maxImageInputs
 	totalBytes := 0
+	var reader imageSourceReader
 	for _, source := range sources {
-		inputs, err := readImageSource(ctx, source, &remaining, &totalBytes)
+		inputs, err := reader.readImageSource(ctx, source, &remaining, &totalBytes)
 		if err != nil {
-			return imageEditRequest{}, err
+			return imageEditRequest{Model: request.Model}, err
 		}
 		request.Inputs = append(request.Inputs, inputs...)
 		if len(request.Inputs) > 0 {
@@ -118,9 +158,9 @@ func parseJSONImageEditBody(ctx context.Context, body map[string]any) (imageEdit
 		return imageEditRequest{}, err
 	}
 	if markup, ok := body["markup"]; ok {
-		request.Markup, err = readMarkupSource(ctx, markup)
+		request.Markup, err = reader.readMarkupSource(ctx, markup)
 		if err != nil {
-			return imageEditRequest{}, err
+			return imageEditRequest{Model: request.Model}, err
 		}
 	}
 	return request, nil
@@ -209,18 +249,23 @@ func parseMultipartImageEditRequest(r *http.Request) (imageEditRequest, error) {
 		if len(values) != 1 {
 			return imageEditRequest{}, errors.New("exactly one markup image is allowed")
 		}
-		request.Markup, err = readMarkupSource(r.Context(), values[0])
+		var reader imageSourceReader
+		request.Markup, err = reader.readMarkupSource(r.Context(), values[0])
 		if err != nil {
-			return imageEditRequest{}, err
+			return imageEditRequest{Model: request.Model}, err
 		}
 	}
 	return request, nil
 }
 
-func readMarkupSource(ctx context.Context, source any) ([]byte, error) {
+func (reader *imageSourceReader) readMarkupSource(ctx context.Context, source any) ([]byte, error) {
 	remaining, total := 1, 0
-	images, err := readImageSource(ctx, source, &remaining, &total)
+	images, err := reader.readImageSource(ctx, source, &remaining, &total)
 	if err != nil {
+		var urlErr *imageURLInputError
+		if errors.As(err, &urlErr) {
+			return nil, &imageURLInputError{err: urlErr.err}
+		}
 		return nil, fmt.Errorf("markup: %w", err)
 	}
 	if len(images) != 1 {
@@ -266,7 +311,7 @@ func parseImageCount(raw any) (int, error) {
 	return count, nil
 }
 
-func readImageSource(ctx context.Context, value any, remaining, totalBytes *int) ([][]byte, error) {
+func (reader *imageSourceReader) readImageSource(ctx context.Context, value any, remaining, totalBytes *int) ([][]byte, error) {
 	if text, ok := value.(string); ok {
 		text = strings.TrimSpace(text)
 		if text == "" {
@@ -277,9 +322,9 @@ func readImageSource(ctx context.Context, value any, remaining, totalBytes *int)
 		}
 		*remaining--
 		if strings.HasPrefix(strings.ToLower(text), "http://") || strings.HasPrefix(strings.ToLower(text), "https://") {
-			data, err := fetchPublicImageURL(ctx, text)
+			data, err := reader.fetchPublicImageURL(ctx, text)
 			if err != nil {
-				return nil, err
+				return nil, &imageURLInputError{index: maxImageInputs - *remaining, err: err}
 			}
 			if err := addImageInputBytes(data, totalBytes); err != nil {
 				return nil, err
@@ -301,7 +346,7 @@ func readImageSource(ctx context.Context, value any, remaining, totalBytes *int)
 		}
 		out := make([][]byte, 0, len(list))
 		for _, item := range list {
-			inputs, err := readImageSource(ctx, item, remaining, totalBytes)
+			inputs, err := reader.readImageSource(ctx, item, remaining, totalBytes)
 			if err != nil {
 				return nil, err
 			}
@@ -322,7 +367,7 @@ func readImageSource(ctx context.Context, value any, remaining, totalBytes *int)
 		if mediaType != "" && !strings.HasPrefix(strings.ToLower(mediaType), "image/") {
 			return nil, errors.New("image_url must point to an image")
 		}
-		return readImageSource(ctx, inline, remaining, totalBytes)
+		return reader.readImageSource(ctx, inline, remaining, totalBytes)
 	}
 	imageURL := object["image_url"]
 	if imageURL == nil {
@@ -334,7 +379,7 @@ func readImageSource(ctx context.Context, value any, remaining, totalBytes *int)
 	if imageURL == nil {
 		return nil, errors.New("image reference must include image_url")
 	}
-	return readImageSource(ctx, imageURL, remaining, totalBytes)
+	return reader.readImageSource(ctx, imageURL, remaining, totalBytes)
 }
 
 func addImageInputBytes(data []byte, totalBytes *int) error {
@@ -446,74 +491,84 @@ func validateImageInputSet(inputs [][]byte) error {
 	return nil
 }
 
+var errImageFileTooLarge = errors.New("image file exceeds 50MB limit")
+var errEmptyImageFile = errors.New("image file is empty")
+
 func readLimitedImage(reader io.Reader) ([]byte, error) {
 	data, err := io.ReadAll(io.LimitReader(reader, maxImageReferenceBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("read image file: %w", err)
 	}
 	if len(data) == 0 {
-		return nil, errors.New("image file is empty")
+		return nil, errEmptyImageFile
 	}
 	if len(data) > maxImageReferenceBytes {
-		return nil, errors.New("image file exceeds 50MB limit")
+		return nil, errImageFileTooLarge
 	}
 	return data, nil
 }
 
-func fetchPublicImageURL(ctx context.Context, raw string) ([]byte, error) {
+type imageAddressesKey struct{}
+
+var publicImageClient = &http.Client{
+	Timeout:       60 * time.Second,
+	CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
+	Transport: &http.Transport{
+		MaxIdleConns: 64, MaxIdleConnsPerHost: 8, IdleConnTimeout: 60 * time.Second,
+		TLSHandshakeTimeout: 10 * time.Second,
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			// New connections must use the addresses checked for this redirect hop.
+			ips, _ := ctx.Value(imageAddressesKey{}).([]net.IP)
+			if len(ips) == 0 {
+				return nil, errors.New("missing validated image addresses")
+			}
+			return pinnedImageDialer(ips)(ctx, network, address)
+		},
+	},
+}
+
+func (reader *imageSourceReader) fetchPublicImageURL(ctx context.Context, raw string) ([]byte, error) {
 	select {
 	case imageFetchSlots <- struct{}{}:
 		defer func() { <-imageFetchSlots }()
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, imageURLNetworkError(ctx.Err())
 	}
 	current := strings.TrimSpace(raw)
 	for redirect := 0; redirect <= maxImageRedirects; redirect++ {
-		parsed, addresses, err := resolvePublicImageURL(ctx, current)
+		parsed, addresses, err := reader.resolvePublicImageURL(ctx, current)
 		if err != nil {
 			return nil, err
 		}
-		transport := &http.Transport{
-			Proxy:       nil,
-			DialContext: pinnedImageDialer(addresses),
-		}
-		client := &http.Client{
-			Timeout:   60 * time.Second,
-			Transport: transport,
-			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
-		request, err := http.NewRequestWithContext(ctx, http.MethodGet, current, nil)
+		request, err := http.NewRequestWithContext(context.WithValue(ctx, imageAddressesKey{}, addresses), http.MethodGet, current, nil)
 		if err != nil {
 			return nil, errors.New("invalid image_url")
 		}
 		request.Header.Set("Accept", "image/*,*/*;q=0.8")
 		request.Header.Set("User-Agent", "chatgpt2api image fetcher")
-		response, err := client.Do(request)
-		transport.CloseIdleConnections()
+		response, err := publicImageClient.Do(request)
 		if err != nil {
-			return nil, errors.New("image_url fetch failed")
+			return nil, imageURLNetworkError(err)
 		}
 		if response.StatusCode >= 300 && response.StatusCode < 400 {
 			location := strings.TrimSpace(response.Header.Get("Location"))
 			response.Body.Close()
 			if location == "" {
-				return nil, errors.New("image_url redirect is missing a location")
+				return nil, &imageURLFetchError{reason: "redirect is missing a location"}
 			}
 			if redirect == maxImageRedirects {
-				return nil, errors.New("image_url has too many redirects")
+				return nil, &imageURLFetchError{reason: "too many redirects"}
 			}
 			resolved, err := parsed.Parse(location)
 			if err != nil {
-				return nil, errors.New("invalid image_url redirect")
+				return nil, &imageURLFetchError{reason: "invalid redirect"}
 			}
 			current = resolved.String()
 			continue
 		}
 		if response.StatusCode < 200 || response.StatusCode >= 300 {
 			response.Body.Close()
-			return nil, fmt.Errorf("image_url fetch failed: HTTP %d", response.StatusCode)
+			return nil, &imageURLFetchError{reason: fmt.Sprintf("HTTP %d", response.StatusCode)}
 		}
 		if response.ContentLength > maxImageReferenceBytes {
 			response.Body.Close()
@@ -523,7 +578,16 @@ func fetchPublicImageURL(ctx context.Context, raw string) ([]byte, error) {
 		contentType := strings.ToLower(strings.TrimSpace(strings.Split(response.Header.Get("Content-Type"), ";")[0]))
 		response.Body.Close()
 		if err != nil {
-			return nil, err
+			switch {
+			case errors.Is(err, errImageFileTooLarge):
+				return nil, err
+			case errors.Is(err, errEmptyImageFile):
+				return nil, &imageURLFetchError{reason: "empty response"}
+			case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+				return nil, imageURLNetworkError(err)
+			default:
+				return nil, &imageURLFetchError{reason: "could not read response body"}
+			}
 		}
 		if contentType != "" && contentType != "application/octet-stream" && contentType != "binary/octet-stream" && !strings.HasPrefix(contentType, "image/") {
 			return nil, errors.New("image_url must point to an image")
@@ -535,10 +599,10 @@ func fetchPublicImageURL(ctx context.Context, raw string) ([]byte, error) {
 		}
 		return data, nil
 	}
-	return nil, errors.New("image_url has too many redirects")
+	return nil, &imageURLFetchError{reason: "too many redirects"}
 }
 
-func resolvePublicImageURL(ctx context.Context, raw string) (*url.URL, []net.IP, error) {
+func (reader *imageSourceReader) resolvePublicImageURL(ctx context.Context, raw string) (*url.URL, []net.IP, error) {
 	parsed, err := url.Parse(raw)
 	if err != nil || parsed == nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" {
 		return nil, nil, errors.New("image_url must be an http or https URL")
@@ -560,20 +624,9 @@ func resolvePublicImageURL(ctx context.Context, raw string) (*url.URL, []net.IP,
 		}
 		return parsed, []net.IP{literal}, nil
 	}
-	resolvedEntries, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-	resolved := make([]net.IP, 0, len(resolvedEntries))
-	for _, entry := range resolvedEntries {
-		resolved = append(resolved, entry.IP)
-	}
-	if err != nil || len(resolved) == 0 {
-		return nil, nil, errors.New("image_url host could not be resolved")
-	}
-	addresses := make([]net.IP, 0, len(resolved))
-	for _, ip := range resolved {
-		if !isPublicImageIP(ip) {
-			return nil, nil, errors.New("image_url host is not publicly reachable")
-		}
-		addresses = append(addresses, ip)
+	addresses, err := reader.publicAddresses(ctx, host)
+	if err != nil {
+		return nil, nil, err
 	}
 	parsed.Host = net.JoinHostPort(parsed.Hostname(), port)
 	return parsed, addresses, nil

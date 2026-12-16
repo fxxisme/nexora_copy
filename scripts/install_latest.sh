@@ -48,7 +48,7 @@ Environment:
 Notes:
   - Existing .env, config.json and data/ are preserved during update.
   - Release mode reads VERSION from the latest release tag.
-  - Release assets are named like nexora-v1.3.2-linux-amd64.tar.gz.
+  - Release assets are named like nexora-v1.3.3-linux-amd64.tar.gz.
   - Source mode requires git, go, and optionally npm/node for --web.
 EOF
 }

@@ -31,11 +31,11 @@ func TestSelectAccountsForRefreshOnlyIncludesRequestedEmails(t *testing.T) {
 
 func TestRefreshAllExcludesAbnormalAndBannedAccounts(t *testing.T) {
 	accounts := []Account{
-		{AccessToken: "normal", Email: emailIdentityTestPtr("normal@example.com"), Status: "正常"},
-		{AccessToken: "abnormal", Email: emailIdentityTestPtr("abnormal@example.com"), Status: "异常"},
-		{AccessToken: "banned", Email: emailIdentityTestPtr("banned@example.com"), Status: "封号"},
-		{AccessToken: "limited", Email: emailIdentityTestPtr("limited@example.com"), Status: "限流"},
-		{AccessToken: "disabled", Email: emailIdentityTestPtr("disabled@example.com"), Status: "禁用"},
+		{AccessToken: "normal", Email: emailIdentityTestPtr("normal@example.com"), Status: "active"},
+		{AccessToken: "abnormal", Email: emailIdentityTestPtr("abnormal@example.com"), Status: "abnormal"},
+		{AccessToken: "banned", Email: emailIdentityTestPtr("banned@example.com"), Status: "banned"},
+		{AccessToken: "limited", Email: emailIdentityTestPtr("limited@example.com"), Status: "limited"},
+		{AccessToken: "disabled", Email: emailIdentityTestPtr("disabled@example.com"), Status: "disabled"},
 	}
 	selected, missing := selectAccountsForRefresh(accounts, nil)
 	if missing != 0 || len(selected) != 3 || selected[0].AccessToken != "normal" || selected[1].AccessToken != "limited" || selected[2].AccessToken != "disabled" {
@@ -50,7 +50,7 @@ func TestRefreshAllExcludesAbnormalAndBannedAccounts(t *testing.T) {
 func TestRefreshAllRoutesSkipPoolContainingOnlyAbnormalAccounts(t *testing.T) {
 	s := &Server{cfg: Config{AuthKey: "admin-key"}, store: NewStore(t.TempDir())}
 	defer s.store.Close()
-	accounts := []Account{{AccessToken: "abnormal", Email: emailIdentityTestPtr("abnormal@example.com"), Status: "异常"}, {AccessToken: "banned", Email: emailIdentityTestPtr("banned@example.com"), Status: "封号"}}
+	accounts := []Account{{AccessToken: "abnormal", Email: emailIdentityTestPtr("abnormal@example.com"), Status: "abnormal"}, {AccessToken: "banned", Email: emailIdentityTestPtr("banned@example.com"), Status: "banned"}}
 	if err := s.store.SaveAccounts(accounts); err != nil {
 		t.Fatal(err)
 	}
@@ -186,7 +186,7 @@ func TestAccountRefreshProgressRoutesRequireAdmin(t *testing.T) {
 func TestAccountRefreshRejectsInvalidExplicitSelection(t *testing.T) {
 	s := &Server{cfg: Config{AuthKey: "admin-key"}, store: NewStore(t.TempDir())}
 	defer s.store.Close()
-	if err := s.store.SaveAccounts([]Account{{AccessToken: "existing-token", Email: emailIdentityTestPtr("existing-token@example.com"), Status: "正常"}}); err != nil {
+	if err := s.store.SaveAccounts([]Account{{AccessToken: "existing-token", Email: emailIdentityTestPtr("existing-token@example.com"), Status: "active"}}); err != nil {
 		t.Fatal(err)
 	}
 	for _, test := range []struct {
@@ -206,22 +206,6 @@ func TestAccountRefreshRejectsInvalidExplicitSelection(t *testing.T) {
 				t.Fatalf("invalid selection status=%d body=%s", rec.Code, rec.Body.String())
 			}
 		})
-	}
-}
-
-func TestSynchronousAccountRefreshReportsMissingTokens(t *testing.T) {
-	s := &Server{store: NewStore(t.TempDir())}
-	defer s.store.Close()
-	if err := s.store.SaveAccounts([]Account{{AccessToken: "existing-token", Email: emailIdentityTestPtr("existing-token@example.com"), Status: "正常"}}); err != nil {
-		t.Fatal(err)
-	}
-	refreshed, failures := s.refreshAccountInfos(context.Background(), []string{"missing-token", " missing-token "})
-	if refreshed != 0 || len(failures) != 1 || failures[0]["token"] != "missing-token" || failures[0]["error"] != "account not found" {
-		t.Fatalf("missing token result: refreshed=%d failures=%v", refreshed, failures)
-	}
-	refreshed, failures = s.refreshAccountInfos(context.Background(), []string{" "})
-	if refreshed != 0 || len(failures) != 0 {
-		t.Fatalf("blank explicit token refreshed all: refreshed=%d failures=%v", refreshed, failures)
 	}
 }
 
@@ -270,5 +254,39 @@ func TestAccountRefreshProgressKeepsActiveJobsUntilCompletion(t *testing.T) {
 	jobs.mu.Unlock()
 	if _, ok := jobs.get(id); ok {
 		t.Fatal("completed job was retained past its TTL")
+	}
+}
+
+func TestAccountJobLimitCountsOnlyActiveJobs(t *testing.T) {
+	var jobs accountRefreshJobs
+	for range 2 * accountJobLimit {
+		id, err := jobs.create(1)
+		if err != nil {
+			t.Fatal("completed jobs exhausted execution capacity", err)
+		}
+		jobs.finish(id)
+	}
+	if len(jobs.items) > accountJobLimit {
+		t.Fatal("completed progress cache grew without bound")
+	}
+	var active []string
+	for range accountJobLimit {
+		id, err := jobs.create(1)
+		if err != nil {
+			t.Fatal("completed history blocked a running job", err)
+		}
+		active = append(active, id)
+	}
+	if _, err := jobs.create(1); err == nil {
+		t.Fatal("running jobs exceeded the concurrency limit")
+	}
+	jobs.finish(active[0])
+	if _, err := jobs.create(1); err != nil {
+		t.Fatal("completed job did not release its slot", err)
+	}
+	for _, id := range active[1:] {
+		if p, ok := jobs.get(id); !ok || p.Done {
+			t.Fatal("evicted an active job")
+		}
 	}
 }

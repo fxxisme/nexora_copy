@@ -113,6 +113,12 @@ jobs:
           name: web-dist
           path: web_dist
 
+      - name: Cache curl-impersonate
+        uses: actions/cache@v4
+        with:
+          path: public/curl-impersonate
+          key: curl-impersonate-${{ matrix.curl_asset }}-v1
+
       - name: Build binary and package release asset
         env:
           TARGET: ${{ matrix.target }}
@@ -120,7 +126,6 @@ jobs:
           GOARCH_VALUE: ${{ matrix.goarch }}
           BINARY_EXT: ${{ matrix.binary_ext }}
           ARCHIVE_EXT: ${{ matrix.archive_ext }}
-          CURL_ASSET: ${{ matrix.curl_asset }}
         run: |
           set -euo pipefail
 
@@ -134,7 +139,6 @@ jobs:
           package_name="${app_name}-v${app_version}-${TARGET}"
           package_dir="dist/${package_name}"
           binary_name="${app_name}${BINARY_EXT}"
-          curl_url="https://github.com/lwthiker/curl-impersonate/releases/download/v0.6.1/${CURL_ASSET}"
 
           rm -rf dist
           mkdir -p "${package_dir}/bin" "${package_dir}/data/bin/curl-impersonate"
@@ -144,8 +148,8 @@ jobs:
 
           cp -R web_dist "${package_dir}/web_dist"
 
-          curl -fsSL "${curl_url}" | tar -xz -C "${package_dir}/data/bin/curl-impersonate"
-          test -n "$(find "${package_dir}/data/bin/curl-impersonate" -type f \( -name 'curl_edge101' -o -name 'curl_chrome116' -o -name 'curl-impersonate-chrome' -o -name 'curl-impersonate' \) -print -quit)"
+          TARGET_OS="${GOOS_VALUE}" TARGET_ARCH="${GOARCH_VALUE}" \
+            bash scripts/prepare_curl_impersonate.sh "${package_dir}/data/bin/curl-impersonate"
 
           for file in .env.example LICENSE VERSION GO_MIGRATION.md; do
             if [ -f "${file}" ]; then

@@ -79,6 +79,8 @@ type RequestOptions = {
     body?: unknown;
     headers?: Record<string, string>;
     redirectOnUnauthorized?: boolean;
+    signal?: AbortSignal;
+    timeout?: number;
 };
 
 export async function httpRequest<T>(path: string, options: RequestOptions = {}) {
@@ -89,6 +91,8 @@ export async function httpRequest<T>(path: string, options: RequestOptions = {})
         data: body,
         headers,
         redirectOnUnauthorized,
+        signal: options.signal,
+        timeout: options.timeout,
     };
     const response = await request.request<T>(config);
     return response.data;

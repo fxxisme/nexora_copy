@@ -52,7 +52,7 @@ func TestPendingRegistrationExcludesActiveRegistration(t *testing.T) {
 func TestPendingRegistrationsAppearWithoutEnteringServingPool(t *testing.T) {
 	s := pendingRecoveryTestServer(t)
 	email := "imported@icloud.com"
-	if err := s.store.SaveAccounts([]Account{{AccessToken: "existing", Email: &email, Status: "正常"}}); err != nil {
+	if err := s.store.SaveAccounts([]Account{{AccessToken: "existing", Email: &email, Status: "active"}}); err != nil {
 		t.Fatal(err)
 	}
 	for _, email := range []string{"partial@icloud.com", "imported@icloud.com"} {
@@ -104,10 +104,10 @@ func TestImportedIncompleteRegistrationRemainsVisibleToRepairAfterRestart(t *tes
 		}
 	}
 	accounts := []Account{
-		{AccessToken: "partial-token", Email: &partialEmail, Status: "正常", Password: &password, PasswordStatus: "unverified", MFAStatus: "enabled", MFASecret: &secret},
-		{AccessToken: "complete-token", Email: &completeEmail, Status: "正常", Password: &password, PasswordStatus: "confirmed", MFAStatus: "enabled", MFASecret: &secret},
-		{AccessToken: "legacy-token", Email: &legacyEmail, Status: "正常"},
-		{AccessToken: "banned-token", Email: &bannedEmail, Status: "封号"},
+		{AccessToken: "partial-token", Email: &partialEmail, Status: "active", Password: &password, PasswordStatus: "unverified", MFAStatus: "enabled", MFASecret: &secret},
+		{AccessToken: "complete-token", Email: &completeEmail, Status: "active", Password: &password, PasswordStatus: "confirmed", MFAStatus: "enabled", MFASecret: &secret},
+		{AccessToken: "legacy-token", Email: &legacyEmail, Status: "active"},
+		{AccessToken: "banned-token", Email: &bannedEmail, Status: "banned"},
 	}
 	if err := s.store.SaveAccounts(accounts); err != nil {
 		t.Fatal(err)
@@ -117,7 +117,7 @@ func TestImportedIncompleteRegistrationRemainsVisibleToRepairAfterRestart(t *tes
 	}
 	reloaded := &Server{store: s.store, register: newRegisterService(t.TempDir(), s.store)}
 	got := reloaded.store.LoadAccounts()
-	if got[0].Status != "正常" || !got[0].RegistrationCompleted || got[1].Status != "正常" || got[2].Status != "正常" || got[3].Status != "封号" {
+	if got[0].Status != "active" || !got[0].RegistrationCompleted || got[1].Status != "active" || got[2].Status != "active" || got[3].Status != "banned" {
 		t.Fatal("incomplete import hidden or unrelated account changed")
 	}
 	targets := accountRepairTargets(got, nil)
@@ -128,11 +128,11 @@ func TestImportedIncompleteRegistrationRemainsVisibleToRepairAfterRestart(t *tes
 		t.Fatal("reconciling registration state lost credentials or recovery record")
 	}
 	// An unrelated edit must not exclude a registered account from service.
-	req := httptest.NewRequest(http.MethodPost, "/api/accounts/update", strings.NewReader(`{"email":"partial@example.com","status":"正常"}`))
+	req := httptest.NewRequest(http.MethodPost, "/api/accounts/update", strings.NewReader(`{"email":"partial@example.com","status":"active"}`))
 	req.Header.Set("Authorization", "Bearer admin-key")
 	rec := httptest.NewRecorder()
 	s.handleAccountsUpdate(rec, req)
-	if rec.Code != 200 || s.store.LoadAccounts()[0].Status != "正常" {
+	if rec.Code != 200 || s.store.LoadAccounts()[0].Status != "active" {
 		t.Fatal("account edit excluded the registered account from service")
 	}
 }
@@ -140,7 +140,7 @@ func TestImportedIncompleteRegistrationRemainsVisibleToRepairAfterRestart(t *tes
 func TestRecoveryWithEnabledMFAButMissingSecretRequiresManualKey(t *testing.T) {
 	s := pendingRecoveryTestServer(t)
 	email, password := "partial@example.com", "accepted-password"
-	a := Account{AccessToken: "token", Email: &email, Password: &password, PasswordStatus: "confirmed", Status: "异常", MFAStatus: "enabled"}
+	a := Account{AccessToken: "token", Email: &email, Password: &password, PasswordStatus: "confirmed", Status: "abnormal", MFAStatus: "enabled"}
 	if err := s.store.SaveAccounts([]Account{a}); err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +148,7 @@ func TestRecoveryWithEnabledMFAButMissingSecretRequiresManualKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	err := s.completeRecoveredAccount(context.Background(), a)
-	if err == nil || !strings.Contains(err.Error(), "手动补录") || s.store.LoadAccounts()[0].Status != "异常" || !s.register.hasRecoveryEmail(email) {
+	if err == nil || !strings.Contains(err.Error(), "手动补录") || s.store.LoadAccounts()[0].Status != "abnormal" || !s.register.hasRecoveryEmail(email) {
 		t.Fatal("missing MFA secret was treated as complete")
 	}
 }
@@ -156,9 +156,9 @@ func TestRecoveryWithEnabledMFAButMissingSecretRequiresManualKey(t *testing.T) {
 func TestPendingRegistrationRecoveryClassification(t *testing.T) {
 	for _, tc := range []struct{ name, state, want string }{
 		{"account deactivated", "ChatGPT Web 接续未完成: HTTP 403 code=account_deactivated", "account_deactivated"},
-		{"legacy platform identity", "账号需要手动完成身份验证（/verify-your-identity），保留待修复记录", "pending"},
-		{"legacy identity response", `create account response missing continue_url body={"continue_url":"https://auth.openai.com/verify-your-identity"}`, "pending"},
-		{"platform identity", "接续创建账号资料失败: 当前授权流程返回身份验证步骤（/verify-your-identity），保留待修复记录", "pending"},
+		{"legacy platform identity", "账号需要手动完成身份验证（/verify-your-identity），保留待修复记录", "identity_verification"},
+		{"legacy identity response", `create account response missing continue_url body={"continue_url":"https://auth.openai.com/verify-your-identity"}`, "identity_verification"},
+		{"platform identity", "接续创建账号资料失败: 当前授权流程返回身份验证步骤（/verify-your-identity），保留待修复记录", "identity_verification"},
 		{"web identity", "ChatGPT Web 接续失败: 当前授权流程返回身份验证步骤（/verify-your-identity），保留待修复记录", "identity_verification"},
 		{"identity after platform rejection", "ChatGPT Web 当前步骤 /verify-your-identity；此前 Platform 接续失败: code=registration_disallowed", "identity_verification"},
 		{"web rejection", "ChatGPT Web 接续未完成: 步骤[create_profile] HTTP 400 code=registration_disallowed", "registration_disallowed"},
@@ -190,7 +190,7 @@ func TestPendingRegistrationAccountDeactivatedIsBannedAndNotRetried(t *testing.T
 		t.Fatal(err)
 	}
 	items := s.pendingRegisterAccounts()
-	if len(items) != 1 || items[0].Status != "封号" || items[0].RecoveryStatus != "account_deactivated" {
+	if len(items) != 1 || items[0].Status != "banned" || items[0].RecoveryStatus != "account_deactivated" {
 		t.Fatalf("unexpected deactivated pending record: %+v", items)
 	}
 	if got := s.selectPendingRegisterEmails([]string{email}, true); len(got) != 0 {
@@ -217,11 +217,10 @@ func TestPendingRegistrationAllRecordsStayVisibleAndRetry(t *testing.T) {
 		t.Fatalf("blocked records hidden: %d", len(got))
 	} else {
 		for _, item := range got {
-			want := "待接续"
-			if item.Email == "identity@icloud.com" {
-				want = "封号"
+			if item.Email == "identity@icloud.com" && (item.RecoveryStatus != "identity_verification" || item.repairable()) {
+				t.Fatal("identity check should be visible but paused")
 			}
-			if item.Status != want {
+			if item.Status != "pending" {
 				t.Fatalf("unexpected pending registration status: %+v", item)
 			}
 		}
@@ -489,7 +488,7 @@ func TestPendingRegistrationRecoveryStages(t *testing.T) {
 			}
 			switch stage {
 			case "history-no-code":
-				if err != nil || codeRequests != 1 || !profileCreated || len(accounts) != 1 || accounts[0].MFAStatus != "enabled" || accounts[0].PasswordStatus != "confirmed" || accounts[0].Status != "正常" || s.register.hasRecoveryEmail("partial@icloud.com") {
+				if err != nil || codeRequests != 1 || !profileCreated || len(accounts) != 1 || accounts[0].MFAStatus != "enabled" || accounts[0].PasswordStatus != "confirmed" || accounts[0].Status != "active" || s.register.hasRecoveryEmail("partial@icloud.com") {
 					t.Fatalf("historical OTP failure bypassed the current Platform flow: %v", err)
 				}
 			case "password-fails", "otp-fails", "web-signup-fails":
@@ -509,7 +508,7 @@ func TestPendingRegistrationRecoveryStages(t *testing.T) {
 				if stage == "callback-missing" {
 					expectedCodeRequests = 2 // fresh authorization retries the OTP boundary once
 				}
-				if err != nil || len(accounts) != 1 || accounts[0].Status != "正常" || accounts[0].MFAStatus != "enabled" || ptrString(accounts[0].MFASecret) == "" || profileCreated != (stage != "existing-complete") || codeRequests != expectedCodeRequests || s.register.hasRecoveryEmail("partial@icloud.com") || s.register.pendingPasswordForEmail("partial@icloud.com") != "" {
+				if err != nil || len(accounts) != 1 || accounts[0].Status != "active" || accounts[0].MFAStatus != "enabled" || ptrString(accounts[0].MFASecret) == "" || profileCreated != (stage != "existing-complete") || codeRequests != expectedCodeRequests || s.register.hasRecoveryEmail("partial@icloud.com") || s.register.pendingPasswordForEmail("partial@icloud.com") != "" {
 					t.Fatalf("recovery incomplete: err=%v accounts=%+v", err, accounts)
 				}
 			}
@@ -555,7 +554,7 @@ func TestAbnormalRepairCompletesPendingMFAWithoutLoginCredentials(t *testing.T) 
 	for _, activate := range []bool{true, false} {
 		t.Run(map[bool]string{true: "complete", false: "activation-fails"}[activate], func(t *testing.T) {
 			s := pendingRecoveryTestServer(t)
-			account := Account{AccessToken: "saved-token", Status: "异常", MFAStatus: "pending"}
+			account := Account{AccessToken: "saved-token", Status: "abnormal", MFAStatus: "pending"}
 			if err := s.store.SaveAccounts([]Account{account}); err != nil {
 				t.Fatal(err)
 			}
@@ -572,14 +571,14 @@ func TestAbnormalRepairCompletesPendingMFAWithoutLoginCredentials(t *testing.T) 
 					return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 				})}}, nil
 			}
-			err := s.repairAbnormalAccount(context.Background(), account)
+			err := s.repairAbnormalAccount(context.Background(), s.store.LoadAccounts()[0])
 			current := s.store.LoadAccounts()[0]
 			if activate {
-				if err != nil || current.Status != "正常" || current.MFAStatus != "enabled" {
+				if err != nil || current.Status != "active" || current.MFAStatus != "enabled" {
 					t.Fatalf("MFA repair failed: %v %+v", err, current)
 				}
 			} else {
-				if err == nil || current.Status != "异常" || current.MFAStatus != "pending" {
+				if err == nil || current.Status != "abnormal" || current.MFAStatus != "pending" {
 					t.Fatalf("failed MFA marked repaired: %v %+v", err, current)
 				}
 			}
@@ -603,18 +602,19 @@ func TestRegisterRepairJobIncludesTokenlessRecovery(t *testing.T) {
 
 func TestReLoginKeepsIncompleteMFAAbnormal(t *testing.T) {
 	s := pendingRecoveryTestServer(t)
-	old := Account{AccessToken: "old-token", Status: "异常", MFAStatus: "failed"}
+	old := Account{AccessToken: "old-token", Status: "abnormal", MFAStatus: "failed"}
 	if err := s.store.SaveAccounts([]Account{old}); err != nil {
 		t.Fatal(err)
 	}
+	old = s.store.LoadAccounts()[0]
 	next := old
 	next.AccessToken = "new-token"
-	next.Status = "正常"
+	next.Status = "active"
 	if err := s.persistReLoginAccount(old.AccessToken, next); err != nil {
 		t.Fatal(err)
 	}
 	current := s.store.LoadAccounts()[0]
-	if current.AccessToken != "new-token" || current.Status != "异常" || current.MFAStatus != "failed" {
+	if current.AccessToken != "new-token" || current.Status != "abnormal" || current.MFAStatus != "failed" {
 		t.Fatalf("login bypassed pending MFA: %+v", current)
 	}
 }

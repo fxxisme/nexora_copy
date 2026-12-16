@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	stdhttp "net/http"
 	"strings"
 
 	http "github.com/bogdanfinn/fhttp"
@@ -123,9 +124,13 @@ func (c *UpstreamClient) GenerateCodexImage(ctx context.Context, prompt, model, 
 			continue
 		}
 		action = "edit"
+		mimeType := stdhttp.DetectContentType(img)
+		if !strings.HasPrefix(mimeType, "image/") {
+			return nil, fmt.Errorf("invalid Codex reference image: detected %s", mimeType)
+		}
 		content = append(content, map[string]any{
 			"type":      "input_image",
-			"image_url": "data:image/png;base64," + base64.StdEncoding.EncodeToString(img),
+			"image_url": "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(img),
 			"detail":    "auto",
 		})
 	}

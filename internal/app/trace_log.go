@@ -17,7 +17,7 @@ import (
 type traceContextKey struct{}
 
 func newTraceID() string {
-	return randID(4)
+	return randID(16)
 }
 
 func withTraceID(ctx context.Context, id string) context.Context {

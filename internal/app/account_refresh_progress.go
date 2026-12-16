@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"net/http"
@@ -16,6 +17,7 @@ type accountRefreshFailure struct {
 }
 
 type accountRefreshProgress struct {
+	Import    *accountImportProgress  `json:"import,omitempty"`
 	ID        string                  `json:"progress_id"`
 	Total     int                     `json:"total"`
 	Processed int                     `json:"processed"`
@@ -26,9 +28,63 @@ type accountRefreshProgress struct {
 	updatedAt time.Time
 }
 
+type accountImportProgress struct {
+	Invalid    int    `json:"invalid"`
+	Added      int    `json:"added"`
+	Existing   int    `json:"existing"`
+	Duplicates int    `json:"duplicates"`
+	Merged     int    `json:"merged"`
+	Error      string `json:"error,omitempty"`
+}
+
+func (j *accountRefreshJobs) setImport(id string, result accountImportProgress, done bool) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if p := j.items[id]; p != nil {
+		p.Import = &result
+		p.Done = done
+		p.updatedAt = time.Now()
+	}
+}
+
+func (j *accountRefreshJobs) discard(id string) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	delete(j.items, id)
+}
+
+func (j *accountRefreshJobs) restore(p accountRefreshProgress) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.items[p.ID] != nil {
+		p.updatedAt = time.Now()
+		j.items[p.ID] = &p
+	}
+}
+
 type accountRefreshJobs struct {
 	mu    sync.Mutex
 	items map[string]*accountRefreshProgress
+}
+
+const (
+	accountJobLimit     = 64
+	accountJobRetention = 10 * time.Minute
+)
+
+func (s *Server) pruneJobCaches(now time.Time) {
+	s.codexAuthJobs.mu.Lock()
+	s.codexAuthJobs.pruneLocked(now)
+	s.codexAuthJobs.mu.Unlock()
+	for _, jobs := range []*accountRefreshJobs{&s.accountRefreshJobs, &s.accountRepairJobs} {
+		jobs.mu.Lock()
+		for id, p := range jobs.items {
+			if p.Done && now.Sub(p.updatedAt) >= accountJobRetention {
+				delete(jobs.items, id)
+			}
+		}
+		jobs.mu.Unlock()
+	}
 }
 
 func (j *accountRefreshJobs) create(total int) (string, error) {
@@ -38,13 +94,28 @@ func (j *accountRefreshJobs) create(total int) (string, error) {
 		j.items = make(map[string]*accountRefreshProgress)
 	}
 	now := time.Now()
+	active, completed := 0, 0
+	var oldest *accountRefreshProgress
 	for id, progress := range j.items {
-		if progress.Done && now.Sub(progress.updatedAt) >= 10*time.Minute {
+		if !progress.Done {
+			active++
+			continue
+		}
+		if now.Sub(progress.updatedAt) >= accountJobRetention {
 			delete(j.items, id)
+			continue
+		}
+		completed++
+		if oldest == nil || progress.updatedAt.Before(oldest.updatedAt) {
+			oldest = progress
 		}
 	}
-	if len(j.items) >= 64 {
+	if active >= accountJobLimit {
 		return "", errors.New("too many account refresh jobs")
+	}
+	// Finished snapshots are a bounded polling cache, not execution slots.
+	if completed >= accountJobLimit {
+		delete(j.items, oldest.ID)
 	}
 	id := uuid4()
 	j.items[id] = &accountRefreshProgress{ID: id, Total: total, Errors: []accountRefreshFailure{}, updatedAt: now}
@@ -86,7 +157,7 @@ func (j *accountRefreshJobs) get(id string) (accountRefreshProgress, bool) {
 	if progress == nil {
 		return accountRefreshProgress{}, false
 	}
-	if progress.Done && time.Since(progress.updatedAt) >= 10*time.Minute {
+	if progress.Done && time.Since(progress.updatedAt) >= accountJobRetention {
 		delete(j.items, id)
 		return accountRefreshProgress{}, false
 	}
@@ -107,7 +178,11 @@ func (s *Server) handleAccountsRefreshStart(w http.ResponseWriter, r *http.Reque
 	if !ok {
 		return
 	}
-	selected, missing := selectAccountsForRefresh(s.store.LoadAccounts(), selection.Emails)
+	selected, missing, err := s.store.accountsForRefresh(r.Context(), selection.Emails)
+	if err != nil {
+		writeErr(w, 500, "读取账号失败")
+		return
+	}
 	if len(selected) == 0 && missing == 0 {
 		writeErr(w, http.StatusBadRequest, "no accounts to refresh")
 		return
@@ -123,6 +198,33 @@ func (s *Server) handleAccountsRefreshStart(w http.ResponseWriter, r *http.Reque
 	ctx := context.WithoutCancel(r.Context())
 	go s.runAccountRefreshJob(ctx, id, selected)
 	writeJSON(w, http.StatusAccepted, map[string]any{"progress_id": id, "total": len(selected) + missing})
+}
+
+func (s *Store) accountsForRefresh(ctx context.Context, emails []string) ([]Account, int, error) {
+	var items []Account
+	var err error
+	if len(emails) == 0 {
+		rows, queryErr := s.db.QueryContext(ctx, `SELECT id,email,status FROM app_account_records WHERE email<>'' AND status NOT IN ('abnormal','banned') ORDER BY ordinal,id`)
+		if queryErr != nil {
+			return nil, 0, queryErr
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var a Account
+			if err := rows.Scan(&a.ID, &a.Email, &a.Status); err != nil {
+				return nil, 0, err
+			}
+			items = append(items, a)
+		}
+		err = rows.Err()
+	} else {
+		items, err = s.selectedAccounts(ctx, emails)
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	selected, missing := selectAccountsForRefresh(items, emails)
+	return selected, missing, nil
 }
 
 func selectAccountsForRefresh(accounts []Account, emails []string) ([]Account, int) {
@@ -187,6 +289,24 @@ func (s *Server) handleAccountsRefreshProgress(w http.ResponseWriter, r *http.Re
 		return
 	}
 	progress, ok := s.accountRefreshJobs.get(id)
+	if !ok && s.store != nil {
+		load := func() (importHistoryItem, error) {
+			return readImportHistory(s.store.db.QueryRowContext(r.Context(), "SELECT started,updated,payload FROM app_import_jobs WHERE id="+s.store.bind(1), id))
+		}
+		item, err := load()
+		if err == nil && !item.Done && time.Since(time.UnixMilli(item.Updated)) > importStaleAfter {
+			if err = s.store.interruptStaleImports(r.Context(), time.Now()); err == nil {
+				item, err = load()
+			}
+		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			writeErr(w, http.StatusInternalServerError, "读取导入进度失败")
+			return
+		}
+		if err == nil {
+			progress, ok = item.accountRefreshProgress, true
+		}
+	}
 	if !ok {
 		writeErr(w, http.StatusNotFound, "progress not found")
 		return

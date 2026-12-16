@@ -16,9 +16,9 @@ func TestDashboardExcludesPendingRegistrationsFromAccountStatuses(t *testing.T) 
 	s.logSvc = &logService{store: s.store}
 	normal, abnormal, banned := "normal@example.com", "abnormal@example.com", "banned@example.com"
 	if err := s.store.SaveAccounts([]Account{
-		{AccessToken: "normal", Email: &normal, Status: "正常", Quota: 5},
-		{AccessToken: "abnormal", Email: &abnormal, Status: "异常"},
-		{AccessToken: "banned", Email: &banned, Status: "封号"},
+		{AccessToken: "normal", Email: &normal, Status: "active", Quota: 5},
+		{AccessToken: "abnormal", Email: &abnormal, Status: "abnormal"},
+		{AccessToken: "banned", Email: &banned, Status: "banned"},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +46,7 @@ func TestDashboardExcludesPendingRegistrationsFromAccountStatuses(t *testing.T) 
 	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &result) != nil {
 		t.Fatalf("dashboard status=%d", rec.Code)
 	}
-	if got := result.Accounts; got.Total != 3 || got.Statuses["异常"] != 1 || got.Statuses["封号"] != 1 || got.Statuses["正常"] != 1 || got.Quota != 5 {
+	if got := result.Accounts; got.Total != 3 || got.Statuses["abnormal"] != 1 || got.Statuses["banned"] != 1 || got.Statuses["active"] != 1 || got.Quota != 5 {
 		t.Fatalf("dashboard counted pending records as pool accounts: %+v", got)
 	}
 	if len(s.store.LoadAccounts()) != 3 || strings.Contains(rec.Body.String(), "private-password") {

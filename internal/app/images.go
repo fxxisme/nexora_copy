@@ -71,7 +71,7 @@ func (s *Server) storeImage(ctx context.Context, baseURL string, data []byte) (s
 	if err := s.updateImageIndex(rel, &entry); err != nil {
 		return storedImage{}, err
 	}
-	return storedImage{Rel: rel, URL: s.imageURL(baseURL, rel), Data: data}, nil
+	return storedImage{Rel: rel, URL: s.imageURLForEntry(baseURL, rel, entry), Data: data}, nil
 }
 func (s *Server) recordOwner(id *Identity, rel string) {
 	if id == nil {
@@ -308,7 +308,11 @@ func (s *Server) handleImageDelete(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		_, localErr := os.Stat(path)
-		entry := s.imageIndex()[rel]
+		entry, err := s.store.imageEntry(rel)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
 		if os.IsNotExist(localErr) && !entry.WebDAV && !entry.R2 {
 			continue
 		}

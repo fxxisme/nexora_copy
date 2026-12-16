@@ -52,9 +52,10 @@ func writePrivateJSON(path string, value any) error {
 	return os.Rename(tmp.Name(), path)
 }
 
-func (s *Store) updateAccountMFA(token, status, secret string) error {
+func (s *Store) updateObservedMFA(observed Account, status, secret string) error {
+	token := observed.AccessToken
 	found := false
-	err := s.UpdateAccounts(func(items []Account) []Account {
+	err := s.updateObservedAccount(observed, func(items []Account) []Account {
 		for i := range items {
 			if items[i].AccessToken == token {
 				found = true
@@ -64,8 +65,8 @@ func (s *Store) updateAccountMFA(token, status, secret string) error {
 					break
 				}
 				items[i].MFAStatus = status
-				if (status == "failed" || status == "pending") && items[i].Status == "正常" && !items[i].RegistrationCompleted {
-					items[i].Status = "异常"
+				if (status == "failed" || status == "pending") && items[i].Status == AccountActive && !items[i].RegistrationCompleted {
+					items[i].Status = AccountAbnormal
 				}
 				if secret != "" {
 					items[i].MFASecret = &secret
@@ -145,15 +146,19 @@ func (s *Server) handleAccountMFACode(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	for _, account := range s.store.LoadAccounts() {
-		if accountEmailKey(account.Email) != email {
-			continue
+	if account := s.accountByEmail(email); account != nil {
+		secret := strings.TrimSpace(ptrString(account.MFASecret))
+		if account.MFAStatus == "pending" && secret == "" {
+			checkpoint, err := s.store.loadRegisterMFAEnrollment(email)
+			if err == nil && normalizeAccountEmail(checkpoint.Email) == email {
+				secret = strings.TrimSpace(checkpoint.Secret)
+			}
 		}
-		if account.MFAStatus != "enabled" || account.MFASecret == nil {
-			writeErr(w, http.StatusConflict, "2FA is not enabled")
+		if (account.MFAStatus != "enabled" && account.MFAStatus != "pending") || secret == "" {
+			writeErr(w, http.StatusConflict, "no available 2FA code")
 			return
 		}
-		code, now, err := freshRegisterTOTP(r.Context(), *account.MFASecret)
+		code, now, err := freshRegisterTOTP(r.Context(), secret)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "invalid stored 2FA secret")
 			return
@@ -176,13 +181,7 @@ func (s *Server) handleAccountMFASetup(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var account *Account
-	for _, item := range s.store.LoadAccounts() {
-		if accountEmailKey(item.Email) == email {
-			account = &item
-			break
-		}
-	}
+	account := s.accountByEmail(email)
 	if account == nil {
 		writeErr(w, http.StatusNotFound, "account not found")
 		return
@@ -335,9 +334,9 @@ func isTransientRegisterNetworkError(err error) bool {
 	return false
 }
 
-func (s *registerService) enableRegisterMFA(ctx context.Context, session *registerSession, token, deviceID string) error {
-	return s.enableRegisterMFAWithRequest(ctx, token, func(path string, body map[string]string) (map[string]any, error) {
-		return session.registerMFARequest(ctx, http.MethodPost, path, token, deviceID, body)
+func (s *registerService) enableRegisterMFA(ctx context.Context, session *registerSession, observed Account, deviceID string) error {
+	return s.enableRegisterMFAWithRequest(ctx, observed, func(path string, body map[string]string) (map[string]any, error) {
+		return session.registerMFARequest(ctx, http.MethodPost, path, observed.AccessToken, deviceID, body)
 	})
 }
 
@@ -374,8 +373,8 @@ func (s *registerService) nextRegisterMFAProxy(proxyRef string, current proxyRou
 	return proxyRoute{}, nil
 }
 
-func (s *registerService) enableRegisterMFAWithFailover(ctx context.Context, session *registerSession, token, deviceID string) error {
-	_, err := s.enableRegisterMFAWithFailoverMode(ctx, session, token, deviceID, true)
+func (s *registerService) enableRegisterMFAWithFailover(ctx context.Context, session *registerSession, observed Account, deviceID string) error {
+	_, err := s.enableRegisterMFAWithFailoverMode(ctx, session, observed, deviceID, true)
 	return err
 }
 
@@ -383,10 +382,11 @@ func (s *registerService) enableRegisterMFAWithFailover(ctx context.Context, ses
 // that has not entered the account pool yet. The returned secret is persisted
 // together with the completed account by the caller.
 func (s *registerService) enableRegisterMFAWithFailoverUnpersisted(ctx context.Context, session *registerSession, token, deviceID string) (string, error) {
-	return s.enableRegisterMFAWithFailoverMode(ctx, session, token, deviceID, false)
+	return s.enableRegisterMFAWithFailoverMode(ctx, session, Account{AccessToken: token}, deviceID, false)
 }
 
-func (s *registerService) enableRegisterMFAWithFailoverMode(ctx context.Context, session *registerSession, token, deviceID string, persist bool) (string, error) {
+func (s *registerService) enableRegisterMFAWithFailoverMode(ctx context.Context, session *registerSession, observed Account, deviceID string, persist bool) (string, error) {
+	token := observed.AccessToken
 	s.bindRegisterNetworkRetry(session)
 	current := session
 	route := session.proxyRoute
@@ -397,11 +397,13 @@ func (s *registerService) enableRegisterMFAWithFailoverMode(ctx context.Context,
 	attempted := map[string]bool{route.URL: true}
 	var enrolledSecret string
 	if persist {
-		for _, account := range s.server.store.LoadAccounts() {
-			if account.AccessToken == token {
-				enrolledSecret = ptrString(account.MFASecret)
-				break
-			}
+		if account, ok, err := s.server.store.resolveAccount(observed); err != nil {
+			return "", err
+		} else if ok && account.AccessToken == token {
+			observed = account
+			enrolledSecret = ptrString(account.MFASecret)
+		} else if ok {
+			return "", errImportChanged
 		}
 	}
 	defer func() {
@@ -473,30 +475,33 @@ func (s *registerService) enableRegisterMFAWithFailoverMode(ctx context.Context,
 			}
 		}
 	}
-	return s.enableRegisterMFAWithRequestResult(ctx, token, request, persist)
+	return s.enableRegisterMFAWithRequestResult(ctx, observed, request, persist)
 }
 
-func (s *registerService) enableRegisterMFAWithRequest(ctx context.Context, token string, request func(string, map[string]string) (map[string]any, error)) (resultErr error) {
-	_, resultErr = s.enableRegisterMFAWithRequestResult(ctx, token, request, true)
+func (s *registerService) enableRegisterMFAWithRequest(ctx context.Context, observed Account, request func(string, map[string]string) (map[string]any, error)) (resultErr error) {
+	_, resultErr = s.enableRegisterMFAWithRequestResult(ctx, observed, request, true)
 	return resultErr
 }
 
-func (s *registerService) enableRegisterMFAWithRequestResult(ctx context.Context, token string, request func(string, map[string]string) (map[string]any, error), persist bool) (secret string, resultErr error) {
+func (s *registerService) enableRegisterMFAWithRequestResult(ctx context.Context, observed Account, request func(string, map[string]string) (map[string]any, error), persist bool) (secret string, resultErr error) {
+	token := observed.AccessToken
 	store := s.server.store
 	email, savedSecret := "", ""
 	if persist {
-		found := false
-		for _, account := range store.LoadAccounts() {
+		account, found, err := store.resolveAccount(observed)
+		if err != nil {
+			return "", err
+		}
+		if found {
 			if account.AccessToken != token {
-				continue
+				return "", errImportChanged
 			}
-			found = true
+			observed = account
 			email = ptrString(account.Email)
 			savedSecret = ptrString(account.MFASecret)
 			if account.MFAStatus == "enabled" && strings.TrimSpace(ptrString(account.MFASecret)) != "" {
 				return ptrString(account.MFASecret), nil
 			}
-			break
 		}
 		if !found {
 			return "", errors.New("save 2FA: account not found; token must be saved before enrollment")
@@ -507,11 +512,11 @@ func (s *registerService) enableRegisterMFAWithRequestResult(ctx context.Context
 		// the token stopped working for /me or ordinary account requests.
 		var rejected *registerMFAHTTPError
 		settingsOnly := errors.As(resultErr, &rejected) && rejected.Status == http.StatusUnauthorized && rejected.Code == ""
-		if persist && !settingsOnly && (isInvalidTokenErrorText(resultErr) || isAccountDeactivatedError(resultErr)) {
-			_ = s.server.recordReLoginFailure(token, resultErr)
+		if persist && !settingsOnly && (isInvalidTokenErrorText(resultErr) || isAccountDeactivatedError(resultErr) || isIdentityVerificationError(resultErr)) {
+			_ = s.server.recordObservedFailure(observed, resultErr)
 		}
 	}()
-	setStatus := func(status, secret string) error { return store.updateAccountMFA(token, status, secret) }
+	setStatus := func(status, secret string) error { return store.updateObservedMFA(observed, status, secret) }
 	if !persist {
 		setStatus = func(string, string) error { return nil }
 	}
@@ -560,6 +565,7 @@ func (s *registerService) enableRegisterMFAWithRequestResult(ctx context.Context
 		return "", fmt.Errorf("save pending 2FA: %w", err)
 	}
 	if persist {
+		reportAccountRepairProgress(ctx, "2FA 设置密钥已保存到号池，激活待确认")
 		if err := s.savePendingMFA(email, "pending", secret); err != nil {
 			return "", fmt.Errorf("save pending 2FA checkpoint: %w", err)
 		}
@@ -572,21 +578,26 @@ func (s *registerService) enableRegisterMFAWithRequestResult(ctx context.Context
 		"code": code, "factor_type": "totp", "session_id": sessionID,
 	})
 	if err != nil {
+		reportAccountRepairProgress(ctx, "2FA 激活结果待确认")
 		return "", fmt.Errorf("activate: %w", err)
 	}
 	if activation["success"] != true {
+		reportAccountRepairProgress(ctx, "2FA 激活未成功")
 		return "", errors.New("activate returned success=false")
 	}
+	reportAccountRepairProgress(ctx, "2FA 激活成功")
 	if !persist {
 		return secret, nil
 	}
 	found := false
-	if err := store.UpdateAccounts(func(items []Account) []Account {
+	if err := store.updateObservedAccount(observed, func(items []Account) []Account {
 		for i := range items {
 			if items[i].AccessToken == token {
 				items[i].MFAStatus = "enabled"
 				items[i].MFASecret = &secret
-				items[i].Status = "正常"
+				if items[i].StatusReason == observed.StatusReason {
+					items[i].finishAuthorization()
+				}
 				found = true
 				break
 			}

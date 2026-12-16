@@ -23,12 +23,20 @@ type pendingRegisterAccount struct {
 	RecoveryHint   string `json:"recovery_hint"`
 }
 
+const (
+	pendingRegistration = "pending"
+	bannedRegistration  = string(AccountBanned)
+)
+
 func pendingRegisterStatus(state string) string {
-	current, _, _ := strings.Cut(state, "；此前 Platform 接续失败:")
-	if strings.Contains(current, "/verify-your-identity") || strings.Contains(current, "account_deactivated") {
-		return "封号"
+	if legacyAccountReason(state) == reasonDeactivated {
+		return bannedRegistration
 	}
-	return "待接续"
+	return pendingRegistration
+}
+
+func (p pendingRegisterAccount) repairable() bool {
+	return p.Status != bannedRegistration && p.RecoveryStatus != "identity_verification"
 }
 
 // Older records only have an error string. Use the final attempt's evidence,
@@ -36,14 +44,11 @@ func pendingRegisterStatus(state string) string {
 // rejection alone does not describe the result of Web continuation.
 func pendingRegisterRecoveryInfo(state string) (string, string) {
 	current, _, _ := strings.Cut(state, "；此前 Platform 接续失败:")
-	if strings.Contains(current, "account_deactivated") {
+	switch legacyAccountReason(current) {
+	case reasonDeactivated:
 		return "account_deactivated", "上游明确返回账号已停用，已标记为封号并停止自动修复。"
-	}
-	if strings.Contains(current, "/verify-your-identity") {
-		if strings.Contains(current, "ChatGPT Web") {
-			return "identity_verification", "ChatGPT Web 页面要求身份验证，请在官方页面完成后重新检查。"
-		}
-		return "pending", "此前授权返回身份验证步骤，尚未确认 Web 页面是否有同样要求；保留待修复记录，可重新检查。"
+	case reasonIdentity:
+		return "identity_verification", "身份验证未完成，请在官方页面完成验证。已暂停自动修复。"
 	}
 	if strings.Contains(current, "ChatGPT Web") && strings.Contains(current, "registration_disallowed") {
 		return "registration_disallowed", "上游拒绝创建账号，请先在官方页面确认原因；处理后可重新检查。"
@@ -55,7 +60,32 @@ func pendingRegisterRecoveryInfo(state string) (string, string) {
 }
 
 func (s *Server) pendingRegisterAccounts() []pendingRegisterAccount {
-	return s.pendingRegisterAccountsFrom(s.store.LoadAccounts())
+	states := s.registerRecoveryStates()
+	emails := make([]string, 0, len(states))
+	for email := range states {
+		emails = append(emails, email)
+	}
+	if len(emails) == 0 {
+		return []pendingRegisterAccount{}
+	}
+	filter, data := s.store.accountEmailFilter(emails)
+	rows, err := s.store.db.Query("SELECT email FROM app_account_records"+filter, data)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var items []Account
+	for rows.Next() {
+		var a Account
+		if rows.Scan(&a.Email) != nil {
+			return nil
+		}
+		items = append(items, a)
+	}
+	if rows.Err() != nil {
+		return nil
+	}
+	return s.pendingRegisterAccountsFrom(items)
 }
 
 // Registration writes a recovery checkpoint before the account has finished
@@ -100,16 +130,28 @@ func (s *Server) pendingRepairCount() int {
 	if s == nil || s.store == nil || s.register == nil {
 		return 0
 	}
-	accounts := s.store.LoadAccounts()
+	rows, err := s.store.db.Query(`SELECT email,registration_completed FROM app_account_records WHERE status IN ('active','abnormal') AND status_reason<>`+s.store.bind(1)+` AND
+	 (COALESCE(TRIM(password),'')='' OR password_status<>'confirmed' OR mfa_status<>'enabled' OR COALESCE(TRIM(mfa_secret),'')='')`, reasonIdentity)
+	if err != nil {
+		return 0
+	}
 	count := 0
-	for _, account := range accounts {
-		if (account.Status == "正常" || account.Status == "异常") && s.incompleteRegisterRecovery(account) &&
+	var candidates []Account
+	for rows.Next() {
+		var account Account
+		if rows.Scan(&account.Email, &account.RegistrationCompleted) == nil {
+			candidates = append(candidates, account)
+		}
+	}
+	rows.Close()
+	for _, account := range candidates {
+		if (account.RegistrationCompleted || s.hasRegisterRecovery(account)) &&
 			!s.register.registrationActive(ptrString(account.Email)) {
 			count++
 		}
 	}
-	for _, item := range s.pendingRegisterAccountsFrom(accounts) {
-		if item.Status != "封号" {
+	for _, item := range s.pendingRegisterAccounts() {
+		if item.repairable() {
 			count++
 		}
 	}
@@ -167,11 +209,7 @@ func (s *Server) selectPendingRegisterEmails(emails []string, retryBlocked ...bo
 	}
 	out := []string{}
 	for _, pending := range s.pendingRegisterAccounts() {
-		// Identity verification is a terminal account result. Keep the mailbox
-		// and candidate password for audit/manual handling, but never submit it
-		// to the automatic repair coordinator again. Keep the variadic argument
-		// for API/test compatibility with older callers.
-		if pending.Status != "封号" && want[strings.ToLower(pending.Email)] {
+		if pending.repairable() && want[strings.ToLower(pending.Email)] {
 			out = append(out, pending.Email)
 		}
 	}
@@ -217,26 +255,30 @@ func registerCredentialsComplete(account Account) bool {
 }
 
 type registerRecoveryState struct {
-	blocked bool
+	blocked  bool
+	identity bool
 }
 
 // Snapshot before entering Store.UpdateAccounts: register saves acquire the
 // service mutex before the store mutex, so never reverse that order in a callback.
 func (s *Server) registerRecoveryStates() map[string]registerRecoveryState {
-	emails := map[string]registerRecoveryState{}
 	if s.register == nil {
-		return emails
+		return nil
 	}
+	return registerRecoveryStatesFrom(s.register.snapshot())
+}
+
+func registerRecoveryStatesFrom(cfg RegisterConfig) map[string]registerRecoveryState {
+	emails := map[string]registerRecoveryState{}
 	add := func(email, step string) {
 		key := normalizeAccountEmail(email)
 		state := emails[key]
 		failure := errors.New(step)
-		state.blocked = state.blocked || isInvalidTokenErrorText(failure) ||
-			isAccountDeactivatedError(failure) || isIdentityVerificationError(failure) ||
-			pendingRegisterStatus(step) == "封号"
+		reason := accountErrorReason(failure)
+		state.blocked = state.blocked || reason == reasonAuth || reason == reasonDeactivated || reason == reasonIdentity
+		state.identity = state.identity || reason == reasonIdentity
 		emails[key] = state
 	}
-	cfg := s.register.snapshot()
 	for _, p := range cfg.PendingPasswords {
 		add(p.Email, p.State)
 	}
@@ -250,14 +292,16 @@ func (s *Server) registerRecoveryStates() map[string]registerRecoveryState {
 func markRegisteredRecoveryAccounts(accounts []Account, recovery map[string]registerRecoveryState) []Account {
 	for i := range accounts {
 		state, recovering := recovery[accountEmailKey(accounts[i].Email)]
-		if !recovering || strings.TrimSpace(accounts[i].AccessToken) == "" || accounts[i].RegistrationCompleted {
+		if !recovering || accounts[i].ImportPendingStatus != "" || strings.TrimSpace(accounts[i].AccessToken) == "" || accounts[i].RegistrationCompleted {
 			continue
 		}
 		// Upgrade legacy token-bearing checkpoints once. Credentials are
 		// optional for serving; subsequent token failures must stay abnormal.
 		accounts[i].RegistrationCompleted = true
-		if accounts[i].Status == "异常" && !state.blocked && !registerCredentialsComplete(accounts[i]) {
-			accounts[i].Status = "正常"
+		if state.identity && !accounts[i].Status.protected() {
+			accounts[i].Status, accounts[i].StatusReason = AccountAbnormal, reasonIdentity
+		} else if accounts[i].Status == AccountAbnormal && accounts[i].StatusReason == "" && !state.blocked && !registerCredentialsComplete(accounts[i]) {
+			accounts[i].Status = AccountActive
 		}
 	}
 	return accounts
@@ -268,8 +312,82 @@ func (s *Server) reconcileRegisterRecoveryAccounts() error {
 	if len(recovery) == 0 {
 		return nil
 	}
-	return s.store.UpdateAccounts(func(accounts []Account) []Account {
-		return markRegisteredRecoveryAccounts(accounts, recovery)
+	snapshot := s.register.snapshot()
+	passwords := make(map[string]registerPendingPassword)
+	for _, item := range snapshot.PendingPasswords {
+		passwords[normalizeAccountEmail(item.Email)] = item
+	}
+	pending := s.pendingRegisterAccountsFrom(nil)
+	scope := make([]Account, 0, len(recovery))
+	for email := range recovery {
+		scope = append(scope, Account{Email: &email})
+	}
+	return s.store.updateIdentities(scope, func(accounts []Account) []Account {
+		accounts = markRegisteredRecoveryAccounts(accounts, recovery)
+		existing := make(map[string]bool, len(accounts))
+		for _, a := range accounts {
+			existing[accountEmailKey(a.Email)] = true
+		}
+		for _, item := range pending {
+			email := normalizeAccountEmail(item.Email)
+			if item.Status != bannedRegistration || existing[email] || !validAccountEmail(email) {
+				continue
+			}
+			a := Account{Email: &email, Status: AccountBanned, StatusReason: reasonDeactivated, ImageQuotaUnknown: true}
+			if p, ok := passwords[email]; ok {
+				if p.Password != "" {
+					a.Password = &p.Password
+					a.PasswordStatus = p.PasswordStatus
+				}
+				if p.MFASecret != "" {
+					a.MFASecret = &p.MFASecret
+					a.MFAStatus = p.MFAStatus
+				}
+			}
+			accounts = append(accounts, a)
+			existing[email] = true
+		}
+		return accounts
+	})
+}
+
+// Archive the final result before releasing the per-email repair lock. This
+// also handles a token that was persisted partway through the attempt.
+func (s *Server) archiveBannedRegistration(email string) error {
+	email = normalizeAccountEmail(email)
+	if !validAccountEmail(email) {
+		return errors.New("封号归档缺少有效邮箱")
+	}
+	archived := Account{Email: &email, Status: AccountBanned, StatusReason: reasonDeactivated, ImageQuotaUnknown: true}
+	for _, p := range s.register.snapshot().PendingPasswords {
+		if normalizeAccountEmail(p.Email) != email {
+			continue
+		}
+		if p.Password != "" {
+			archived.Password = &p.Password
+			archived.PasswordStatus = p.PasswordStatus
+		}
+		if p.MFASecret != "" {
+			archived.MFASecret = &p.MFASecret
+			archived.MFAStatus = p.MFAStatus
+		}
+		break
+	}
+	return s.store.updateIdentities([]Account{archived}, func(accounts []Account) []Account {
+		found := false
+		for i := range accounts {
+			if accountEmailKey(accounts[i].Email) == email {
+				if !accounts[i].Status.protected() {
+					accounts[i].Status, accounts[i].StatusReason = AccountBanned, reasonDeactivated
+					accounts[i].Quota = 0
+				}
+				found = true
+			}
+		}
+		if !found {
+			accounts = append(accounts, archived)
+		}
+		return accounts
 	})
 }
 
@@ -288,16 +406,16 @@ func (s *Server) repairPendingRegistration(ctx context.Context, email string, ta
 	if cfg.Enabled && cfg.Stats.JobKind != "repair_abnormal" {
 		return errors.New("请先停止注册任务，再修复待接续账号")
 	}
-	for _, a := range s.store.LoadAccounts() {
-		if strings.EqualFold(strings.TrimSpace(ptrString(a.Email)), email) {
-			if a.Status == "正常" && a.MFAStatus == "enabled" && a.PasswordStatus == "confirmed" && ptrString(a.Password) != "" {
-				return nil
-			}
-			if a.Status == "异常" || (a.Status == "正常" && s.incompleteRegisterRecovery(a)) {
-				return s.repairAbnormalAccountLocked(ctx, a)
-			}
-			return errors.New("该邮箱已进入号池且状态已变化，请刷新列表")
+	if a, ok, err := s.store.AccountByEmail(email); err != nil {
+		return err
+	} else if ok {
+		if a.Status == AccountActive && a.MFAStatus == "enabled" && a.PasswordStatus == "confirmed" && ptrString(a.Password) != "" {
+			return nil
 		}
+		if a.Status == AccountAbnormal || (a.Status == AccountActive && s.incompleteRegisterRecovery(a)) {
+			return s.repairAbnormalAccountLocked(ctx, a)
+		}
+		return errors.New("该邮箱已进入号池且状态已变化，请刷新列表")
 	}
 	// A queued task may start after the user removed this email.
 	present := false
@@ -308,6 +426,9 @@ func (s *Server) repairPendingRegistration(ctx context.Context, email string, ta
 	}
 	for _, item := range cfg.RecoveryEmails {
 		if normalizeAccountEmail(item.Email) == normalizeAccountEmail(email) {
+			if reason := legacyAccountReason(item.Step); reason == reasonDeactivated || reason == reasonIdentity {
+				return errors.New(reason.label() + "，已暂停自动修复")
+			}
 			present = true
 		}
 	}
@@ -425,20 +546,23 @@ func (s *Server) repairAbnormalAccountLocked(ctx context.Context, account Accoun
 		return errors.New("账号缺少登录令牌，请从注册待修复区域接续")
 	}
 	// A second repair request can have waited while the first rotated the token.
-	found := false
-	for _, current := range s.store.LoadAccounts() {
-		if accountOperationKey(ptrString(current.Email), current.AccessToken) == accountOperationKey(ptrString(account.Email), account.AccessToken) {
-			incomplete := s.incompleteRegisterRecovery(current)
-			if current.Status == "正常" && current.MFAStatus != "pending" && current.MFAStatus != "failed" && !incomplete {
-				return nil
-			}
-			if current.Status != "异常" && !(current.Status == "正常" && incomplete) {
-				return errors.New("账号状态已变化，请刷新列表")
-			}
-			account = current
-			found = true
-			break
+	latest, found, err := s.store.resolveAccount(account)
+	if err != nil {
+		return err
+	}
+	if found {
+		current := latest
+		if current.StatusReason == reasonIdentity {
+			return errors.New("身份验证未完成，已暂停自动修复")
 		}
+		incomplete := s.incompleteRegisterRecovery(current)
+		if current.Status == AccountActive && current.MFAStatus != "pending" && current.MFAStatus != "failed" && !incomplete {
+			return nil
+		}
+		if current.Status != AccountAbnormal && !(current.Status == AccountActive && incomplete) {
+			return errors.New("账号状态已变化，请刷新列表")
+		}
+		account = current
 	}
 	if !found {
 		return errors.New("账号已删除或令牌已变化")
@@ -452,9 +576,9 @@ func (s *Server) repairAbnormalAccountLocked(ctx context.Context, account Accoun
 			candidate = randomPassword()
 		}
 		updated := false
-		if err := s.store.UpdateAccounts(func(items []Account) []Account {
+		if err := s.store.updateObservedAccount(account, func(items []Account) []Account {
 			for i := range items {
-				if items[i].AccessToken != account.AccessToken || ptrString(items[i].Password) != ptrString(account.Password) {
+				if items[i].repairWriteBlocked() || !sameAccountSession(items[i], account) || ptrString(items[i].Password) != ptrString(account.Password) {
 					continue
 				}
 				if ptrString(items[i].Password) == "" {
@@ -462,7 +586,7 @@ func (s *Server) repairAbnormalAccountLocked(ctx context.Context, account Accoun
 					items[i].PasswordStatus = "unverified"
 				}
 				if !items[i].RegistrationCompleted {
-					items[i].Status = "异常"
+					items[i].Status = AccountAbnormal
 				}
 				if items[i].MFAStatus != "enabled" {
 					items[i].MFAStatus = "pending"
@@ -484,7 +608,7 @@ func (s *Server) repairAbnormalAccountLocked(ctx context.Context, account Accoun
 		valid, err := s.validateRecoverySession(ctx, account)
 		if err != nil {
 			if isAccountDeactivatedError(err) || isIdentityVerificationError(err) {
-				_ = s.recordReLoginFailure(account.AccessToken, err)
+				_ = s.recordObservedFailure(account, err)
 			}
 			return err
 		}
@@ -493,7 +617,7 @@ func (s *Server) repairAbnormalAccountLocked(ctx context.Context, account Accoun
 			return s.completeRecoveredAccount(ctx, account)
 		}
 	}
-	repaired, skipped, errs, skippedItems := s.reLoginAccounts(ctx, []string{account.AccessToken})
+	repaired, skipped, errs, skippedItems := s.reLoginSelected(ctx, []Account{account})
 	var browserRecovered *Account
 	if repaired == 0 && !(needsMFA && skipped > 0 && len(errs) == 0) {
 		// The batch API serializes errors into strings; retain the cancellation
@@ -509,7 +633,7 @@ func (s *Server) repairAbnormalAccountLocked(ctx context.Context, account Accoun
 					browserRecovered = &recovered
 				} else {
 					if isAccountDeactivatedError(browserErr) || isIdentityVerificationError(browserErr) {
-						_ = s.recordReLoginFailure(account.AccessToken, browserErr)
+						_ = s.recordObservedFailure(account, browserErr)
 					}
 					return fmt.Errorf("浏览器回退失败: %w；直接授权失败: %s", browserErr, truncateText(message, 200))
 				}
@@ -528,11 +652,12 @@ func (s *Server) repairAbnormalAccountLocked(ctx context.Context, account Accoun
 	if browserRecovered != nil {
 		current = *browserRecovered
 	} else {
-		for _, item := range s.store.LoadAccounts() {
-			if item.AccessToken == account.AccessToken || (strings.EqualFold(ptrString(item.Email), ptrString(account.Email)) && ptrString(account.Email) != "" && item.SourceType == account.SourceType) {
-				current = item
-				break
-			}
+		item, found, loadErr := s.store.resolveAccount(account)
+		if loadErr != nil {
+			return loadErr
+		}
+		if found {
+			current = item
 		}
 	}
 	if current.AccessToken == "" {
@@ -611,10 +736,10 @@ func (s *Server) completeRecoveredAccount(ctx context.Context, current Account) 
 		if s.register == nil {
 			return errors.New("注册服务不可用，登录密码尚未确认")
 		}
-		if err := s.store.UpdateAccounts(func(items []Account) []Account {
+		if err := s.store.updateObservedAccount(current, func(items []Account) []Account {
 			for i := range items {
-				if items[i].AccessToken == current.AccessToken && !items[i].RegistrationCompleted {
-					items[i].Status = "异常"
+				if sameAccountSession(items[i], current) && !items[i].repairWriteBlocked() && !items[i].RegistrationCompleted {
+					items[i].Status = AccountAbnormal
 				}
 			}
 			return items
@@ -640,11 +765,11 @@ func (s *Server) completeRecoveredAccount(ctx context.Context, current Account) 
 		}
 	}
 	if !needsMFA {
-		current.Status = "正常"
+		current.Status = AccountActive
 		if err := s.persistReLoginAccount(current.AccessToken, current); err != nil {
 			return err
 		}
-		s.clearCompletedRegisterRecovery(s.store.LoadAccounts())
+		s.clearCompletedRegisterRecovery([]Account{current})
 		return nil
 	}
 	releaseMFA, err := s.accountMFALocks.acquire(ctx, accountOperationKey(ptrString(current.Email), current.AccessToken))
@@ -652,16 +777,16 @@ func (s *Server) completeRecoveredAccount(ctx context.Context, current Account) 
 		return err
 	}
 	defer releaseMFA()
-	for _, item := range s.store.LoadAccounts() {
-		if item.AccessToken == current.AccessToken && item.MFAStatus == "enabled" {
-			item.Status = "正常"
-			return s.persistReLoginAccount(item.AccessToken, item)
-		}
+	if item, ok, err := s.store.resolveAccount(current); err != nil {
+		return err
+	} else if ok && item.MFAStatus == "enabled" {
+		item.Status = AccountActive
+		return s.persistReLoginAccount(item.AccessToken, item)
 	}
-	if err := s.store.UpdateAccounts(func(items []Account) []Account {
+	if err := s.store.updateObservedAccount(current, func(items []Account) []Account {
 		for i := range items {
-			if items[i].AccessToken == current.AccessToken && !items[i].RegistrationCompleted {
-				items[i].Status = "异常"
+			if sameAccountSession(items[i], current) && !items[i].repairWriteBlocked() && !items[i].RegistrationCompleted {
+				items[i].Status = AccountAbnormal
 			}
 		}
 		return items
@@ -692,7 +817,9 @@ func (s *Server) completeRecoveredAccount(ctx context.Context, current Account) 
 	if err := s.register.completeRegisterMFA(ctx, session, current, uuid4()); err != nil {
 		return fmt.Errorf("2FA 未完成: %w", err)
 	}
-	s.clearCompletedRegisterRecovery(s.store.LoadAccounts())
+	if item, ok, _ := s.store.resolveAccount(current); ok {
+		s.clearCompletedRegisterRecovery([]Account{item})
+	}
 	return nil
 }
 
@@ -778,7 +905,7 @@ func (s *Server) reLoginAccountInBrowser(ctx context.Context, old Account) (Acco
 	}
 	next := old
 	next.AccessToken = at
-	next.Status = "异常"
+	next.Status = AccountAbnormal
 	next.SourceType = firstNonEmpty(next.SourceType, "web")
 	if rt := strings.TrimSpace(strAny(tokens["refresh_token"], "")); rt != "" {
 		next.RefreshToken = &rt
@@ -793,9 +920,10 @@ func (s *Server) reLoginAccountInBrowser(ctx context.Context, old Account) (Acco
 	if boolAny(tokens["password_confirmed"], false) {
 		next.PasswordStatus = "confirmed"
 	}
-	if err := s.store.UpdateAccounts(func(items []Account) []Account {
+	updated := false
+	if err := s.store.updateObservedAccount(old, func(items []Account) []Account {
 		for i := range items {
-			if items[i].AccessToken == old.AccessToken || (strings.EqualFold(ptrString(items[i].Email), email) && items[i].SourceType == old.SourceType) {
+			if sameAccountSession(items[i], old) && !items[i].repairWriteBlocked() && items[i].ImportPendingStatus == old.ImportPendingStatus {
 				items[i].AccessToken = next.AccessToken
 				items[i].RefreshToken = next.RefreshToken
 				items[i].IDToken = next.IDToken
@@ -803,12 +931,16 @@ func (s *Server) reLoginAccountInBrowser(ctx context.Context, old Account) (Acco
 				items[i].SourceType = next.SourceType
 				items[i].PasswordStatus = next.PasswordStatus
 				next = items[i]
+				updated = true
 				break
 			}
 		}
 		return items
 	}); err != nil {
 		return Account{}, err
+	}
+	if !updated {
+		return Account{}, errImportChanged
 	}
 	return next, nil
 }

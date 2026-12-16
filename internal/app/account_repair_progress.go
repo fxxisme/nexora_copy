@@ -15,13 +15,32 @@ func selectAbnormalAccounts(accounts []Account, emails []string) []Account {
 	}
 	selected := make([]Account, 0, len(want))
 	for _, account := range accounts {
-		credentialPending := account.RegistrationCompleted && !registerCredentialsComplete(account) && account.Status == "正常"
-		if (account.Status == "异常" || credentialPending) && want[accountEmailKey(account.Email)] {
+		credentialPending := account.RegistrationCompleted && !registerCredentialsComplete(account) && account.Status == AccountActive
+		if (account.Status == AccountAbnormal || credentialPending) && account.StatusReason != reasonIdentity && want[accountEmailKey(account.Email)] {
 			selected = append(selected, account)
 			delete(want, accountEmailKey(account.Email))
 		}
 	}
 	return selected
+}
+
+func (s *Server) accountRepairRunning() bool {
+	if s.register != nil {
+		s.register.mu.RLock()
+		running := s.register.cfg.Stats.JobKind == "repair_abnormal" && (s.register.cfg.Enabled || s.register.cfg.Stats.Running > 0)
+		s.register.mu.RUnlock()
+		if running {
+			return true
+		}
+	}
+	s.accountRepairJobs.mu.Lock()
+	defer s.accountRepairJobs.mu.Unlock()
+	for _, job := range s.accountRepairJobs.items {
+		if !job.Done {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) handleAccountsRepairStart(w http.ResponseWriter, r *http.Request) {
@@ -36,10 +55,13 @@ func (s *Server) handleAccountsRepairStart(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
-	selected := selectAbnormalAccounts(s.store.LoadAccounts(), selection.Emails)
-	// Registration and repair share one continuation flow. Every pending
-	// mailbox/password record is submitted so a blocked classification produces
-	// a visible repair failure instead of silently retaining the record.
+	items, loadErr := s.store.selectedAccounts(r.Context(), selection.Emails)
+	if loadErr != nil {
+		writeErr(w, 500, "读取账号失败")
+		return
+	}
+	selected := selectAbnormalAccounts(items, selection.Emails)
+	// Only include pending records eligible for automatic repair.
 	pending := s.selectPendingRegisterEmails(selection.Emails, true)
 	skipped := 0
 	if len(selected)+len(pending) == 0 {

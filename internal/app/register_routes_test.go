@@ -20,6 +20,7 @@ func TestRegisterRoutesAreAvailableToAdmin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer s.Shutdown(t.Context())
 	if s.register == nil || s.register.server != s {
 		t.Fatal("register service was not initialized")
 	}

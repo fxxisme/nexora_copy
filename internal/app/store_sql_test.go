@@ -1,8 +1,10 @@
 package app
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -15,7 +17,7 @@ import (
 
 func TestSQLiteStoreImportsLegacyOnce(t *testing.T) {
 	dir := t.TempDir()
-	legacy := `[{"access_token":"legacy-token","status":"正常"}]`
+	legacy := `[{"access_token":"legacy-token","status":"active"}]`
 	if err := os.WriteFile(filepath.Join(dir, "accounts.json"), []byte(legacy), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -114,7 +116,7 @@ func TestSQLiteStoreMigratesExistingCollectionDocuments(t *testing.T) {
 	if _, err := s.db.Exec("INSERT INTO app_documents (name, payload) VALUES (?, ?)", "auth_keys.json", `{"items":[{"id":"key-1","name":"Legacy"}]}`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.db.Exec("DELETE FROM app_migrations WHERE name = 'account_rows_v1'"); err != nil {
+	if _, err := s.db.Exec("DELETE FROM app_migrations WHERE name IN ('account_rows_v1','account_columns_v2')"); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Close(); err != nil {
@@ -156,7 +158,7 @@ func TestAccountRowMigrationRollsBackOnDuplicateKeys(t *testing.T) {
 	if _, err := s.db.Exec("INSERT INTO app_documents (name, payload) VALUES (?, ?)", "auth_keys.json", `{"items":[{"id":"same"},{"id":"same"}]}`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.db.Exec("DELETE FROM app_migrations WHERE name = 'account_rows_v1'"); err != nil {
+	if _, err := s.db.Exec("DELETE FROM app_migrations WHERE name IN ('account_rows_v1','account_columns_v2')"); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Close(); err != nil {
@@ -271,7 +273,51 @@ func TestResolveStoreConfigUsesDatabaseURL(t *testing.T) {
 	}
 }
 
-func TestPostgresStoreIntegration(t *testing.T) {
+func TestSQLiteAccountQuotaColumnUpgrade(t *testing.T) {
+	testAccountQuotaColumnUpgrade(t, "sqlite", "")
+}
+
+func testAccountQuotaColumnUpgrade(t *testing.T, backend, dsn string) {
+	t.Helper()
+	dir := t.TempDir()
+	open := func() *Store {
+		t.Helper()
+		s, err := openStore(dir, backend, dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	s := open()
+	if err := s.SaveAccounts([]Account{{AccessToken: "upgrade-fixture", Email: emailIdentityTestPtr("upgrade-fixture@example.com"), Quota: 4}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, column := range []string{"quota_confirmed_at", "last_confirmed_quota", "quota_unknown_checks"} {
+		if _, err := s.db.Exec("ALTER TABLE app_account_records DROP COLUMN " + column); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		s = open()
+		a, ok, err := s.AccountByEmail("upgrade-fixture@example.com")
+		if err != nil || !ok || a.Quota != 4 || a.QuotaConfirmedAt != "" || a.LastConfirmedQuota != nil || a.QuotaUnknownChecks != 0 {
+			t.Fatalf("invalid upgraded account: found=%v quota=%d err=%v", ok, a.Quota, err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestPostgresQuotaColumnUpgrade(t *testing.T) {
+	testAccountQuotaColumnUpgrade(t, "postgres", postgresTestSchema(t))
+}
+
+func postgresTestSchema(t *testing.T) string {
+	t.Helper()
 	dsn := os.Getenv("TEST_POSTGRES_URL")
 	if dsn == "" {
 		t.Skip("TEST_POSTGRES_URL is not set")
@@ -298,7 +344,11 @@ func TestPostgresStoreIntegration(t *testing.T) {
 	params := parsed.Query()
 	params.Set("search_path", schema)
 	parsed.RawQuery = params.Encode()
-	dsn = parsed.String()
+	return parsed.String()
+}
+
+func TestPostgresStoreIntegration(t *testing.T) {
+	dsn := postgresTestSchema(t)
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "accounts.json"), []byte(`[{"access_token":"postgres-legacy"}]`), 0600); err != nil {
 		t.Fatal(err)
@@ -374,4 +424,74 @@ func TestPostgresStoreIntegration(t *testing.T) {
 	if got := s.LoadAuthKeys(); len(got) != 1 || got[0].ChatTotalUsed != 20 {
 		t.Fatalf("reopened auth keys = %+v", got)
 	}
+	// Exercise row-level slots and unlimited task admission using both PostgreSQL pools.
+	if err := s.SaveAccounts([]Account{{AccessToken: "slot-account", Quota: 10}}); err != nil {
+		t.Fatal(err)
+	}
+	acquired := make(chan Account, 20)
+	slotErrors := make(chan error, 20)
+	for i := range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			client := s
+			if i%2 == 0 {
+				client = other
+			}
+			account, err := client.acquireImageAccount(context.Background(), false, "", nil, 3, time.Minute)
+			acquired <- account
+			slotErrors <- err
+		}()
+	}
+	wg.Wait()
+	close(acquired)
+	close(slotErrors)
+	success, busy := 0, 0
+	for err := range slotErrors {
+		if err == nil {
+			success++
+		} else if errors.Is(err, errImageSlotsBusy) {
+			busy++
+		} else {
+			t.Fatal(err)
+		}
+	}
+	if success != 3 || busy != 17 {
+		t.Fatalf("PostgreSQL slots=%d/%d", success, busy)
+	}
+	for a := range acquired {
+		if a.ID > 0 {
+			if err := other.releaseImageAccount(a); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	taskErrors := make(chan error, 20)
+	for i := range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			client := s
+			if i%2 == 0 {
+				client = other
+			}
+			_, _, err := client.insertImageTask(ImageTask{ID: fmt.Sprint(i), OwnerID: "task-owner", Status: "queued"})
+			taskErrors <- err
+		}()
+	}
+	wg.Wait()
+	close(taskErrors)
+	success = 0
+	for err := range taskErrors {
+		if err == nil {
+			success++
+
+		} else {
+			t.Fatal(err)
+		}
+	}
+	if success != 20 {
+		t.Fatalf("PostgreSQL admitted %d tasks, want all 20", success)
+	}
+
 }

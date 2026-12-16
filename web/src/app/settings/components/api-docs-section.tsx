@@ -141,6 +141,8 @@ const docs: ApiDoc[] = [
       ["data", "array", "编辑后的图片结果列表。"],
       ["data[].b64_json", "string", "base64 图片内容。"],
       ["data[].url", "string", "本地图片访问 URL。"],
+      ["error.message", "string", "下载失败时固定返回「参考图下载失败」（HTTP 400），不扣额度。可用 X-Request-Id 在调用日志中查看具体原因。"],
+      ["error.code", "string", "下载失败为 image_url_fetch_failed，链接校验失败为 invalid_image_url，其他输入解析错误为 invalid_image_input。"],
     ],
     example: (baseUrl, _serviceBaseUrl, key) => `curl ${baseUrl}/images/edits \\
   -H "Authorization: Bearer ${key}" \\

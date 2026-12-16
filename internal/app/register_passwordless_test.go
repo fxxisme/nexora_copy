@@ -146,14 +146,14 @@ func TestEmailOnlyRegistrationAndRepair(t *testing.T) {
 						t.Fatal("registered account or candidate password lost")
 					}
 					current := accounts[0]
-					if current.Status != "正常" || current.PasswordStatus != "confirmed" || current.MFAStatus != "enabled" || ptrString(current.MFASecret) == "" || s.register.hasRecoveryEmail(email) || s.register.pendingPasswordForEmail(email) != "" {
+					if current.Status != "active" || current.PasswordStatus != "confirmed" || current.MFAStatus != "enabled" || ptrString(current.MFASecret) == "" || s.register.hasRecoveryEmail(email) || s.register.pendingPasswordForEmail(email) != "" {
 						t.Fatal("signup must finish both password and MFA before becoming normal")
 					}
 				} else {
 					if len(accounts) != 1 || accounts[0].AccessToken == "" || !s.register.hasRecoveryEmail(email) || s.register.pendingPasswordForEmail(email) != password {
 						t.Fatal("optional credential failure lost a successful registration or its recovery state")
 					}
-					if !accounts[0].RegistrationCompleted || accounts[0].Status != "正常" {
+					if !accounts[0].RegistrationCompleted || accounts[0].Status != "active" {
 						t.Fatal("optional credentials failure incorrectly marked a registered account abnormal")
 					}
 					if failure == "password" && accounts[0].AccessToken != "initial-token" {

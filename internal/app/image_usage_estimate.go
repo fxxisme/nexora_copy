@@ -96,7 +96,7 @@ func estimateImageUsage(prompt, model, size, resolution string, inputs [][]byte,
 	if isCodexImageRequest(model, resolution) {
 		prompt = buildImagePrompt(prompt, size)
 	} else {
-		prompt = buildImagePromptWithOptions(prompt, size, resolution)
+		prompt = buildWebImagePrompt(prompt, resolution)
 	}
 	textTokens, textMethod := imagePromptTokens(prompt)
 	inputTokens := textTokens + imageInputTokens

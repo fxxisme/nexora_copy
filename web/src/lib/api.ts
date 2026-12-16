@@ -3,7 +3,10 @@ import webConfig from "@/constants/common-env";
 import { getStoredAuthKey } from "@/store/auth";
 
 export type AccountType = string;
-export type AccountStatus = "正常" | "限流" | "异常" | "封号" | "禁用";
+export type AccountStatus = "active" | "limited" | "abnormal" | "banned" | "disabled";
+export type AccountStatusReason =
+  | "account_deactivated" | "identity_verification" | "authorization_invalid"
+  | "invalid_client" | "image_quota_exhausted" | "rate_limited" | "model_unavailable";
 export type ImageModel =
   | "gpt-image-2"
   | "gpt-image-2.5"
@@ -100,6 +103,8 @@ export type AuthRole = "admin" | "user";
 export type AccountTier = "free" | "premium";
 
 export type Account = {
+  id?: number;
+  image_inflight?: number;
   access_token: string;
   group_id?: string;
   proxy?: string;
@@ -108,10 +113,13 @@ export type Account = {
   export_type?: string;
   is_signup_token?: boolean;
   status: AccountStatus;
+  status_reason?: AccountStatusReason;
   quota: number;
   initial_quota?: number;
   image_quota_baseline?: number | null;
   image_quota_unknown?: boolean;
+  quota_confirmed_at?: string;
+  last_confirmed_quota?: number;
   trial_state?: "eligible" | "discount" | "subscribed" | "not-eligible" | "unknown";
   trial_promo_id?: string;
   trial_promo_label?: string;
@@ -134,6 +142,12 @@ export type Account = {
   window_started_at?: string;
   window_reset_at?: string;
   last_used_at?: string | null;
+  last_refresh_at?: string;
+  last_refresh_error?: string;
+  last_success_at?: string;
+  consecutive_failures?: number;
+  last_error?: string;
+  last_error_at?: string;
   mailbox?: Record<string, unknown> | null;
   password?: string | null;
   password_status?: "confirmed" | "unverified";
@@ -141,6 +155,7 @@ export type Account = {
   refresh_token?: string | null;
   id_token?: string | null;
   created_at?: string | null;
+  updated_at?: string | null;
 };
 
 export type AccountImportRecord = Record<string, unknown> & {
@@ -150,12 +165,12 @@ export type AccountImportRecord = Record<string, unknown> & {
 
 export type PendingRegisterAccount = {
   email: string;
-  status: "待接续" | "封号";
+  status: "pending" | "banned";
   state: string;
   updated_at: string;
   password_saved: boolean;
   password_status?: "confirmed" | "unverified";
-  recovery_status?: "pending" | "identity_verification" | "registration_disallowed" | "mfa_secret_missing";
+  recovery_status?: "pending" | "account_deactivated" | "identity_verification" | "registration_disallowed" | "mfa_secret_missing";
   recovery_hint?: string;
 };
 
@@ -174,10 +189,13 @@ export type ModelListResponse = {
 };
 
 type AccountMutationResponse = {
+  progress_id?: string;
+  total?: number;
   items: Account[];
   pending_registrations?: PendingRegisterAccount[];
   added?: number;
   skipped?: number;
+  duplicates?: number;
   merged?: number;
   removed?: number;
   refreshed?: number;
@@ -192,6 +210,7 @@ type AccountRefreshResponse = {
 };
 
 export type AccountRefreshProgress = {
+  import?: { added: number; existing: number; duplicates: number; invalid: number; merged: number; error?: string };
   progress_id: string;
   total: number;
   processed: number;
@@ -219,10 +238,12 @@ export type SettingsConfig = {
     prompt?: string;
   };
   refresh_account_interval_minute?: number | string;
+  log_retention_days?: number | string;
   image_retention_days?: number | string;
   cleanup_protect_gallery?: boolean;
   cleanup_protect_user_images?: boolean;
   image_poll_timeout_secs?: number | string;
+  image_upload_timeout_secs?: number | string;
   image_poll_interval_secs?: number | string;
   image_poll_initial_wait_secs?: number | string;
   image_account_concurrency?: number | string;
@@ -358,7 +379,7 @@ export type DashboardRange = "24h" | "7d" | "30d";
 export type DashboardResponse = {
   accounts: {
     total: number;
-    statuses: Record<string, number>;
+    statuses: Record<AccountStatus, number>;
     remaining_quota: number;
     unknown_quota: number;
   };
@@ -381,7 +402,7 @@ export type ImageResponse = {
 
 export type ImageTask = {
   id: string;
-  status: "queued" | "running" | "success" | "partial_success" | "error" | "canceled";
+  status: "pending" | "queued" | "running" | "success" | "partial_success" | "error" | "canceled";
   terminal?: boolean;
   mode: "generate" | "edit";
   model?: ImageModel;
@@ -581,6 +602,47 @@ export async function fetchAccounts() {
   return httpRequest<AccountListResponse>("/api/accounts");
 }
 
+export type AccountHealthStats = {
+  total: number; remaining_quota: number; uncounted_quota: number;
+  available: number; in_use: number; free_slots: number; unknown: number;
+  refresh_failed: number; success: number; completed: number;
+};
+
+export function fetchAccountHealth() {
+  return httpRequest<AccountHealthStats>("/api/accounts/health");
+}
+
+export function fetchSelectedAccounts(emails: string[]) {
+  return httpRequest<{ items: Account[] }>("/api/accounts/selected", {
+    method: "POST", body: { emails },
+  });
+}
+
+export type AccountQuery = {
+  health?: string;
+  page: number; page_size: number; status: AccountStatus | "all"; type: string; group_id: string;
+  trial: string; q: string; from_ms?: number; until_ms?: number;
+};
+export type AccountPage = {
+  items: Account[]; page: number; page_size: number; total: number;
+  repair_running?: boolean;
+  groups: Record<string, number>; types: string[];
+  summary: Record<"total" | "active" | "limited" | "abnormal" | "banned" | "disabled" | "quota" | "pendingQuota" | "unlimited", number>;
+};
+export type AccountStats = Pick<AccountPage, "summary" | "groups" | "types">;
+export async function fetchAccountPage(body: AccountQuery, cached?: AccountStats): Promise<AccountPage> {
+  if (!cached) return httpRequest<AccountPage>("/api/accounts/query", { method: "POST", body: { ...body, compact: true } });
+  const page = await httpRequest<Omit<AccountPage, keyof AccountStats>>("/api/accounts/query", {
+    method: "POST", body: { ...body, compact: true, skip_stats: true },
+  });
+  return { ...cached, ...page };
+}
+export function fetchAccountEmails(filters?: AccountQuery) {
+  return httpRequest<{ emails: string[] }>("/api/accounts/query", {
+    method: "POST", body: { ...filters, emails_only: true, all_statuses: !filters },
+  });
+}
+
 export async function fetchModels() {
   return httpRequest<ModelListResponse>("/v1/models");
 }
@@ -592,18 +654,36 @@ export async function fetchAccountMFACode(email: string) {
   });
 }
 
+export function previewAccounts(tokens: string[], sourceType: string, accountRecords: AccountImportRecord[]) {
+  return httpRequest<{summary: NonNullable<AccountRefreshProgress["import"]>; unknown:number; errors:AccountRefreshProgress["errors"]}>("/api/accounts/import?preview=1", {
+    method:"POST", body:{tokens, source_type:sourceType, account_records:accountRecords}
+  });
+}
+
+export type ImportHistoryRow = AccountRefreshProgress & {started:number; updated:number};
+export function importHistory(page:number) {
+  return httpRequest<{items:ImportHistoryRow[]; more:boolean}>(`/api/accounts/import/history?page=${page}`);
+}
+export function importFailures(id:string,page:number) {
+  return httpRequest<{items:AccountRefreshProgress["errors"]; more:boolean}>(`/api/accounts/import/history?id=${encodeURIComponent(id)}&page=${page}`);
+}
+
 export async function createAccounts(tokens: string[], sourceType = "web", accountRecords: AccountImportRecord[] = []) {
-  return httpRequest<AccountMutationResponse>("/api/accounts/import", {
+  return httpRequest<AccountMutationResponse>("/api/accounts/import?compact=1&async=1", {
     method: "POST",
     body: { tokens, source_type: sourceType, account_records: accountRecords },
   });
 }
 
 export async function deleteAccounts(emails: string[]) {
-  return httpRequest<AccountMutationResponse>("/api/accounts", {
+  return httpRequest<AccountMutationResponse>("/api/accounts?compact=1", {
     method: "DELETE",
     body: { emails },
   });
+}
+
+export function deleteUnidentifiedAccount(id: number) {
+  return httpRequest<{ removed: number }>(`/api/accounts/unidentified/${id}`, { method: "DELETE" });
 }
 
 export async function refreshAccounts(emails: string[]) {
@@ -683,7 +763,7 @@ export async function updateAccount(
     mfa_secret?: string;
   },
 ) {
-  return httpRequest<AccountUpdateResponse>("/api/accounts/update", {
+  return httpRequest<AccountUpdateResponse>("/api/accounts/update?compact=1", {
     method: "POST",
     body: {
       email,
@@ -693,7 +773,7 @@ export async function updateAccount(
 }
 
 export async function updateAccountsGroup(emails: string[], groupID: string) {
-  return httpRequest<{ updated: number; items: Account[] }>("/api/accounts/update", {
+  return httpRequest<{ updated: number; items: Account[] }>("/api/accounts/update?compact=1", {
     method: "POST",
     body: { emails, group_id: groupID },
   });
@@ -720,8 +800,8 @@ export async function deleteAccountGroup(id: string) {
   return httpRequest<{ deleted_id: string }>(`/api/account-groups/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
-export async function updateAccountsStatus(emails: string[], status: "正常" | "禁用") {
-  return httpRequest<{ updated: number; items: Account[] }>("/api/accounts/update", {
+export async function updateAccountsStatus(emails: string[], status: "active" | "disabled") {
+  return httpRequest<{ updated: number; items: Account[] }>("/api/accounts/update?compact=1", {
     method: "POST",
     body: { emails, status },
   });
@@ -783,9 +863,12 @@ export async function createImageGenerationTask(
   size?: string,
   resolution?: string,
   quality?: string,
+  signal?: AbortSignal,
 ) {
   return httpRequest<ImageTask>("/api/image-tasks/generations", {
     method: "POST",
+    signal,
+    timeout: 30_000,
     body: {
       client_task_id: clientTaskId,
       prompt,
@@ -805,6 +888,7 @@ export async function createImageEditTask(
   size?: string,
   resolution?: string,
   quality?: string,
+  signal?: AbortSignal,
 ) {
   const formData = new FormData();
   const uploadFiles = Array.isArray(files) ? files : [files];
@@ -830,21 +914,27 @@ export async function createImageEditTask(
   return httpRequest<ImageTask>("/api/image-tasks/edits", {
     method: "POST",
     body: formData,
+    signal,
+    timeout: 120_000,
   });
 }
 
-export async function fetchImageTasks(ids: string[]) {
+export async function fetchImageTasks(ids: string[], signal?: AbortSignal) {
   const params = new URLSearchParams();
   if (ids.length > 0) {
     params.set("ids", ids.join(","));
   }
-  return httpRequest<ImageTaskListResponse>(`/api/image-tasks${params.toString() ? `?${params.toString()}` : ""}`);
+  return httpRequest<ImageTaskListResponse>(`/api/image-tasks${params.toString() ? `?${params.toString()}` : ""}`, {
+    signal,
+    timeout: 15_000,
+  });
 }
 
 export async function cancelImageTasks(ids: string[]) {
   return httpRequest<ImageTaskCancelResponse>("/api/image-tasks/cancel", {
     method: "POST",
     body: { ids },
+    timeout: 15_000,
   });
 }
 
@@ -986,12 +1076,28 @@ export async function deleteImageTag(tag: string) {
   });
 }
 
-export async function fetchSystemLogs(filters: { type?: string; start_date?: string; end_date?: string }) {
+export type SystemLogFilters = { type?: string; start_date?: string; end_date?: string; q?: string };
+
+export async function fetchSystemLogs(filters: SystemLogFilters & { page?: number; page_size?: number; cursor?: string; direction?: "prev" | "next" }) {
   const params = new URLSearchParams();
   if (filters.type) params.set("type", filters.type);
   if (filters.start_date) params.set("start_date", filters.start_date);
   if (filters.end_date) params.set("end_date", filters.end_date);
-  return httpRequest<{ items: SystemLog[] }>(`/api/logs${params.toString() ? `?${params.toString()}` : ""}`);
+  if (filters.q) params.set("q", filters.q);
+  if (filters.page) params.set("page", String(filters.page));
+  if (filters.page_size) params.set("page_size", String(filters.page_size));
+  if (filters.cursor) params.set("cursor", filters.cursor);
+  if (filters.direction) params.set("direction", filters.direction);
+  return httpRequest<{ items: SystemLog[]; total: number; page: number; page_size: number; first_seq?: string; last_seq?: string }>(`/api/logs${params.toString() ? `?${params.toString()}` : ""}`);
+}
+
+export async function fetchSystemLogIds(filters: SystemLogFilters) {
+  const params = new URLSearchParams({ ids_only: "true" });
+  if (filters.type) params.set("type", filters.type);
+  if (filters.start_date) params.set("start_date", filters.start_date);
+  if (filters.end_date) params.set("end_date", filters.end_date);
+  if (filters.q) params.set("q", filters.q);
+  return httpRequest<{ ids: string[] }>(`/api/logs?${params.toString()}`);
 }
 
 export async function deleteSystemLogs(ids: string[]) {
@@ -1005,8 +1111,8 @@ export async function fetchUserKeys() {
   return httpRequest<{ items: UserKey[] }>("/api/auth/users");
 }
 
-export async function fetchMyIdentity() {
-  return httpRequest<{ identity: AuthIdentity }>("/api/auth/me");
+export async function fetchMyIdentity(signal?: AbortSignal) {
+  return httpRequest<{ identity: AuthIdentity }>("/api/auth/me", { signal, timeout: 15_000 });
 }
 
 export type UserKeyCreatePayload = {
@@ -1122,8 +1228,16 @@ export async function resetRegister() {
   return httpRequest<{ register: RegisterConfig }>("/api/register/reset", { method: "POST" });
 }
 
+export const accountRepairStartedKey = "accounts.repairStartedAt";
+
 export async function startRegisterRepair() {
-  return httpRequest<{ register: RegisterConfig }>("/api/register/repair", { method: "POST" });
+  const data = await httpRequest<{ register: RegisterConfig }>("/api/register/repair", { method: "POST" });
+  try {
+    window.localStorage.setItem(accountRepairStartedKey, String(Date.now()));
+  } catch {
+    // Other tabs also check on focus when browser storage is unavailable.
+  }
+  return data;
 }
 
 // ── CPA (CLIProxyAPI) ──────────────────────────────────────────────

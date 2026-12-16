@@ -18,9 +18,9 @@ func TestAccountMFALoginRequiresAdminAndEligibleAccount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.store.Close()
+	defer s.Shutdown(t.Context())
 	secret, password, email := "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", "password", "test@example.com"
-	if err := s.store.SaveAccounts([]Account{{AccessToken: "token", Status: "正常", MFAStatus: "enabled", MFASecret: &secret, Password: &password, Email: &email}}); err != nil {
+	if err := s.store.SaveAccounts([]Account{{AccessToken: "token", Status: "active", MFAStatus: "enabled", MFASecret: &secret, Password: &password, Email: &email}}); err != nil {
 		t.Fatal(err)
 	}
 	request := func(email string, admin bool) int {

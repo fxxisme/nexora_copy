@@ -67,7 +67,7 @@ func (s *registerService) completeRegisterMFA(ctx context.Context, session *regi
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	err := s.enableRegisterMFAWithFailover(ctx, session, account.AccessToken, deviceID)
+	_, err := s.enableRegisterMFAWithFailoverMode(ctx, session, account, deviceID, true)
 	var rejected *registerMFAHTTPError
 	missingEnrollment := errors.Is(err, errRegisterMFAEnrollmentMissing)
 	if !missingEnrollment && !(errors.As(err, &rejected) && rejected.Path == "/enroll" && rejected.Status == http.StatusUnauthorized) {
@@ -111,7 +111,7 @@ func (s *registerService) completeRegisterMFA(ctx context.Context, session *regi
 	if next.MFAStatus == "enabled" && ptrString(next.MFASecret) != "" {
 		// Password login can prove that a prior uncertain activation succeeded.
 		updated := false
-		if err := s.server.store.UpdateAccounts(func(items []Account) []Account {
+		if err := s.server.store.updateObservedAccount(next, func(items []Account) []Account {
 			for i := range items {
 				if accountEmailKey(items[i].Email) == normalizeAccountEmail(ptrString(next.Email)) &&
 					items[i].AccessToken == next.AccessToken && ptrString(items[i].MFASecret) == ptrString(next.MFASecret) {
@@ -148,7 +148,7 @@ func (s *registerService) completeRegisterMFA(ctx context.Context, session *regi
 		reportAccountRepairProgress(ctx, "上游确认尚未启用 2FA，重新申请并保存完整激活会话")
 	}
 	reportAccountRepairProgress(ctx, "新的登录会话已保存，重试 2FA 初始化")
-	if err := s.enableRegisterMFAWithFailover(ctx, session, next.AccessToken, deviceID); err != nil {
+	if _, err := s.enableRegisterMFAWithFailoverMode(ctx, session, next, deviceID, true); err != nil {
 		return fmt.Errorf("重新授权后 2FA 仍未完成，保留账号与接续记录: %w", err)
 	}
 	return nil

@@ -69,7 +69,7 @@ func TestLiveAccountRecovery(t *testing.T) {
 			break
 		}
 	}
-	if account.Status != "异常" || account.AccessToken == "" {
+	if account.Status != "abnormal" || account.AccessToken == "" {
 		t.Fatal("select an existing abnormal account")
 	}
 	dir, err := os.MkdirTemp("", "nexora-account-recovery-")
@@ -166,7 +166,7 @@ func TestLiveAccountRecovery(t *testing.T) {
 		}
 		t.Fatal(message)
 	}
-	if len(result) != 1 || result[0].Status != "正常" {
+	if len(result) != 1 || result[0].Status != "active" {
 		t.Fatal("recovery did not finish")
 	}
 	t.Log("account recovery completed for", email)

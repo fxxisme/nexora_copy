@@ -125,6 +125,9 @@ func openStore(dir, backend, databaseURL string) (*Store, error) {
 		err = s.migrateAccountRows()
 	}
 	if err == nil {
+		err = s.migrateStructuredAccounts()
+	}
+	if err == nil {
 		err = s.migrateLogColumns()
 	}
 	if err == nil {
@@ -132,6 +135,12 @@ func openStore(dir, backend, databaseURL string) (*Store, error) {
 	}
 	if err == nil {
 		err = s.migrateImageTaskBase64()
+	}
+	if err == nil {
+		err = s.migrateImageTaskRows()
+	}
+	if err == nil {
+		err = s.migrateImageIndex()
 	}
 	if err != nil {
 		s.db.Close()
@@ -151,6 +160,10 @@ func (s *Store) bind(n int) string {
 
 func (s *Store) initSchema() error {
 	statements := []string{
+		`CREATE TABLE IF NOT EXISTS app_import_jobs (id TEXT PRIMARY KEY,started BIGINT NOT NULL,updated BIGINT NOT NULL,done BOOLEAN NOT NULL,payload TEXT NOT NULL)`,
+		`CREATE INDEX IF NOT EXISTS app_import_jobs_started ON app_import_jobs(started DESC,id)`,
+		`CREATE INDEX IF NOT EXISTS app_import_jobs_pending ON app_import_jobs(updated) WHERE done=FALSE`,
+		`CREATE TABLE IF NOT EXISTS app_import_failures (job_id TEXT NOT NULL REFERENCES app_import_jobs(id) ON DELETE CASCADE,position BIGINT NOT NULL,account TEXT NOT NULL,reason TEXT NOT NULL,PRIMARY KEY(job_id,position))`,
 		"CREATE TABLE IF NOT EXISTS app_documents (name TEXT PRIMARY KEY, payload TEXT NOT NULL)",
 		"CREATE TABLE IF NOT EXISTS app_migrations (name TEXT PRIMARY KEY)",
 		"CREATE TABLE IF NOT EXISTS app_accounts (token_hash TEXT PRIMARY KEY, ordinal BIGINT NOT NULL, payload TEXT NOT NULL)",
@@ -364,18 +377,6 @@ func writeJSONFile(path string, value any) error {
 	return os.Rename(tmp, path)
 }
 
-func (s *Store) LoadImageIndex() map[string]imageStorageEntry {
-	items := readJSONFile(s.path("image_index.json"), map[string]imageStorageEntry{})
-	if items == nil {
-		return map[string]imageStorageEntry{}
-	}
-	return items
-}
-
-func (s *Store) SaveImageIndex(items map[string]imageStorageEntry) error {
-	return writeJSONFile(s.path("image_index.json"), items)
-}
-
 func (s *Store) LoadAccounts() []Account {
 	items, err := loadAccountRows(s)
 	if err != nil {
@@ -384,23 +385,10 @@ func (s *Store) LoadAccounts() []Account {
 	}
 	out := make([]Account, 0, len(items))
 	for _, a := range items {
-		if a.AccessToken == "" {
+		if a.AccessToken == "" && !(a.Status == AccountBanned && validAccountEmail(ptrString(a.Email))) {
 			continue
 		}
-		a.IsSignupToken = isSignupAccessToken(a.AccessToken)
-		if a.Type == "" {
-			a.Type = "free"
-		}
-		if a.Status == "" {
-			a.Status = "正常"
-		}
-		if a.SourceType == "" {
-			a.SourceType = "web"
-		}
-		if a.InitialQuota < a.Quota {
-			a.InitialQuota = a.Quota
-		}
-		out = append(out, a)
+		out = append(out, normalizeStoredAccount(a))
 	}
 	return out
 }
@@ -451,13 +439,18 @@ func (s *Store) UpdateGallery(fn func([]GalleryItem) []GalleryItem) error {
 	return updateDocument(s, "gallery.json", []GalleryItem{}, fn)
 }
 func (s *Store) LoadTasks() []ImageTask {
-	return loadDocument(s, "image_tasks.json", []ImageTask{})
+	tasks, err := s.readImageTaskRows(s.db, "ORDER BY ordinal,owner_id,id")
+	if err != nil {
+		log.Printf("storage read image tasks: %v", err)
+		return []ImageTask{}
+	}
+	return tasks
 }
 func (s *Store) SaveTasks(items []ImageTask) error {
-	return s.SaveDocument("image_tasks.json", items)
+	return s.replaceImageTaskRows(func([]ImageTask) []ImageTask { return items })
 }
 func (s *Store) UpdateTasks(fn func([]ImageTask) []ImageTask) error {
-	return updateDocument(s, "image_tasks.json", []ImageTask{}, fn)
+	return s.replaceImageTaskRows(fn)
 }
 func (s *Store) LoadOwners() map[string]string {
 	return loadDocument(s, "image_owners.json", map[string]string{})

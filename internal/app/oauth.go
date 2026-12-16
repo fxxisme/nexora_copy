@@ -36,8 +36,10 @@ func terminalOAuthRefreshError(err error) bool {
 	return errors.As(err, &refreshErr) && refreshErr.Terminal
 }
 
-func (s *Server) refreshOAuthAccount(ctx context.Context, oldToken string) (Account, error) {
-	return s.refreshOAuthAccountAt(ctx, oldToken, codexOAuthTokenURL)
+func isOAuthClientRejection(err error) bool {
+	var refreshErr *oauthRefreshError
+	return errors.As(err, &refreshErr) && refreshErr.Code == "invalid_client" &&
+		(refreshErr.StatusCode == http.StatusBadRequest || refreshErr.StatusCode == http.StatusUnauthorized)
 }
 
 func accessTokenNeedsRefresh(token string) bool {
@@ -55,18 +57,17 @@ func accessTokenNeedsRefresh(token string) bool {
 	return json.Unmarshal(payload, &claims) == nil && claims.ExpiresAt > 0 && claims.ExpiresAt <= time.Now().Add(24*time.Hour).Unix()
 }
 
-func (s *Server) refreshOAuthAccountAt(ctx context.Context, oldToken, tokenURL string) (Account, error) {
-	accounts := s.store.LoadAccounts()
-	idx := -1
-	var account Account
-	for i, a := range accounts {
-		if a.AccessToken == oldToken {
-			idx = i
-			account = a
-			break
-		}
+func (s *Server) refreshObservedOAuth(ctx context.Context, observed Account, tokenURL string) (Account, error) {
+	return s.refreshObservedOAuthForJob(ctx, observed, tokenURL, "")
+}
+
+func (s *Server) refreshObservedOAuthForJob(ctx context.Context, observed Account, tokenURL, importID string) (Account, error) {
+	oldToken := observed.AccessToken
+	account, found, err := s.store.resolveAccount(observed)
+	if err != nil {
+		return Account{}, err
 	}
-	if idx < 0 || account.RefreshToken == nil || strings.TrimSpace(*account.RefreshToken) == "" {
+	if !found || account.AccessToken != oldToken || account.RefreshToken == nil || strings.TrimSpace(*account.RefreshToken) == "" {
 		return Account{}, fmt.Errorf("refresh_token not found")
 	}
 	client, err := s.newAccountLoginClient(ctx, account)
@@ -125,26 +126,14 @@ func (s *Server) refreshOAuthAccountAt(ctx context.Context, oldToken, tokenURL s
 	}
 	idToken := strings.TrimSpace(strAny(payload["id_token"], ""))
 	expiresIn := intAny(payload["expires_in"], 0)
-	updated := false
+	var updated *Account
 	credentialsChanged := false
-	if err := s.store.UpdateAccounts(func(current []Account) []Account {
-		oldIndex := -1
-		newIndex := -1
-		for i := range current {
-			if current[i].AccessToken == oldToken {
-				oldIndex = i
-			} else if current[i].AccessToken == newToken {
-				newIndex = i
-			}
-		}
-		if oldIndex < 0 {
-			return current
-		}
-		if ptrString(current[oldIndex].RefreshToken) != ptrString(account.RefreshToken) {
+	if err := s.store.updateAccountRecord("id", account.ID, func(current []Account) []Account {
+		if current[0].AccessToken != oldToken || ptrString(current[0].RefreshToken) != ptrString(account.RefreshToken) {
 			credentialsChanged = true
 			return current
 		}
-		account = current[oldIndex]
+		account = current[0]
 		account.AccessToken = newToken
 		account.RefreshToken = &refreshToken
 		if idToken != "" {
@@ -160,58 +149,17 @@ func (s *Server) refreshOAuthAccountAt(ctx context.Context, oldToken, tokenURL s
 				account.AccountID = &accountID
 			}
 		}
-		if newIndex >= 0 {
-			existing := current[newIndex]
-			merged := account
-			mergeAccount(&merged, existing)
-			merged.AccessToken = newToken
-			merged.IsSignupToken = account.IsSignupToken
-			merged.RefreshToken = &refreshToken
-			merged.ClientID = &clientID
-			if idToken != "" {
-				merged.IDToken = &idToken
-			}
-			merged.ExpiresAt = account.ExpiresAt
-			merged.Quota = existing.Quota
-			merged.ImageQuotaUnknown = existing.ImageQuotaUnknown
-			merged.Success = existing.Success
-			merged.Fail = existing.Fail
-			account = merged
-			current[newIndex] = account
-			current = append(current[:oldIndex], current[oldIndex+1:]...)
-		} else {
-			current[oldIndex] = account
-		}
-		updated = true
+		current[0] = account
+		updated = &current[0]
 		return current
-	}); err != nil {
+	}, importID); err != nil {
 		return Account{}, err
 	}
 	if credentialsChanged {
 		return Account{}, errors.New("account refresh credentials changed during OAuth exchange")
 	}
-	if !updated {
+	if updated == nil {
 		return Account{}, fmt.Errorf("account was removed during token refresh")
 	}
-	return account, nil
-}
-
-func (s *Server) refreshOAuthAccessToken(ctx context.Context, oldToken string) (string, error) {
-	account, err := s.refreshOAuthAccount(ctx, oldToken)
-	if err != nil {
-		return "", err
-	}
-	return account.AccessToken, nil
-}
-
-func (s *Server) upstreamClientForTokenWithRefresh(ctx context.Context, token string) (*UpstreamClient, error) {
-	client, err := s.newUpstreamClientForAccount(s.accountByToken(token))
-	if err == nil {
-		return client, nil
-	}
-	newToken, refreshErr := s.refreshOAuthAccessToken(ctx, token)
-	if refreshErr != nil {
-		return nil, err
-	}
-	return s.newUpstreamClientForAccount(s.accountByToken(newToken))
+	return *updated, nil
 }

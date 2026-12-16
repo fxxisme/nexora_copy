@@ -33,8 +33,8 @@ func run() error {
 	defer func() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		if err := srv.ShutdownImageTasks(shutdownCtx); err != nil {
-			log.Printf("image task shutdown: %v", err)
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			log.Printf("application shutdown: %v", err)
 		}
 	}()
 	addr := os.Getenv("CHATGPT2API_ADDR")
@@ -56,9 +56,9 @@ func run() error {
 	}()
 	log.Printf("Nexora listening on %s", addr)
 	err = server.ListenAndServe()
+	stop()
+	<-shutdownDone
 	if !errors.Is(err, http.ErrServerClosed) {
-		stop()
-		<-shutdownDone
 		return err
 	}
 	return nil

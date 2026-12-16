@@ -374,7 +374,7 @@ func TestAuthorizeContinueUsesStructuredEmail(t *testing.T) {
 func TestRepairAbnormalDoesNotStartRegistrationWithoutAbnormalAccounts(t *testing.T) {
 	dir := t.TempDir()
 	store := NewStore(dir)
-	if err := store.SaveAccounts([]Account{{AccessToken: "token", Status: "正常"}}); err != nil {
+	if err := store.SaveAccounts([]Account{{AccessToken: "token", Status: "active"}}); err != nil {
 		t.Fatal(err)
 	}
 	svc := newRegisterService(dir)
@@ -394,7 +394,7 @@ func TestRepairAbnormalDoesNotStartRegistrationWithoutAbnormalAccounts(t *testin
 func TestRepairAbnormalSkipsAccountWithoutLoginCredentials(t *testing.T) {
 	dir := t.TempDir()
 	store := NewStore(dir)
-	if err := store.SaveAccounts([]Account{{AccessToken: "token", Status: "异常"}}); err != nil {
+	if err := store.SaveAccounts([]Account{{AccessToken: "token", Status: "abnormal"}}); err != nil {
 		t.Fatal(err)
 	}
 	svc := newRegisterService(dir)
@@ -406,7 +406,7 @@ func TestRepairAbnormalSkipsAccountWithoutLoginCredentials(t *testing.T) {
 	if got.Enabled || got.Stats.Done != 1 || got.Stats.Fail != 1 || got.Stats.Success != 0 || len(got.Failures) != 1 {
 		t.Fatalf("unexpected repair result: %+v", got.Stats)
 	}
-	if accounts := store.LoadAccounts(); len(accounts) != 1 || accounts[0].Status != "异常" {
+	if accounts := store.LoadAccounts(); len(accounts) != 1 || accounts[0].Status != "abnormal" {
 		t.Fatalf("repair changed accounts: %+v", accounts)
 	}
 }

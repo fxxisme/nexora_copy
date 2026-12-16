@@ -5,8 +5,10 @@ import "time"
 type Config struct {
 	AuthKey                       string         `json:"-"`
 	RefreshAccountIntervalMinute  int            `json:"refresh_account_interval_minute"`
+	LogRetentionDays              int            `json:"log_retention_days"`
 	ImageRetentionDays            int            `json:"image_retention_days"`
 	ImagePollTimeoutSecs          int            `json:"image_poll_timeout_secs"`
+	ImageUploadTimeoutSecs        int            `json:"image_upload_timeout_secs"`
 	ImagePollIntervalSecs         int            `json:"image_poll_interval_secs"`
 	ImagePollInitialWaitSecs      int            `json:"image_poll_initial_wait_secs"`
 	AutoRemoveRateLimitedAccounts bool           `json:"auto_remove_rate_limited_accounts"`
@@ -26,51 +28,68 @@ type Config struct {
 }
 
 type Account struct {
-	AccessToken           string            `json:"access_token"`
-	GroupID               string            `json:"group_id,omitempty"`
-	Proxy                 string            `json:"proxy,omitempty"`
-	Type                  string            `json:"type"`
-	SourceType            string            `json:"source_type,omitempty"`
-	ExportType            string            `json:"export_type,omitempty"`
-	IsSignupToken         bool              `json:"is_signup_token,omitempty"`
-	Status                string            `json:"status"`
-	Quota                 int               `json:"quota"`
-	InitialQuota          int               `json:"initial_quota,omitempty"`
-	ImageQuotaBaseline    *int              `json:"image_quota_baseline,omitempty"`
-	ImageQuotaUnknown     bool              `json:"image_quota_unknown,omitempty"`
-	QuotaCheckedAt        string            `json:"quota_checked_at,omitempty"`
-	TrialState            string            `json:"trial_state,omitempty"`
-	TrialPromoID          string            `json:"trial_promo_id,omitempty"`
-	TrialPromoLabel       string            `json:"trial_promo_label,omitempty"`
-	TrialCheckedAt        string            `json:"trial_checked_at,omitempty"`
-	Email                 *string           `json:"email,omitempty"`
-	MFAStatus             string            `json:"mfa_status,omitempty"`
-	MFASecret             *string           `json:"mfa_secret,omitempty"`
-	UserID                *string           `json:"user_id,omitempty"`
-	LimitsProgress        []map[string]any  `json:"limits_progress,omitempty"`
-	DefaultModelSlug      *string           `json:"default_model_slug,omitempty"`
-	RestoreAt             *string           `json:"restore_at,omitempty"`
-	RateLimitedAt         *string           `json:"rate_limited_at,omitempty"`
-	RateLimitResetAt      *string           `json:"rate_limit_reset_at,omitempty"`
-	Success               int               `json:"success"`
-	Fail                  int               `json:"fail"`
-	WindowSuccess         int               `json:"window_success"`
-	WindowFail            int               `json:"window_fail"`
-	WindowStartedAt       string            `json:"window_started_at,omitempty"`
-	WindowResetAt         string            `json:"window_reset_at,omitempty"`
-	LastUsedAt            *string           `json:"last_used_at,omitempty"`
-	Mailbox               map[string]any    `json:"mailbox,omitempty"`
-	Password              *string           `json:"password,omitempty"`
-	PasswordStatus        string            `json:"password_status,omitempty"`
-	RegistrationCompleted bool              `json:"registration_completed,omitempty"`
-	EmailPassword         *string           `json:"email_password,omitempty"`
-	RefreshToken          *string           `json:"refresh_token,omitempty"`
-	IDToken               *string           `json:"id_token,omitempty"`
-	AccountID             *string           `json:"account_id,omitempty"`
-	ExpiresAt             any               `json:"expires_at,omitempty"`
-	ClientID              *string           `json:"client_id,omitempty"`
-	CreatedAt             *string           `json:"created_at,omitempty"`
-	FP                    map[string]string `json:"fp,omitempty"`
+	ID                    int64 `json:"id,omitempty"`
+	ImageInflight         int   `json:"image_inflight"`
+	imageLeaseID          string
+	AccessToken           string              `json:"access_token"`
+	GroupID               string              `json:"group_id,omitempty"`
+	Proxy                 string              `json:"proxy,omitempty"`
+	Type                  string              `json:"type"`
+	SourceType            string              `json:"source_type,omitempty"`
+	ExportType            string              `json:"export_type,omitempty"`
+	IsSignupToken         bool                `json:"is_signup_token,omitempty"`
+	Status                AccountStatus       `json:"status"`
+	StatusReason          AccountStatusReason `json:"status_reason,omitempty"`
+	ImportPendingStatus   AccountStatus       `json:"import_pending_status,omitempty"`
+	ImportReceipt         string              `json:"import_receipt,omitempty"`
+	Quota                 int                 `json:"quota"`
+	InitialQuota          int                 `json:"initial_quota,omitempty"`
+	ImageQuotaBaseline    *int                `json:"image_quota_baseline,omitempty"`
+	ImageQuotaUnknown     bool                `json:"image_quota_unknown,omitempty"`
+	QuotaConfirmedAt      string              `json:"quota_confirmed_at,omitempty"`
+	LastConfirmedQuota    *int                `json:"last_confirmed_quota,omitempty"`
+	QuotaUnknownChecks    int                 `json:"quota_unknown_checks,omitempty"`
+	QuotaCheckedAt        string              `json:"quota_checked_at,omitempty"`
+	TrialState            string              `json:"trial_state,omitempty"`
+	TrialPromoID          string              `json:"trial_promo_id,omitempty"`
+	TrialPromoLabel       string              `json:"trial_promo_label,omitempty"`
+	TrialCheckedAt        string              `json:"trial_checked_at,omitempty"`
+	Email                 *string             `json:"email,omitempty"`
+	MFAStatus             string              `json:"mfa_status,omitempty"`
+	MFASecret             *string             `json:"mfa_secret,omitempty"`
+	UserID                *string             `json:"user_id,omitempty"`
+	LimitsProgress        []map[string]any    `json:"limits_progress,omitempty"`
+	DefaultModelSlug      *string             `json:"default_model_slug,omitempty"`
+	RestoreAt             *string             `json:"restore_at,omitempty"`
+	RateLimitedAt         *string             `json:"rate_limited_at,omitempty"`
+	RateLimitResetAt      *string             `json:"rate_limit_reset_at,omitempty"`
+	Success               int                 `json:"success"`
+	Fail                  int                 `json:"fail"`
+	WindowSuccess         int                 `json:"window_success"`
+	WindowFail            int                 `json:"window_fail"`
+	WindowStartedAt       string              `json:"window_started_at,omitempty"`
+	WindowResetAt         string              `json:"window_reset_at,omitempty"`
+	LastUsedAt            *string             `json:"last_used_at,omitempty"`
+	LastRefreshAt         string              `json:"last_refresh_at,omitempty"`
+	LastRefreshError      string              `json:"last_refresh_error,omitempty"`
+	RefreshFailures       int                 `json:"refresh_failures,omitempty"`
+	LastSuccessAt         string              `json:"last_success_at,omitempty"`
+	ConsecutiveFailures   int                 `json:"consecutive_failures"`
+	LastError             string              `json:"last_error,omitempty"`
+	LastErrorAt           string              `json:"last_error_at,omitempty"`
+	Mailbox               map[string]any      `json:"mailbox,omitempty"`
+	Password              *string             `json:"password,omitempty"`
+	PasswordStatus        string              `json:"password_status,omitempty"`
+	RegistrationCompleted bool                `json:"registration_completed,omitempty"`
+	EmailPassword         *string             `json:"email_password,omitempty"`
+	RefreshToken          *string             `json:"refresh_token,omitempty"`
+	IDToken               *string             `json:"id_token,omitempty"`
+	AccountID             *string             `json:"account_id,omitempty"`
+	ExpiresAt             any                 `json:"expires_at,omitempty"`
+	ClientID              *string             `json:"client_id,omitempty"`
+	CreatedAt             *string             `json:"created_at,omitempty"`
+	UpdatedAt             *string             `json:"updated_at,omitempty"`
+	FP                    map[string]string   `json:"fp,omitempty"`
 }
 
 type UserKey struct {

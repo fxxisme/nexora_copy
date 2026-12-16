@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"mime"
 	"net/http"
 	"net/url"
@@ -129,7 +130,11 @@ func (s *Server) imageStorageSettings() imageStorageSettings {
 }
 
 func (s *Server) imageURL(baseURL, rel string) string {
-	return s.imageURLForEntry(baseURL, rel, s.imageIndex()[rel])
+	entry, err := s.store.imageEntry(rel)
+	if err != nil {
+		log.Printf("read image index: %v", err)
+	}
+	return s.imageURLForEntry(baseURL, rel, entry)
 }
 
 func (s *Server) imageURLForEntry(baseURL, rel string, entry imageStorageEntry) string {
@@ -181,21 +186,18 @@ func (settings imageStorageSettings) r2Delete(ctx context.Context, key string) e
 }
 
 func (s *Server) imageIndex() map[string]imageStorageEntry {
-	s.imageStorageMu.Lock()
-	defer s.imageStorageMu.Unlock()
-	return s.store.LoadImageIndex()
-}
-
-func (s *Server) updateImageIndex(rel string, entry *imageStorageEntry) error {
-	s.imageStorageMu.Lock()
-	defer s.imageStorageMu.Unlock()
-	items := s.store.LoadImageIndex()
-	if entry == nil {
-		delete(items, rel)
-	} else {
-		items[rel] = *entry
+	entries, err := s.store.imageEntries()
+	if err != nil {
+		log.Printf("read image index: %v", err)
 	}
-	return s.store.SaveImageIndex(items)
+	return entries
+}
+func (s *Server) updateImageIndex(rel string, entry *imageStorageEntry) error {
+	if entry == nil {
+		_, err := s.store.db.Exec("DELETE FROM app_image_index WHERE rel="+s.store.bind(1), rel)
+		return err
+	}
+	return s.store.putImageIndex(s.store.db, *entry)
 }
 
 func (settings imageStorageSettings) davURL(rel string) string {
@@ -294,7 +296,10 @@ func (s *Server) readStoredImage(ctx context.Context, rel string) ([]byte, error
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	entry := s.imageIndex()[rel]
+	entry, err := s.store.imageEntry(rel)
+	if err != nil {
+		return nil, err
+	}
 	if entry.R2 {
 		settings := s.imageStorageSettings()
 		data, err := settings.r2Get(ctx, firstNonEmpty(entry.R2Key, settings.r2Key(rel)))
@@ -309,7 +314,10 @@ func (s *Server) readStoredImage(ctx context.Context, rel string) ([]byte, error
 }
 
 func (s *Server) deleteStoredImage(ctx context.Context, rel string) error {
-	entry := s.imageIndex()[rel]
+	entry, err := s.store.imageEntry(rel)
+	if err != nil {
+		return err
+	}
 	if entry.R2ThumbnailKey != "" {
 		if err := s.imageStorageSettings().r2Delete(ctx, entry.R2ThumbnailKey); err != nil {
 			return err
@@ -445,8 +453,11 @@ func (s *Server) handleImageStorageSync(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	result := map[string]int{"uploaded": 0, "skipped": 0, "failed": 0, "thumbnails_uploaded": 0, "thumbnails_failed": 0}
-	indexed := s.imageIndex()
-	uploaded := map[string]imageStorageEntry{}
+	indexed, err := s.store.imageEntries()
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
 	_ = filepath.WalkDir(s.imagesDir, func(path string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !isImageFile(path) {
 			return nil
@@ -489,7 +500,7 @@ func (s *Server) handleImageStorageSync(w http.ResponseWriter, r *http.Request) 
 					entry.R2 = true
 					entry.R2Key = settings.r2Key(rel)
 				}
-				uploaded[rel] = entry
+				err = s.updateImageIndex(rel, &entry)
 			}
 		}
 		if err != nil {
@@ -499,19 +510,6 @@ func (s *Server) handleImageStorageSync(w http.ResponseWriter, r *http.Request) 
 		}
 		return nil
 	})
-	if len(uploaded) > 0 {
-		s.imageStorageMu.Lock()
-		current := s.store.LoadImageIndex()
-		for rel, entry := range uploaded {
-			current[rel] = entry
-		}
-		err := s.store.SaveImageIndex(current)
-		s.imageStorageMu.Unlock()
-		if err != nil {
-			result["failed"] += result["uploaded"]
-			result["uploaded"] = 0
-		}
-	}
 	writeJSON(w, 200, map[string]any{"result": result})
 }
 

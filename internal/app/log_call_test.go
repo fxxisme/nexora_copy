@@ -1,11 +1,36 @@
 package app
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
+
+func TestConcurrentCallCompletionAndDeletion(t *testing.T) {
+	l := newLogService(t.TempDir())
+	l.store = NewStore(t.TempDir())
+	defer l.store.Close()
+	l.addWithID("test", "call", "start", map[string]any{"status": "started"})
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			l.finishCall("test", "done", map[string]any{"status": "success"})
+		})
+	}
+	wg.Wait()
+	if rows := l.list("call", "", "", 10); len(rows) != 1 || rows[0]["summary"] != "done" {
+		t.Fatalf("unexpected log rows: %v", rows)
+	}
+	l.delete([]string{"test"})
+	l.finishCall("test", "late", map[string]any{"status": "failed"})
+	if len(l.list("call", "", "", 10)) != 0 {
+		t.Fatal("late completion recreated a deleted log")
+	}
+}
 
 func TestCallLogUpdatesSingleRow(t *testing.T) {
 	root := t.TempDir()
@@ -13,7 +38,7 @@ func TestCallLogUpdatesSingleRow(t *testing.T) {
 	defer store.Close()
 	s := &Server{logSvc: newLogService(filepath.Join(root, "data")), callStarts: map[string]time.Time{}}
 	s.logSvc.store = store
-	callID := s.logCallStart(nil, "/v1/images/edits", "image", "图生图", "original prompt")
+	callID := s.logCallStart(context.Background(), nil, "/v1/images/edits", "image", "图生图", "original prompt")
 	s.logCallSuccess(callID, "/v1/images/edits", "image", "图生图", map[string]any{"image_count": 1})
 	items := s.logSvc.list("call", "", "", 10)
 	if len(items) != 1 || items[0]["id"] != callID {
@@ -23,7 +48,7 @@ func TestCallLogUpdatesSingleRow(t *testing.T) {
 	if detail["status"] != "success" || detail["request_text"] != "original prompt" || detail["image_count"] != float64(1) || detail["duration_ms"] == nil {
 		t.Fatalf("success detail = %+v", detail)
 	}
-	failedID := s.logCallStart(nil, "/v1/images/edits", "image", "图生图", "failed prompt")
+	failedID := s.logCallStart(context.Background(), nil, "/v1/images/edits", "image", "图生图", "failed prompt")
 	s.logCallFailure(failedID, "/v1/images/edits", "image", "图生图", errors.New("upload failed"), nil)
 	items = s.logSvc.list("call", "", "", 10)
 	if len(items) != 2 {
@@ -31,6 +56,25 @@ func TestCallLogUpdatesSingleRow(t *testing.T) {
 	}
 	if got := s.logSvc.listFiltered("call", "", "", "failed", "", "", "upload failed", 10); len(got) != 1 {
 		t.Fatalf("failure filter = %+v", got)
+	}
+}
+
+func TestImageTextReplyCallLogKeepsDiagnosticMessage(t *testing.T) {
+	const upstreamMessage = "抱歉，目前这个聊天中无法直接生成或修改图片。"
+	store := NewStore(filepath.Join(t.TempDir(), "data"))
+	defer store.Close()
+	s := &Server{logSvc: &logService{store: store}}
+	callID := s.logCallStart(context.Background(), nil, "/v1/images/generations", "gpt-image-2", "文生图", "a cat")
+	err := fmt.Errorf("generate image: %w", imageTextReplyFailure(upstreamMessage))
+	s.logCallFailure(callID, "/v1/images/generations", "gpt-image-2", "文生图", err, nil)
+	items := s.logSvc.list("call", "", "", 10)
+	if len(items) != 1 {
+		t.Fatalf("call logs = %+v", items)
+	}
+	detail := items[0]["detail"].(map[string]any)
+	if detail["status"] != "failed" || detail["upstream_message"] != upstreamMessage ||
+		detail["error"] != "generate image: 非常抱歉，生成的图片可能违反了关于与第三方内容相似性的防护限制。如果你认为此判断有误，请重试或修改提示语。" {
+		t.Fatalf("text reply diagnostic = %+v", detail)
 	}
 }
 

@@ -9,18 +9,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"image"
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
+	"iter"
 	"math/rand"
-	"mime"
 	stdhttp "net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -113,7 +112,7 @@ func normalizeImageGenerationOptions(opts imageGenerationOptions) imageGeneratio
 		opts.PollInitialWait = 0
 	}
 	if opts.UploadTimeout <= 0 {
-		opts.UploadTimeout = opts.Timeout
+		opts.UploadTimeout = 120 * time.Second
 	}
 	return opts
 }
@@ -128,7 +127,7 @@ type UpstreamTextEvent struct {
 	Blocked        bool
 	ToolInvoked    any
 	TurnUseCase    string
-	AccountToken   string
+	PoolAccountID  int64 `json:"-"`
 }
 
 func NewUpstreamClient(token, proxyURL string, binGetter func() (string, error)) (*UpstreamClient, error) {
@@ -477,7 +476,11 @@ func (c *UpstreamClient) StreamTextConversation(ctx context.Context, messages []
 		defer close(out)
 		for ev := range events {
 			if ev.Delta != "" {
-				out <- ev.Delta
+				select {
+				case out <- ev.Delta:
+				case <-ctx.Done():
+					return
+				}
 			}
 		}
 	}()
@@ -560,8 +563,12 @@ func (c *UpstreamClient) streamTextConversationEvents(ctx context.Context, messa
 			}
 			eventCount++
 			if meta, ok := state.Apply(ev); ok {
-				meta.AccountToken = c.token
-				out <- meta
+				select {
+				case out <- meta:
+				case <-ctx.Done():
+					errs <- ctx.Err()
+					return
+				}
 			}
 		}
 	}()
@@ -579,7 +586,7 @@ func (c *UpstreamClient) GenerateImage(ctx context.Context, prompt, model, size,
 		traceLogf(ctx, "│  ├─ route to Codex image path")
 		return c.GenerateCodexImage(ctx, buildImagePrompt(prompt, size), model, codexImageSize(size, resolution), refs)
 	}
-	finalPrompt := buildImagePromptWithOptions(prompt, size, resolution)
+	finalPrompt := buildWebImagePrompt(prompt, resolution)
 	if err := c.bootstrap(ctx); err != nil {
 		return nil, err
 	}
@@ -587,23 +594,32 @@ func (c *UpstreamClient) GenerateImage(ctx context.Context, prompt, model, size,
 	if err != nil {
 		return nil, err
 	}
-	uploads := []map[string]any{}
+	uploads := make([]map[string]any, 0, len(refs))
+	var inputIDs []string
 	for i, b := range refs {
 		traceLogf(ctx, "│  ├─ step upload reference image %d/%d bytes=%d", i+1, len(refs), len(b))
-		up, err := c.uploadImage(ctx, b, fmt.Sprintf("image_%d.png", i+1), opts.UploadTimeout)
+		data := prepareWebImageReference(ctx, b)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		up, err := c.uploadImage(ctx, data, fmt.Sprintf("image_%d", i+1), opts.UploadTimeout)
 		if err != nil {
 			return nil, err
 		}
 		uploads = append(uploads, up)
+		inputIDs = append(inputIDs, strAny(up["file_id"], ""))
+		if libraryID := strAny(up["library_file_id"], ""); libraryID != "" {
+			inputIDs = append(inputIDs, libraryID)
+		}
 	}
 	traceLogf(ctx, "│  ├─ step prepare image conversation")
-	conduit, err := c.prepareImage(ctx, finalPrompt, model, cr)
+	conduit, err := c.prepareImage(ctx, finalPrompt, model, cr, uploads...)
 	if err != nil {
 		return nil, err
 	}
 	traceLogf(ctx, "│  ├─ step start image SSE conversation uploads=%d", len(uploads))
 	c.imageConversationStarted = true
-	resp, err := c.startImage(ctx, finalPrompt, model, cr, conduit, uploads)
+	resp, err := c.startImage(ctx, finalPrompt, model, cr, conduit, uploads, size)
 	if err != nil {
 		return nil, err
 	}
@@ -665,13 +681,12 @@ func (c *UpstreamClient) GenerateImage(ctx context.Context, prompt, model, size,
 			return nil, fmt.Errorf("image generation SSE timed out (%ds)", int(opts.Timeout/time.Second))
 		}
 	}
-	traceLogf(ctx, "│  ├─ image SSE result blocked=%t tool_invoked=%v turn_use_case=%q file_ids=%d sediment_ids=%d text_len=%d", state.Blocked, state.ToolInvoked, state.TurnUseCase, len(fileIDs), len(sedimentIDs), len(message))
 	// GIFs created by the interpreter are separate sandbox attachments. Resolve
 	// them before falling back to the static image previews in the same turn.
 	if len(sandboxGIFPaths(message)) > 0 && cid != "" {
 		return c.downloadConversationGIFs(ctx, cid, prompt, upstreamUsage)
 	}
-	fileIDs, sedimentIDs, err = c.imageIDsAfterSSE(ctx, cid, message, state, fileIDs, sedimentIDs, opts)
+	fileIDs, sedimentIDs, err = c.imageIDsAfterSSE(ctx, cid, message, state, fileIDs, sedimentIDs, opts, inputIDs...)
 	if err != nil {
 		return nil, err
 	}
@@ -706,10 +721,22 @@ func (c *UpstreamClient) GenerateImage(ctx context.Context, prompt, model, size,
 	return results, nil
 }
 
-func (c *UpstreamClient) imageIDsAfterSSE(ctx context.Context, cid, message string, state *upstreamConversationState, fileIDs, sedimentIDs []string, opts imageGenerationOptions) ([]string, []string, error) {
-	if cid != "" && len(fileIDs) == 0 && len(sedimentIDs) == 0 && !state.Blocked && !isImageQuotaMessage(message) {
+// Role-less patches and tool metadata can echo uploads under either scheme.
+// Remove them before deciding that a result is ready, including on each poll.
+func excludeImageReferences(files, sediments, inputs []string) ([]string, []string) {
+	isInput := func(id string) bool { return id == "file_upload" || slices.Contains(inputs, id) }
+	return slices.DeleteFunc(files, isInput), slices.DeleteFunc(sediments, isInput)
+}
+
+func (c *UpstreamClient) imageIDsAfterSSE(ctx context.Context, cid, message string, state *upstreamConversationState, fileIDs, sedimentIDs []string, opts imageGenerationOptions, inputIDs ...string) ([]string, []string, error) {
+	fileIDs, sedimentIDs = excludeImageReferences(fileIDs, sedimentIDs, inputIDs)
+	traceLogf(ctx, "│  ├─ image SSE result blocked=%t tool_invoked=%v turn_use_case=%q file_ids=%d sediment_ids=%d text_len=%d", state.Blocked, state.ToolInvoked, state.TurnUseCase, len(fileIDs), len(sedimentIDs), len(message))
+	if len(fileIDs) == 0 && len(sedimentIDs) == 0 && isImageQuotaMessage(message) {
+		return nil, nil, imageTextReplyFailure(message)
+	}
+	if cid != "" && len(fileIDs) == 0 && len(sedimentIDs) == 0 && !state.Blocked {
 		traceLogf(ctx, "│  ├─ step poll final image tool records conversation=%s timeout=%s interval=%s", maskedValue(cid), opts.Timeout, opts.PollInterval)
-		f, s, err := c.pollImageIDsWithError(ctx, cid, opts.Timeout, opts.PollInterval, opts.PollInitialWait)
+		f, s, err := c.pollImageIDsWithError(ctx, cid, opts.Timeout, opts.PollInterval, opts.PollInitialWait, inputIDs...)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -721,11 +748,28 @@ func (c *UpstreamClient) imageIDsAfterSSE(ctx context.Context, cid, message stri
 	}
 	return fileIDs, sedimentIDs, nil
 }
-func (c *UpstreamClient) prepareImage(ctx context.Context, prompt, model string, cr chatRequirements) (string, error) {
+
+func (c *UpstreamClient) prepareImage(ctx context.Context, prompt, model string, cr chatRequirements, uploads ...map[string]any) (string, error) {
 	path := "/backend-api/f/conversation/prepare"
 	c.imageTurnTrace = uuid4()
 	timezone, timezoneOffset, _ := c.timezoneInfo()
 	payload := map[string]any{"action": "next", "fork_from_shared_post": false, "parent_message_id": clientCreatedRoot, "model": c.imageModelSlug(model), "client_prepare_state": "success", "timezone_offset_min": timezoneOffset, "timezone": timezone, "conversation_mode": map[string]any{"kind": "primary_assistant"}, "system_hints": []string{"picture_v2"}, "partial_query": map[string]any{"id": uuid4(), "author": map[string]any{"role": "user"}, "content": map[string]any{"content_type": "text", "parts": []string{prompt}}}, "supports_buffering": true, "supported_encodings": []string{"v1"}, "client_contextual_info": map[string]any{"app_name": "chatgpt.com"}}
+	if len(uploads) != 0 {
+		var types, ids []string
+		for _, up := range uploads {
+			types = append(types, strAny(up["mime_type"], ""))
+			ids = append(ids, strAny(up["file_id"], ""))
+		}
+		types, ids = unique(types), unique(ids)
+		if len(types) > 0 {
+			sort.Strings(types)
+			payload["attachment_mime_types"] = types
+		}
+		// Prepare accepts at most two IDs. The conversation still sends all files.
+		if len(ids) > 0 && len(ids) <= 2 {
+			payload["prepare_image_upload_ids"] = ids
+		}
+	}
 	resp, err := c.do(ctx, http.MethodPost, path, c.imageHeaders(path, cr, "", "*/*"), payload, false)
 	if err != nil {
 		return "", err
@@ -748,14 +792,18 @@ func (c *UpstreamClient) prepareImage(ctx context.Context, prompt, model string,
 	}
 	return strAny(data["conduit_token"], ""), nil
 }
-func (c *UpstreamClient) startImage(ctx context.Context, prompt, model string, cr chatRequirements, conduit string, refs []map[string]any) (*http.Response, error) {
+func (c *UpstreamClient) startImage(ctx context.Context, prompt, model string, cr chatRequirements, conduit string, refs []map[string]any, sizes ...string) (*http.Response, error) {
 	path := "/backend-api/f/conversation"
 	timezone, timezoneOffset, _ := c.timezoneInfo()
 	parts := []any{}
 	attachments := []map[string]any{}
 	for _, r := range refs {
-		parts = append(parts, map[string]any{"content_type": "image_asset_pointer", "asset_pointer": "file-service://" + strAny(r["file_id"], ""), "width": r["width"], "height": r["height"], "size_bytes": r["file_size"]})
-		attachments = append(attachments, map[string]any{"id": r["file_id"], "mimeType": r["mime_type"], "name": r["file_name"], "size": r["file_size"], "width": r["width"], "height": r["height"]})
+		parts = append(parts, map[string]any{"content_type": "image_asset_pointer", "asset_pointer": "sediment://" + strAny(r["file_id"], ""), "width": r["width"], "height": r["height"], "size_bytes": r["file_size"]})
+		attachment := map[string]any{"id": r["file_id"], "mime_type": r["mime_type"], "source": "local", "name": r["file_name"], "size": r["file_size"], "width": r["width"], "height": r["height"]}
+		if libraryID := strAny(r["library_file_id"], ""); libraryID != "" {
+			attachment["library_file_id"] = libraryID
+		}
+		attachments = append(attachments, attachment)
 	}
 	parts = append(parts, prompt)
 	content := map[string]any{"content_type": "text", "parts": []string{prompt}}
@@ -763,6 +811,11 @@ func (c *UpstreamClient) startImage(ctx context.Context, prompt, model string, c
 		content = map[string]any{"content_type": "multimodal_text", "parts": parts}
 	}
 	metadata := map[string]any{"developer_mode_connector_ids": []any{}, "selected_github_repos": []any{}, "selected_all_github_repos": false, "system_hints": []string{"picture_v2"}, "serialization_metadata": map[string]any{"render_format": "markdown", "custom_symbol_offsets": []any{}}}
+	if len(sizes) > 0 {
+		if settings := imageGenerationSettings(sizes[0]); settings != nil {
+			metadata["image_generation_settings"] = settings
+		}
+	}
 	if len(attachments) > 0 {
 		metadata["attachments"] = attachments
 	}
@@ -770,75 +823,12 @@ func (c *UpstreamClient) startImage(ctx context.Context, prompt, model string, c
 	return c.do(ctx, http.MethodPost, path, c.imageHeaders(path, cr, conduit, "text/event-stream"), payload, true)
 }
 
-func (c *UpstreamClient) uploadImage(ctx context.Context, data []byte, name string, timeout time.Duration) (map[string]any, error) {
-	traceLogf(ctx, "│  ├─ upload image begin name=%s bytes=%d", name, len(data))
-	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
-	if err != nil {
-		cfg.Width = 1024
-		cfg.Height = 1024
-	}
-	mimeType := stdhttp.DetectContentType(data)
-	if ext := mime.TypeByExtension(filepath.Ext(name)); ext != "" {
-		mimeType = ext
-	}
-	path := "/backend-api/files"
-	meta := map[string]any{"file_name": name, "file_size": len(data), "use_case": "multimodal", "width": cfg.Width, "height": cfg.Height}
-	traceLogf(ctx, "│  │  image metadata width=%d height=%d mime=%s", cfg.Width, cfg.Height, mimeType)
-	resp, err := c.do(ctx, http.MethodPost, path, map[string]string{"Content-Type": "application/json", "Accept": "application/json"}, meta, false)
-	if err != nil {
-		return nil, err
-	}
-	var up map[string]any
-	_ = json.NewDecoder(resp.Body).Decode(&up)
-	resp.Body.Close()
-	uploadURL := strAny(up["upload_url"], "")
-	fileID := strAny(up["file_id"], "")
-	if uploadURL == "" || fileID == "" {
-		return nil, errors.New("file upload metadata missing")
-	}
-	putReq, err := stdhttp.NewRequestWithContext(ctx, stdhttp.MethodPut, uploadURL, bytes.NewReader(data))
-	if err != nil {
-		return nil, err
-	}
-	putReq.ContentLength = int64(len(data))
-	putReq.Header.Set("Content-Type", mimeType)
-	putReq.Header.Set("x-ms-blob-type", "BlockBlob")
-	putReq.Header.Set("x-ms-version", "2020-04-08")
-	putReq.Header.Set("Origin", chatGPTBaseURL)
-	putReq.Header.Set("Referer", chatGPTBaseURL+"/")
-	putReq.Header.Set("User-Agent", c.userAgent)
-	putReq.Header.Set("Accept", "application/json, text/plain, */*")
-	putReq.Header.Set("Accept-Language", "en-US,en;q=0.8")
-	traceLogf(ctx, "│  ├─ object storage PUT %s bytes=%d headers: %s", safeURLForLog(uploadURL), len(data), traceHeaderPreview(putReq.Header))
-	putStart := time.Now()
-	put, err := (&stdhttp.Client{Timeout: timeout}).Do(putReq)
-	if err != nil {
-		traceLogf(ctx, "│  └─ object storage PUT failed duration=%s error=%v", traceHTTPDuration(putStart), err)
-		return nil, err
-	}
-	putBody, _ := io.ReadAll(io.LimitReader(put.Body, 2048))
-	put.Body.Close()
-	if put.StatusCode < 200 || put.StatusCode >= 300 {
-		traceLogf(ctx, "│  └─ object storage PUT response status=%d duration=%s body=%s", put.StatusCode, traceHTTPDuration(putStart), truncateText(strings.TrimSpace(string(putBody)), 500))
-		return nil, fmt.Errorf("image upload failed: status=%d body=%s", put.StatusCode, strings.TrimSpace(string(putBody)))
-	}
-	traceLogf(ctx, "│  └─ object storage PUT ok status=%d duration=%s", put.StatusCode, traceHTTPDuration(putStart))
-	done := fmt.Sprintf("/backend-api/files/%s/uploaded", fileID)
-	resp, err = c.do(ctx, http.MethodPost, done, map[string]string{"Content-Type": "application/json", "Accept": "application/json"}, map[string]any{}, false)
-	if err != nil {
-		return nil, err
-	}
-	io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
-	traceLogf(ctx, "│  └─ upload image done file_id=%s", maskedValue(fileID))
-	return map[string]any{"file_id": fileID, "file_name": name, "file_size": len(data), "mime_type": mimeType, "width": cfg.Width, "height": cfg.Height}, nil
-}
 func (c *UpstreamClient) pollImageIDs(ctx context.Context, cid string, timeout, interval, initialWait time.Duration) ([]string, []string) {
 	files, sediments, _ := c.pollImageIDsWithError(ctx, cid, timeout, interval, initialWait)
 	return files, sediments
 }
 
-func (c *UpstreamClient) pollImageIDsWithError(ctx context.Context, cid string, timeout, interval, initialWait time.Duration) ([]string, []string, error) {
+func (c *UpstreamClient) pollImageIDsWithError(ctx context.Context, cid string, timeout, interval, initialWait time.Duration, inputIDs ...string) ([]string, []string, error) {
 	if timeout <= 0 {
 		timeout = 120 * time.Second
 	}
@@ -864,6 +854,7 @@ func (c *UpstreamClient) pollImageIDsWithError(ctx context.Context, cid string, 
 		if err == nil {
 			consecutiveErrors = 0
 			f, s := extractToolIDs(conv)
+			f, s = excludeImageReferences(f, s, inputIDs)
 			traceLogf(ctx, "│  │  image poll extracted file_ids=%d sediment_ids=%d", len(f), len(s))
 			if len(f) > 0 || len(s) > 0 {
 				return f, s, nil
@@ -934,7 +925,16 @@ func (c *UpstreamClient) getConversation(ctx context.Context, cid string) (map[s
 func (c *UpstreamClient) resolveImageURLs(ctx context.Context, cid string, fileIDs, sedimentIDs []string) ([]string, error) {
 	urls := []string{}
 	seen := map[string]bool{}
+	resolved := map[string]bool{}
 	var firstErr error
+	// Some streams include a file ID under sediment:// but omit the conversation.
+	if cid == "" {
+		for _, id := range sedimentIDs {
+			if strings.HasPrefix(id, "file_") || strings.HasPrefix(id, "file-") {
+				fileIDs = append(fileIDs, id)
+			}
+		}
+	}
 	for _, id := range unique(fileIDs) {
 		if id == "" || id == "file_upload" {
 			continue
@@ -947,6 +947,7 @@ func (c *UpstreamClient) resolveImageURLs(ctx context.Context, cid string, fileI
 			}
 			continue
 		}
+		resolved[id] = true
 		if u != "" && !seen[u] {
 			seen[u] = true
 			urls = append(urls, u)
@@ -954,8 +955,15 @@ func (c *UpstreamClient) resolveImageURLs(ctx context.Context, cid string, fileI
 	}
 	if cid != "" {
 		for _, id := range unique(sedimentIDs) {
+			if resolved[id] || id == "file_upload" {
+				continue
+			}
 			path := "/backend-api/conversation/" + cid + "/attachment/" + id + "/download"
 			u, err := c.imageDownloadURL(ctx, path)
+			var status *upstreamStatusError
+			if errors.As(err, &status) && status.StatusCode == 404 && strings.HasPrefix(id, "file_") && !slices.Contains(fileIDs, id) {
+				u, err = c.imageDownloadURL(ctx, "/backend-api/files/"+id+"/download")
+			}
 			if err != nil {
 				if firstErr == nil {
 					firstErr = err
@@ -1160,10 +1168,24 @@ func (c *UpstreamClient) GetUserInfo(ctx context.Context) (Account, error) {
 		{"POST /backend-api/conversation/init", initErr},
 		{"GET /backend-api/accounts/check/v4-2023-04-27", accountErr},
 	}
+	// An explicit account decision on any endpoint outweighs a generic
+	// authentication error or an unavailable optional plan endpoint.
+	var identityErr, authErr error
 	for _, check := range checks {
-		if isInvalidTokenErrorText(check.err) {
+		switch accountErrorReason(check.err) {
+		case reasonDeactivated:
 			return Account{}, fmt.Errorf("%s: %w", check.path, check.err)
+		case reasonIdentity:
+			identityErr = fmt.Errorf("%s: %w", check.path, check.err)
+		case reasonAuth:
+			authErr = fmt.Errorf("%s: %w", check.path, check.err)
 		}
+	}
+	if identityErr != nil {
+		return Account{}, identityErr
+	}
+	if authErr != nil {
+		return Account{}, authErr
 	}
 	for _, check := range checks {
 		if check.err != nil && check.path != "GET /backend-api/accounts/check/v4-2023-04-27" {
@@ -1199,16 +1221,20 @@ func (c *UpstreamClient) GetUserInfo(ctx context.Context) (Account, error) {
 			}
 			limits = append(limits, m)
 			if strAny(m["feature_name"], "") == "image_gen" {
-				quota = intAny(m["remaining"], 0)
+				remaining, valid := m["remaining"].(float64)
+				if !valid || remaining < 0 || float64(int(remaining)) != remaining {
+					continue
+				}
+				quota = int(remaining)
 				restoreAt = strAny(m["reset_after"], strAny(m["resets_at"], ""))
 				quotaUnknown = false
 			}
 		}
 	}
 	defaultModel = strAny(initPayload["default_model_slug"], "")
-	status := "正常"
+	status := AccountActive
 	if !quotaUnknown && quota <= 0 {
-		status = "限流"
+		status = AccountLimited
 	}
 	acc := Account{AccessToken: c.token, Type: planType, Status: status, SourceType: "web", Quota: quota, ImageQuotaUnknown: quotaUnknown, LimitsProgress: limits, TrialState: trialState, TrialPromoID: trialPromoID, TrialPromoLabel: trialPromoLabel, TrialCheckedAt: nowISO()}
 	acc.QuotaCheckedAt = nowISO()
@@ -1243,26 +1269,58 @@ func parseAccountTrial(entry map[string]any) (state, promoID, label string) {
 		return "subscribed", "", "已订阅"
 	}
 	campaigns, _ := entry["eligible_promo_campaigns"].(map[string]any)
-	plus, ok := campaigns["plus"].(map[string]any)
-	if !ok {
-		return "not-eligible", "", "无优惠"
+	var labels []string
+	state, label = "not-eligible", "无优惠"
+	for _, product := range []string{"plus", "team", "business"} {
+		campaign, ok := campaigns[product].(map[string]any)
+		if !ok {
+			continue
+		}
+		id := strings.TrimSpace(strAny(campaign["id"], ""))
+		if id == "" {
+			if promoID == "" {
+				state, label = "unknown", ""
+			}
+			continue
+		}
+		kind, description := trialCampaignLabel(id, campaign)
+		if product != "plus" {
+			description = "Team " + description
+		}
+		if len(labels) == 1 && product != "plus" && !strings.HasPrefix(labels[0], "Team ") {
+			labels[0] = "Plus " + labels[0]
+		}
+		labels = append(labels, description)
+		if promoID == "" || (kind == "eligible" && state != "eligible") {
+			state, promoID = kind, id
+		}
+		if product != "plus" {
+			break // team and business represent the same product.
+		}
 	}
-	promoID = strings.TrimSpace(strAny(plus["id"], ""))
-	if promoID == "" {
-		return "unknown", "", ""
+	if len(labels) > 0 {
+		label = strings.Join(labels, " · ")
 	}
-	if promoID == "plus-1-month-free" {
-		return "eligible", promoID, "一个月免费"
+	return state, promoID, label
+}
+
+func trialCampaignLabel(id string, campaign map[string]any) (string, string) {
+	switch id {
+	case "plus-1-month-free", "team-1-month-free", "business-1-month-free":
+		return "eligible", "一个月免费"
 	}
-	metadata, _ := plus["metadata"].(map[string]any)
+	metadata, _ := campaign["metadata"].(map[string]any)
 	discount, _ := metadata["discount"].(map[string]any)
 	duration, _ := metadata["duration"].(map[string]any)
 	percentage := intAny(discount["percentage"], -1)
 	periods := intAny(duration["num_periods"], 0)
 	if percentage > 0 && percentage <= 100 && periods > 0 {
-		return "discount", promoID, fmt.Sprintf("%d个月%g折", periods, 10-float64(percentage)/10)
+		if percentage == 100 && periods == 1 {
+			return "eligible", "一个月免费"
+		}
+		return "discount", fmt.Sprintf("%d个月%g折", periods, 10-float64(percentage)/10)
 	}
-	return "discount", promoID, "优惠券"
+	return "discount", "优惠券"
 }
 
 func (c *UpstreamClient) getAccountJSON(ctx context.Context, path string, headers map[string]string) (map[string]any, error) {
@@ -1293,39 +1351,28 @@ func (c *UpstreamClient) getJSON(ctx context.Context, method, path string, heade
 	return data, nil
 }
 
-func parseSSE(r io.Reader) <-chan string {
-	ch := make(chan string)
-	go func() {
-		defer close(ch)
+// Parse on the consumer's goroutine. A return on an error event or [DONE]
+// stops reading immediately, even if the response has more buffered events.
+func parseSSE(r io.Reader) iter.Seq[string] {
+	return func(yield func(string) bool) {
 		scanner := bufio.NewScanner(r)
 		scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-		var lines []string
-		flush := func() {
-			if len(lines) == 0 {
-				return
-			}
-			parts := []string{}
-			for _, l := range lines {
-				if strings.HasPrefix(l, "data:") {
-					parts = append(parts, strings.TrimSpace(strings.TrimPrefix(l, "data:")))
-				}
-			}
-			if len(parts) > 0 {
-				ch <- strings.Join(parts, "\n")
-			}
-			lines = nil
-		}
+		var parts []string
 		for scanner.Scan() {
 			line := scanner.Text()
-			if strings.TrimSpace(line) == "" {
-				flush()
-				continue
+			if data, ok := strings.CutPrefix(line, "data:"); ok {
+				parts = append(parts, strings.TrimSpace(data))
+			} else if strings.TrimSpace(line) == "" && len(parts) > 0 {
+				if !yield(strings.Join(parts, "\n")) {
+					return
+				}
+				parts = nil
 			}
-			lines = append(lines, line)
 		}
-		flush()
-	}()
-	return ch
+		if len(parts) > 0 {
+			yield(strings.Join(parts, "\n"))
+		}
+	}
 }
 func normalizeChatGPTInternalMarkup(text string) string {
 	if !strings.ContainsRune(text, '') {
@@ -1659,7 +1706,10 @@ func stripHistoryText(text, historyText string) string {
 func applyTextPatchWithHistory(event map[string]any, current, historyText string) (string, bool) {
 	if strAny(event["p"], "") == "/message/content/parts/0" {
 		op := strAny(event["o"], "")
-		value := strAny(event["v"], "")
+		value, ok := event["v"].(string)
+		if !ok {
+			return current, false
+		}
 		switch op {
 		case "append":
 			return current + value, true
@@ -1782,23 +1832,19 @@ func bareFileAssetPointerIDs(v any) []string {
 	return unique(out)
 }
 
+var imageResourcePattern = regexp.MustCompile(`(file-service://|sediment://)([A-Za-z0-9_-]+)|\bfile_00000000[a-f0-9]{24}\b`)
+
 func imageIDsFromText(text string) ([]string, []string) {
 	fileIDs := []string{}
 	sedimentIDs := []string{}
-	for _, m := range regexp.MustCompile(`file-service://([A-Za-z0-9_-]+)`).FindAllStringSubmatch(text, -1) {
-		if len(m) > 1 {
-			fileIDs = append(fileIDs, m[1])
-		}
-	}
-	for _, m := range regexp.MustCompile(`\bfile_00000000[a-f0-9]{24}\b`).FindAllStringSubmatch(text, -1) {
-		if len(m) == 0 {
-			continue
-		}
-		fileIDs = append(fileIDs, m[0])
-	}
-	for _, m := range regexp.MustCompile(`sediment://([A-Za-z0-9_-]+)`).FindAllStringSubmatch(text, -1) {
-		if len(m) > 1 {
-			sedimentIDs = append(sedimentIDs, m[1])
+	for _, m := range imageResourcePattern.FindAllStringSubmatch(text, -1) {
+		switch m[1] {
+		case "sediment://":
+			sedimentIDs = append(sedimentIDs, m[2])
+		case "file-service://":
+			fileIDs = append(fileIDs, m[2])
+		default:
+			fileIDs = append(fileIDs, m[0])
 		}
 	}
 	return unique(fileIDs), unique(sedimentIDs)
@@ -1825,7 +1871,10 @@ func updateImageState(payload string, cid *string, message *string) {
 func applyTextPatch(event map[string]any, current string) (string, bool) {
 	if strAny(event["p"], "") == "/message/content/parts/0" {
 		op := strAny(event["o"], "")
-		value := strAny(event["v"], "")
+		value, ok := event["v"].(string)
+		if !ok {
+			return current, false
+		}
 		switch op {
 		case "append":
 			return current + value, true
@@ -1860,14 +1909,38 @@ func applyTextPatch(event map[string]any, current string) (string, bool) {
 
 func isImageQuotaMessage(s string) bool {
 	text := strings.ToLower(s)
-	return strings.Contains(text, "free plan limit") ||
+	if strings.Contains(text, "free plan limit") ||
 		strings.Contains(text, "limit for image generation") ||
 		strings.Contains(text, "image generations requests") ||
 		strings.Contains(text, "when the limit resets") ||
 		strings.Contains(text, "usage limit") ||
 		strings.Contains(text, "图像生成请求上限") ||
+		strings.Contains(text, "图片生成请求上限") ||
 		strings.Contains(text, "图像生成次数上限") ||
-		strings.Contains(text, "图片生成次数上限")
+		strings.Contains(text, "图片生成次数上限") ||
+		strings.Contains(text, "圖像生成請求上限") ||
+		strings.Contains(text, "圖片生成請求上限") ||
+		strings.Contains(text, "圖像生成次數上限") ||
+		strings.Contains(text, "圖片生成次數上限") {
+		return true
+	}
+	hasImageContext := strings.Contains(text, "图像") || strings.Contains(text, "图片") ||
+		strings.Contains(text, "圖像") || strings.Contains(text, "圖片") || strings.Contains(text, "生图")
+	if hasImageContext {
+		for _, marker := range []string{
+			"额度不足", "額度不足",
+			"额度已用完", "額度已用完",
+			"额度已耗尽", "額度已耗盡",
+			"没有剩余额度", "沒有剩餘額度",
+			"没有可用额度", "沒有可用額度",
+			"更多额度可用", "更多額度可用",
+		} {
+			if strings.Contains(text, marker) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func imagePollQuotaMessage(conv map[string]any) string {
@@ -2185,9 +2258,6 @@ func normalizeTextModelOptions(model string) textModelOptions {
 
 func imageModelSlug(model string) string {
 	if isWebImageModel(model) {
-		if normalizeImageModel(model) == "gpt-image-2" {
-			return "auto"
-		}
 		return normalizeImageModel(model)
 	}
 	if isCodexImageModel(model) {
@@ -2249,7 +2319,7 @@ func (c *UpstreamClient) conversationContent(ctx context.Context, raw any) (map[
 		parts = append(parts, text)
 	}
 	for i, imageBytes := range images {
-		uploaded, err := c.uploadImage(ctx, imageBytes, fmt.Sprintf("chat_image_%d.png", i+1), 120*time.Second)
+		uploaded, err := c.uploadImage(ctx, imageBytes, fmt.Sprintf("chat_image_%d", i+1), 120*time.Second)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -2436,24 +2506,11 @@ func (s *Server) upstreamClient() (*UpstreamClient, error) {
 	}
 	return s.newUpstreamClientForAccount(account)
 }
-func (s *Server) upstreamClientForImage(model, resolution string) (*UpstreamClient, error) {
-	return s.upstreamClientForImageExcluding(model, resolution, nil)
-}
-
-func (s *Server) upstreamClientForImageExcluding(model, resolution string, excluded map[string]bool) (*UpstreamClient, error) {
-	account, err := s.pickAccountExcluding(model, resolution, excluded)
-	if err != nil {
-		return nil, err
-	}
-	client, _, err := s.upstreamClientForImageAccount(model, resolution, account)
-	return client, err
-}
-
 func (s *Server) upstreamClientForImageAccount(model, resolution string, account Account) (*UpstreamClient, Account, error) {
 	if isCodexImageRequest(model, resolution) {
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()
-		if refreshed, err := s.refreshOAuthAccount(ctx, account.AccessToken); err == nil && refreshed.AccessToken != "" {
+		if refreshed, err := s.refreshObservedOAuth(ctx, account, codexOAuthTokenURL); err == nil && refreshed.AccessToken != "" {
 			account = refreshed
 		}
 	}

@@ -54,7 +54,7 @@ func readCollectionRows[T any](queryer rowQueryer, spec collectionRows) ([]T, ma
 }
 
 func loadAccountRows(s *Store) ([]Account, error) {
-	items, _, err := readCollectionRows[Account](s.db, accountRows)
+	items, err := readAccountRecords(s.db, "ORDER BY ordinal,id")
 	return items, err
 }
 
@@ -138,51 +138,7 @@ func replaceCollectionRows[T any](s *Store, spec collectionRows, mutate func([]T
 }
 
 func replaceAccountRows(s *Store, mutate func([]Account) []Account) error {
-	return replaceCollectionRows(s, accountRows, func(items []Account) []Account {
-		return mutate(append([]Account(nil), items...))
-	}, func(account Account) (string, error) {
-		if account.AccessToken == "" {
-			return "", errors.New("account access_token is required")
-		}
-		return hashKey(account.AccessToken), nil
-	}, func(original, desired []Account, tx *sql.Tx) error {
-		oldGroups := make(map[string]string, len(original))
-		oldProxies := make(map[string]string, len(original))
-		for _, account := range original {
-			oldGroups[hashKey(account.AccessToken)] = account.GroupID
-			oldProxies[hashKey(account.AccessToken)] = account.Proxy
-		}
-		checked := map[string]bool{}
-		proxyGroups := map[string]bool{}
-		for _, account := range desired {
-			key := hashKey(account.AccessToken)
-			id := strings.TrimSpace(account.GroupID)
-			if id != "" && id != oldGroups[key] && !checked[id] {
-				var exists int
-				if err := tx.QueryRow("SELECT COUNT(*) FROM app_account_groups WHERE id="+s.bind(1), id).Scan(&exists); err != nil {
-					return err
-				}
-				if exists == 0 {
-					return errors.New("账号组不存在")
-				}
-				checked[id] = true
-			}
-			if account.Proxy != oldProxies[key] && strings.HasPrefix(account.Proxy, "group:") {
-				proxyGroups[strings.TrimPrefix(account.Proxy, "group:")] = true
-			}
-		}
-		if len(proxyGroups) > 0 {
-			if err := lockCollectionRows(s, tx, "proxy_references"); err != nil {
-				return err
-			}
-			for id := range proxyGroups {
-				if err := s.ensureProxyGroupExistsTx(tx, id); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	})
+	return replaceStructuredAccounts(s, mutate, nil)
 }
 
 func replaceAuthKeyRows(s *Store, mutate func([]UserKey) []UserKey) error {

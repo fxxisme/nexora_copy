@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"mime/multipart"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -49,7 +49,12 @@ func (s *Server) handleImageTasks(w http.ResponseWriter, r *http.Request) {
 	}
 	items := []ImageTask{}
 	seen := map[string]bool{}
-	for _, task := range s.store.LoadTasks() {
+	tasks, err := s.store.listImageTasks(id.ID, id.Role == "admin", wanted)
+	if err != nil {
+		writeErr(w, 500, "读取图片任务失败")
+		return
+	}
+	for _, task := range tasks {
 		if task.OwnerID != id.ID && id.Role != "admin" {
 			continue
 		}
@@ -105,19 +110,7 @@ func projectImageTask(task ImageTask) ImageTask {
 type imageTaskKey struct{ ownerID, id string }
 
 func (s *Server) insertTask(t ImageTask) (ImageTask, bool, error) {
-	created := false
-	result := t
-	err := s.store.UpdateTasks(func(tasks []ImageTask) []ImageTask {
-		for _, existing := range tasks {
-			if existing.OwnerID == t.OwnerID && existing.ID == t.ID {
-				result = existing
-				return tasks
-			}
-		}
-		created = true
-		return append([]ImageTask{t}, tasks...)
-	})
-	return result, created && err == nil, err
+	return s.store.insertImageTask(t)
 }
 
 func (s *Server) setTaskCancel(ownerID, id string, cancel context.CancelFunc) {
@@ -135,39 +128,27 @@ func (s *Server) popTaskCancel(ownerID, id string) context.CancelFunc {
 }
 
 func (s *Server) taskIsActive(ownerID, id string) bool {
-	for _, task := range s.store.LoadTasks() {
-		if task.OwnerID == ownerID && task.ID == id {
-			return isActiveImageTaskStatus(task.Status)
-		}
-	}
-	return false
+	task, ok, err := s.store.imageTask(ownerID, id)
+	return err == nil && ok && isActiveImageTaskStatus(task.Status)
 }
 func (s *Server) recoverUnfinishedTasks() error {
-	var tasks []ImageTask
-	if err := s.store.LoadDocument("image_tasks.json", &tasks); err != nil {
+	tasks, err := s.store.readImageTaskRows(s.store.db, "WHERE status IN ('running','queued','pending') ORDER BY ordinal,owner_id,id")
+	if err != nil {
 		return fmt.Errorf("读取未完成图片任务失败: %w", err)
 	}
 	changed := false
 	for _, task := range tasks {
-		if !isActiveImageTaskStatus(task.Status) {
-			continue
-		}
-		updated, err := s.store.recoverImageTask(task.OwnerID, task.ID)
+		reason, err := s.store.recoverImageTask(task.OwnerID, task.ID)
 		if err != nil {
 			return fmt.Errorf("恢复图片任务 %s 失败: %w", task.ID, err)
 		}
-		if !updated {
+		if reason == "" {
 			continue
-		}
-		if callID := s.logSvc.startedImageTaskCallID(task.OwnerID, task.ID); callID != "" {
-			endpoint, action := "/api/image-tasks/generations", "文生图任务"
-			if task.Mode == "edit" {
-				endpoint, action = "/api/image-tasks/edits", "图生图任务"
-			}
-			s.logCallFailure(callID, endpoint, task.Model, action, errors.New("server restarted"), map[string]any{"task_id": task.ID})
 		}
 		changed = true
 	}
+	// Settlement may have committed just before a crash interrupted logging.
+	s.logSvc.reconcileImageTaskCalls()
 	if changed {
 		if s.logSvc != nil {
 			s.logSvc.add("system", "恢复未完成图片任务", map[string]any{"status": "recovered"})
@@ -182,23 +163,7 @@ func (s *Server) cleanupOldTasks() error {
 		return nil
 	}
 	cutoff := time.Now().AddDate(0, 0, -days)
-	removed := 0
-	err := s.store.UpdateTasks(func(tasks []ImageTask) []ImageTask {
-		out := tasks[:0]
-		for _, task := range tasks {
-			if task.Status != "success" && task.Status != "partial_success" && task.Status != "error" && task.Status != "canceled" {
-				out = append(out, task)
-				continue
-			}
-			updated, err := parseTimeAny(task.UpdatedAt)
-			if err != nil || updated.After(cutoff) {
-				out = append(out, task)
-				continue
-			}
-			removed++
-		}
-		return out
-	})
+	removed, err := s.store.deleteExpiredTasks(cutoff)
 	if err != nil {
 		return fmt.Errorf("清理过期图片任务失败: %w", err)
 	}
@@ -211,43 +176,30 @@ func (s *Server) cleanupOldTasks() error {
 }
 
 func (s *Server) updateTaskStatus(ownerID, id, status, errText string, data []map[string]any) (bool, error) {
-	updated := false
-	err := s.store.UpdateTasks(func(tasks []ImageTask) []ImageTask {
-		for i := range tasks {
-			if tasks[i].OwnerID == ownerID && tasks[i].ID == id && isActiveImageTaskStatus(tasks[i].Status) {
-				tasks[i].Status = status
-				tasks[i].Error = errText
-				tasks[i].Data = data
-				tasks[i].Terminal = !isActiveImageTaskStatus(status)
-				tasks[i].StageCode, tasks[i].StageLabel = imageTaskStage(status)
-				if status == "running" && tasks[i].StartedAt == "" {
-					tasks[i].StartedAt = nowISO()
-				}
-				requested := max(1, tasks[i].RequestedCount)
-				tasks[i].RequestedCount = requested
-				tasks[i].SucceededCount = len(data)
-				if tasks[i].SucceededCount > requested {
-					tasks[i].SucceededCount = requested
-				}
-				if tasks[i].Terminal {
-					tasks[i].PendingCount = 0
-					tasks[i].FailedCount = max(0, requested-tasks[i].SucceededCount)
-				} else {
-					tasks[i].PendingCount = max(0, requested-tasks[i].SucceededCount)
-					tasks[i].FailedCount = 0
-				}
-				if tasks[i].Terminal {
-					tasks[i].DurationMS = time.Since(parseTaskCreatedAt(tasks[i].CreatedAt)).Milliseconds()
-					tasks[i].ElapsedMS = tasks[i].DurationMS
-				}
-				tasks[i].UpdatedAt = nowISO()
-				updated = true
-				return tasks
-			}
+	return s.store.updateImageTask(ownerID, id, func(task *ImageTask) bool {
+		if !isActiveImageTaskStatus(task.Status) {
+			return false
 		}
-		return tasks
+		task.Status, task.Error, task.Data = status, errText, data
+		task.Terminal = !isActiveImageTaskStatus(status)
+		task.StageCode, task.StageLabel = imageTaskStage(status)
+		if status == "running" && task.StartedAt == "" {
+			task.StartedAt = nowISO()
+		}
+		task.RequestedCount = max(1, task.RequestedCount)
+		task.SucceededCount = min(task.RequestedCount, len(data))
+		if task.Terminal {
+			task.PendingCount = 0
+			task.FailedCount = max(0, task.RequestedCount-task.SucceededCount)
+			task.DurationMS = time.Since(parseTaskCreatedAt(task.CreatedAt)).Milliseconds()
+			task.ElapsedMS = task.DurationMS
+		} else {
+			task.PendingCount = max(0, task.RequestedCount-task.SucceededCount)
+			task.FailedCount = 0
+		}
+		task.UpdatedAt = nowISO()
+		return true
 	})
-	return updated && err == nil, err
 }
 
 func imageTaskStage(status string) (string, string) {
@@ -277,20 +229,13 @@ func parseTaskCreatedAt(value string) time.Time {
 }
 
 func (s *Server) updateTaskProgress(ownerID, id, code, label string) (bool, error) {
-	updated := false
-	err := s.store.UpdateTasks(func(tasks []ImageTask) []ImageTask {
-		for i := range tasks {
-			if tasks[i].OwnerID != ownerID || tasks[i].ID != id || !isActiveImageTaskStatus(tasks[i].Status) {
-				continue
-			}
-			tasks[i].StageCode, tasks[i].StageLabel = code, label
-			tasks[i].UpdatedAt = nowISO()
-			updated = true
-			return tasks
+	return s.store.updateImageTask(ownerID, id, func(task *ImageTask) bool {
+		if !isActiveImageTaskStatus(task.Status) {
+			return false
 		}
-		return tasks
+		task.StageCode, task.StageLabel, task.UpdatedAt = code, label, nowISO()
+		return true
 	})
-	return updated && err == nil, err
 }
 
 func (s *Server) settleImageTask(task ImageTask, identity *Identity, charged int, status, errText string, data []map[string]any) (bool, error) {
@@ -303,12 +248,7 @@ func (s *Server) settleImageTask(task ImageTask, identity *Identity, charged int
 	}
 	updated, err := s.store.settleImageTaskWithQuota(task.OwnerID, task.ID, status, errText, data, refund)
 	if !updated && err == nil && identity != nil && identity.Role != "admin" && charged > 0 {
-		for _, current := range s.store.LoadTasks() {
-			if current.OwnerID == task.OwnerID && current.ID == task.ID && !current.QuotaSettled {
-				s.refundImage(identity, charged)
-				break
-			}
-		}
+		err = s.store.refundLegacyTerminalTask(task.OwnerID, task.ID, charged)
 	}
 	return updated, err
 }
@@ -332,12 +272,8 @@ func (s *Server) imageTaskSettlementConfirmed(task ImageTask, status string, cou
 	if status != "success" && status != "partial_success" {
 		return false
 	}
-	for _, current := range s.store.LoadTasks() {
-		if current.OwnerID == task.OwnerID && current.ID == task.ID {
-			return current.Status == status && current.QuotaSettled && len(current.Data) == count
-		}
-	}
-	return false
+	current, ok, err := s.store.imageTask(task.OwnerID, task.ID)
+	return err == nil && ok && current.Status == status && current.QuotaSettled && len(current.Data) == count
 }
 
 func (s *Server) chargeImageTask(identity *Identity, task ImageTask, n int) (bool, error) {
@@ -429,11 +365,7 @@ func (s *Server) handleImageTaskGeneration(w http.ResponseWriter, r *http.Reques
 	t := ImageTask{ID: firstNonEmpty(strings.TrimSpace(b.ClientTaskID), randID(8)), OwnerID: id.ID, Status: "queued", Terminal: false, Mode: "generate", Model: b.Model, Size: b.Size, Resolution: b.Resolution, Quality: b.Quality, RequestedCount: b.N, PendingCount: b.N, StageCode: "queued", StageLabel: "排队中", CreatedAt: nowISO(), UpdatedAt: nowISO()}
 	existing, created, runner, err := s.admitImageTask(t)
 	if err != nil {
-		if errors.Is(err, errImageTaskQueueFull) {
-			writeErr(w, http.StatusServiceUnavailable, err.Error())
-			return
-		}
-		writeErr(w, http.StatusInternalServerError, "创建图片任务失败")
+		writeImageTaskAdmissionError(w, err)
 		return
 	}
 	if !created {
@@ -446,7 +378,12 @@ func (s *Server) handleImageTaskGeneration(w http.ResponseWriter, r *http.Reques
 			runner.release()
 		}
 	}()
-	callID := s.logCallStart(id, "/api/image-tasks/generations", b.Model, "文生图任务", b.Prompt, t.ID)
+	callID := s.logCallStart(r.Context(), id, "/api/image-tasks/generations", b.Model, "文生图任务", b.Prompt, t.ID)
+	defer func() {
+		if reserved {
+			s.finishPendingCall(callID)
+		}
+	}()
 	if err := s.checkContent(b.Prompt); err != nil {
 		t.Status = "error"
 		t.Error = err.Error()
@@ -462,6 +399,7 @@ func (s *Server) handleImageTaskGeneration(w http.ResponseWriter, r *http.Reques
 	charged, chargeErr := s.chargeImageTask(id, t, b.N)
 	if chargeErr != nil {
 		t.Status, t.Error = "error", "扣除画图额度失败："+chargeErr.Error()
+		s.logCallFailure(callID, "/api/image-tasks/generations", b.Model, "文生图任务", errors.New(t.Error), nil)
 		if _, err := s.updateTaskStatus(id.ID, t.ID, t.Status, t.Error, nil); err != nil {
 			writeErr(w, http.StatusInternalServerError, "更新图片任务失败")
 			return
@@ -473,6 +411,7 @@ func (s *Server) handleImageTaskGeneration(w http.ResponseWriter, r *http.Reques
 	if !charged {
 		t.Status = "error"
 		t.Error = "画图额度不足"
+		s.logCallFailure(callID, "/api/image-tasks/generations", b.Model, "文生图任务", errors.New(t.Error), nil)
 		if _, err := s.updateTaskStatus(id.ID, t.ID, t.Status, t.Error, nil); err != nil {
 			writeErr(w, http.StatusInternalServerError, "更新图片任务失败")
 			return
@@ -481,13 +420,14 @@ func (s *Server) handleImageTaskGeneration(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, 200, t)
 		return
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
 	s.setTaskCancel(id.ID, t.ID, cancel)
 	if !s.taskIsActive(id.ID, t.ID) {
 		if stop := s.popTaskCancel(id.ID, t.ID); stop != nil {
 			stop()
 		}
 		_, _ = s.settleImageTask(t, id, b.N, "canceled", "canceled", nil)
+		s.logCallFailure(callID, "/api/image-tasks/generations", b.Model, "文生图任务", errors.New("canceled"), nil)
 		t.Status, t.Error = "canceled", "canceled"
 		t = projectImageTask(t)
 		writeJSON(w, http.StatusOK, t)
@@ -519,21 +459,28 @@ func (s *Server) handleImageTaskGeneration(w http.ResponseWriter, r *http.Reques
 		if settled.Load() {
 			return
 		}
-		if _, err := settle("error", reason.Error(), nil); err != nil {
+		status := "error"
+		if errors.Is(reason, context.Canceled) {
+			status = "canceled"
+		}
+		if _, err := settle(status, reason.Error(), nil); err != nil {
 			reason = errors.Join(reason, err)
 		}
 		s.logCallFailure(callID, "/api/image-tasks/generations", b.Model, "文生图任务", reason, map[string]any{"task_id": t.ID})
 	}
 	job := imageTaskJob{key: imageTaskKey{t.OwnerID, t.ID}, onDiscard: onDiscard, run: func() {
 		task, identity := t, id
+		defer s.finishPendingCall(callID)
 		defer s.popTaskCancel(task.OwnerID, task.ID)
 		defer cancel()
 		if updated, err := s.updateTaskStatus(task.OwnerID, task.ID, "running", "", nil); err != nil || !updated {
 			if err != nil {
 				settle("error", err.Error(), nil)
 			} else {
+				err = errors.New("canceled")
 				settle("canceled", "canceled", nil)
 			}
+			s.logCallFailure(callID, "/api/image-tasks/generations", b.Model, "文生图任务", err, nil)
 			return
 		}
 		_, _ = s.updateTaskProgress(task.OwnerID, task.ID, "generating", "上游生成中")
@@ -596,12 +543,13 @@ func (s *Server) handleImageTaskGeneration(w http.ResponseWriter, r *http.Reques
 	}}
 	if !runner.submit(job) {
 		onDiscard(errors.New("image task runner is closed"))
-		writeErr(w, http.StatusServiceUnavailable, "图片任务队列已关闭")
+		writeErr(w, http.StatusServiceUnavailable, "后台图片任务已关闭")
 		return
 	}
 	reserved = false
 	if !s.taskIsActive(t.OwnerID, t.ID) {
-		runner.cancelQueued(imageTaskKey{t.OwnerID, t.ID})
+		cancel()
+		runner.cancelQueued(job.key)
 	}
 	writeJSON(w, 200, t)
 }
@@ -610,10 +558,17 @@ func (s *Server) handleImageTaskEdit(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := r.ParseMultipartForm(64 << 20); err != nil {
+	r.Body = http.MaxBytesReader(w, r.Body, maxImageInputBytes+(8<<20))
+	if err := r.ParseMultipartForm(1 << 20); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeErr(w, http.StatusRequestEntityTooLarge, "图片编辑请求过大")
+			return
+		}
 		writeErr(w, http.StatusBadRequest, "无效的图片编辑表单")
 		return
 	}
+	defer r.MultipartForm.RemoveAll()
 	prompt := r.FormValue("prompt")
 	model := r.FormValue("model")
 	quality := r.FormValue("quality")
@@ -623,11 +578,7 @@ func (s *Server) handleImageTaskEdit(w http.ResponseWriter, r *http.Request) {
 	t := ImageTask{ID: firstNonEmpty(strings.TrimSpace(r.FormValue("client_task_id")), randID(8)), OwnerID: id.ID, Status: "queued", Terminal: false, Mode: "edit", Model: model, Size: r.FormValue("size"), Resolution: r.FormValue("resolution"), Quality: quality, RequestedCount: 1, PendingCount: 1, StageCode: "queued", StageLabel: "排队中", CreatedAt: nowISO(), UpdatedAt: nowISO()}
 	existing, created, runner, err := s.admitImageTask(t)
 	if err != nil {
-		if errors.Is(err, errImageTaskQueueFull) {
-			writeErr(w, http.StatusServiceUnavailable, err.Error())
-			return
-		}
-		writeErr(w, http.StatusInternalServerError, "创建图片任务失败")
+		writeImageTaskAdmissionError(w, err)
 		return
 	}
 	if !created {
@@ -640,7 +591,12 @@ func (s *Server) handleImageTaskEdit(w http.ResponseWriter, r *http.Request) {
 			runner.release()
 		}
 	}()
-	callID := s.logCallStart(id, "/api/image-tasks/edits", model, "图生图任务", prompt, t.ID)
+	callID := s.logCallStart(r.Context(), id, "/api/image-tasks/edits", model, "图生图任务", prompt, t.ID)
+	defer func() {
+		if reserved {
+			s.finishPendingCall(callID)
+		}
+	}()
 	if err := s.checkContent(prompt); err != nil {
 		t.Status = "error"
 		t.Error = err.Error()
@@ -656,6 +612,7 @@ func (s *Server) handleImageTaskEdit(w http.ResponseWriter, r *http.Request) {
 	charged, chargeErr := s.chargeImageTask(id, t, 1)
 	if chargeErr != nil {
 		t.Status, t.Error = "error", "扣除画图额度失败："+chargeErr.Error()
+		s.logCallFailure(callID, "/api/image-tasks/edits", model, "图生图任务", errors.New(t.Error), nil)
 		if _, err := s.updateTaskStatus(id.ID, t.ID, t.Status, t.Error, nil); err != nil {
 			writeErr(w, http.StatusInternalServerError, "更新图片任务失败")
 			return
@@ -667,6 +624,7 @@ func (s *Server) handleImageTaskEdit(w http.ResponseWriter, r *http.Request) {
 	if !charged {
 		t.Status = "error"
 		t.Error = "画图额度不足"
+		s.logCallFailure(callID, "/api/image-tasks/edits", model, "图生图任务", errors.New(t.Error), nil)
 		if _, err := s.updateTaskStatus(id.ID, t.ID, t.Status, t.Error, nil); err != nil {
 			writeErr(w, http.StatusInternalServerError, "更新图片任务失败")
 			return
@@ -675,26 +633,27 @@ func (s *Server) handleImageTaskEdit(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, t)
 		return
 	}
-	inputs := [][]byte{}
+	var inputs []*multipart.FileHeader
+	var totalSize int64
 	for _, key := range []string{"image", "image[]"} {
 		for _, fh := range r.MultipartForm.File[key] {
-			f, err := fh.Open()
-			if err != nil {
-				continue
-			}
-			b, _ := io.ReadAll(f)
-			_ = f.Close()
-			if len(b) > 0 {
-				inputs = append(inputs, b)
+			if fh.Size > 0 {
+				totalSize += fh.Size
+				inputs = append(inputs, fh)
 			}
 		}
 	}
-	if len(inputs) == 0 {
-		if _, err := s.settleImageTask(t, id, 1, "error", "image file is required", nil); err != nil {
+	if len(inputs) == 0 || len(inputs) > maxImageInputs || totalSize > maxImageInputBytes {
+		reason := "image file is required"
+		if len(inputs) > 0 {
+			reason = "最多 16 张参考图，总大小不超过 100 MiB"
+		}
+		s.logCallFailure(callID, "/api/image-tasks/edits", model, "图生图任务", errors.New(reason), nil)
+		if _, err := s.settleImageTask(t, id, 1, "error", reason, nil); err != nil {
 			writeErr(w, http.StatusInternalServerError, "更新图片任务失败")
 			return
 		}
-		t.Status, t.Error = "error", "image file is required"
+		t.Status, t.Error = "error", reason
 		t = projectImageTask(t)
 		writeJSON(w, 200, t)
 		return
@@ -702,6 +661,7 @@ func (s *Server) handleImageTaskEdit(w http.ResponseWriter, r *http.Request) {
 	spoolDir, err := spoolImageTaskInputs(s.dataDir, inputs)
 	if err != nil {
 		s.settleImageTask(t, id, 1, "error", "保存编辑图片失败", nil)
+		s.logCallFailure(callID, "/api/image-tasks/edits", model, "图生图任务", errors.New("保存编辑图片失败"), nil)
 		writeErr(w, http.StatusInternalServerError, "保存编辑图片失败")
 		return
 	}
@@ -714,13 +674,14 @@ func (s *Server) handleImageTaskEdit(w http.ResponseWriter, r *http.Request) {
 	inputCount := len(inputs)
 	inputs = nil
 	baseURL := s.baseURL(r)
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
 	s.setTaskCancel(id.ID, t.ID, cancel)
 	if !s.taskIsActive(id.ID, t.ID) {
 		if stop := s.popTaskCancel(id.ID, t.ID); stop != nil {
 			stop()
 		}
 		_, _ = s.settleImageTask(t, id, 1, "canceled", "canceled", nil)
+		s.logCallFailure(callID, "/api/image-tasks/edits", model, "图生图任务", errors.New("canceled"), nil)
 		t.Status, t.Error = "canceled", "canceled"
 		t = projectImageTask(t)
 		writeJSON(w, http.StatusOK, t)
@@ -740,13 +701,18 @@ func (s *Server) handleImageTaskEdit(w http.ResponseWriter, r *http.Request) {
 		if settled.Load() {
 			return
 		}
-		if _, err := settle("error", reason.Error(), nil); err != nil {
+		status := "error"
+		if errors.Is(reason, context.Canceled) {
+			status = "canceled"
+		}
+		if _, err := settle(status, reason.Error(), nil); err != nil {
 			reason = errors.Join(reason, err)
 		}
 		s.logCallFailure(callID, "/api/image-tasks/edits", model, "图生图任务", reason, map[string]any{"task_id": t.ID})
 	}
 	job := imageTaskJob{key: imageTaskKey{t.OwnerID, t.ID}, onDiscard: onDiscard, run: func() {
 		task, identity := t, id
+		defer s.finishPendingCall(callID)
 		defer s.popTaskCancel(task.OwnerID, task.ID)
 		defer cancel()
 		defer os.RemoveAll(spoolDir)
@@ -754,21 +720,19 @@ func (s *Server) handleImageTaskEdit(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				settle("error", err.Error(), nil)
 			} else {
+				err = errors.New("canceled")
 				settle("canceled", "canceled", nil)
 			}
+			s.logCallFailure(callID, "/api/image-tasks/edits", model, "图生图任务", err, nil)
 			return
 		}
 		_, _ = s.updateTaskProgress(task.OwnerID, task.ID, "generating", "上游生成中")
-		inputs, err := loadImageTaskInputs(spoolDir, inputCount)
-		if err != nil {
-			settle("error", err.Error(), nil)
-			s.logCallFailure(callID, "/api/image-tasks/edits", model, "图生图任务", err, map[string]any{"task_id": task.ID})
-			return
-		}
 		runCtx, stop := context.WithTimeout(ctx, s.imageRequestTimeout())
 		defer stop()
 		generationStart := time.Now()
-		items, err := s.generateImageWithPool(runCtx, appendImageQualityPrompt(prompt, task.Quality), model, task.Size, task.Resolution, inputs)
+		items, err := s.generateImageWithInputLoader(runCtx, appendImageQualityPrompt(prompt, task.Quality), model, task.Size, task.Resolution, func() ([][]byte, error) {
+			return loadImageTaskInputs(spoolDir, inputCount)
+		})
 		generationMS := time.Since(generationStart).Milliseconds()
 		if err == nil && len(items) == 0 {
 			err = errors.New("image generation returned no images")
@@ -816,13 +780,14 @@ func (s *Server) handleImageTaskEdit(w http.ResponseWriter, r *http.Request) {
 	}}
 	if !runner.submit(job) {
 		onDiscard(errors.New("image task runner is closed"))
-		writeErr(w, http.StatusServiceUnavailable, "图片任务队列已关闭")
+		writeErr(w, http.StatusServiceUnavailable, "后台图片任务已关闭")
 		return
 	}
 	reserved = false
 	spoolOwned = false
 	if !s.taskIsActive(t.OwnerID, t.ID) {
-		runner.cancelQueued(imageTaskKey{t.OwnerID, t.ID})
+		cancel()
+		runner.cancelQueued(job.key)
 	}
 	writeJSON(w, 200, t)
 }
@@ -844,69 +809,16 @@ func (s *Server) handleImageTaskCancel(w http.ResponseWriter, r *http.Request) {
 	if v := strings.TrimSpace(strAny(b["id"], "")); v != "" {
 		ids = append(ids, v)
 	}
-	canceled := []string{}
-	canceledKeys := []imageTaskKey{}
-	skipped := []string{}
-	missing := []string{}
-	err := s.store.UpdateTasks(func(tasks []ImageTask) []ImageTask {
-		for _, id := range ids {
-			idx := -1
-			matches := 0
-			for i := range tasks {
-				if tasks[i].ID != id {
-					continue
-				}
-				matches++
-				if tasks[i].OwnerID == identity.ID {
-					idx = i
-					break
-				}
-				if identity.Role == "admin" {
-					idx = i
-				}
-			}
-			if idx < 0 && matches == 0 {
-				missing = append(missing, id)
-				continue
-			}
-			if idx < 0 || (identity.Role == "admin" && tasks[idx].OwnerID != identity.ID && matches > 1) {
-				skipped = append(skipped, id)
-				continue
-			}
-			if !isActiveImageTaskStatus(tasks[idx].Status) {
-				skipped = append(skipped, id)
-				continue
-			}
-			tasks[idx].Status = "canceled"
-			tasks[idx].Error = "canceled"
-			tasks[idx].Terminal = true
-			tasks[idx].StageCode, tasks[idx].StageLabel = imageTaskStage("canceled")
-			requested := max(1, tasks[idx].RequestedCount)
-			if tasks[idx].Mode == "edit" {
-				requested = 1
-			}
-			tasks[idx].RequestedCount = requested
-			tasks[idx].SucceededCount = min(requested, max(0, len(tasks[idx].Data)))
-			tasks[idx].PendingCount = 0
-			tasks[idx].FailedCount = max(0, requested-tasks[idx].SucceededCount)
-			tasks[idx].DurationMS = time.Since(parseTaskCreatedAt(tasks[idx].CreatedAt)).Milliseconds()
-			tasks[idx].UpdatedAt = nowISO()
-			canceled = append(canceled, id)
-			canceledKeys = append(canceledKeys, imageTaskKey{tasks[idx].OwnerID, id})
-		}
-		return tasks
-	})
+	canceled, canceledKeys, skipped, missing, err := s.store.cancelImageTasks(*identity, ids)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "取消图片任务失败")
 		return
 	}
 	for _, key := range canceledKeys {
-		if s.imageTasks != nil && s.imageTasks.cancelQueued(key) {
-			continue
-		}
 		if cancel := s.popTaskCancel(key.ownerID, key.id); cancel != nil {
 			cancel()
 		}
+		s.taskRunner().cancelQueued(key)
 	}
 	writeJSON(w, 200, map[string]any{"canceled": canceled, "skipped": skipped, "missing_ids": missing})
 }
@@ -920,7 +832,8 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewDecoder(r.Body).Decode(&b)
 	model := strAny(b["model"], "auto")
 	requestText := extractPrompt(b)
-	callID := s.logCallStart(id, "/api/chat/stream", model, "聊天", requestText)
+	callID := s.logCallStart(r.Context(), id, "/api/chat/stream", model, "聊天", requestText)
+	defer s.finishPendingCall(callID)
 	if isImageChatRequest(b) {
 		s.handleChatStreamImage(w, r, id, b, callID)
 		return
@@ -931,6 +844,7 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.consumeChat(id, 1) {
+		s.logCallFailure(callID, "/api/chat/stream", model, "聊天", errors.New("对话额度不足"), nil)
 		writeErr(w, 402, "对话额度不足")
 		return
 	}
@@ -952,7 +866,7 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 	cid := "conv_" + randID(8)
 	upstreamMessageID := ""
 	currentNode := ""
-	accountToken := ""
+	var accountID int64
 	fileIDs := []string{}
 	sedimentIDs := []string{}
 	toolInvoked := any(nil)
@@ -968,8 +882,8 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		if ev.CurrentNode != "" {
 			currentNode = ev.CurrentNode
 		}
-		if ev.AccountToken != "" {
-			accountToken = ev.AccountToken
+		if ev.PoolAccountID > 0 {
+			accountID = ev.PoolAccountID
 		}
 		fileIDs = unique(append(fileIDs, ev.FileIDs...))
 		sedimentIDs = unique(append(sedimentIDs, ev.SedimentIDs...))
@@ -996,8 +910,8 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	doneCID := firstNonEmpty(upstreamCID, cid)
-	if doneCID != "" && accountToken != "" && (len(fileIDs) > 0 || len(sedimentIDs) > 0 || toolInvoked == true) {
-		imageText, ok := s.resolveChatStreamImages(ctx, r, id, accountToken, doneCID, fileIDs, sedimentIDs, text, len(extractChatImages(b)) > 0)
+	if doneCID != "" && accountID > 0 && (len(fileIDs) > 0 || len(sedimentIDs) > 0 || toolInvoked == true) {
+		imageText, ok := s.resolveChatStreamImages(ctx, r, id, accountID, doneCID, fileIDs, sedimentIDs, text, len(extractChatImages(b)) > 0)
 		if ok {
 			text = imageText
 			sse(w, map[string]any{"type": "conversation.delta", "delta": imageText, "text": imageText, "conversation_id": doneCID, "upstream_conversation_id": doneCID, "message_id": upstreamMessageID, "current_node": currentNode, "file_ids": fileIDs, "sediment_ids": sedimentIDs, "blocked": blocked, "tool_invoked": toolInvoked, "turn_use_case": turnUseCase, "done": false})
@@ -1008,8 +922,12 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 	sse(w, map[string]any{"type": "conversation.done", "text": text, "conversation_id": doneCID, "upstream_conversation_id": doneCID, "message_id": upstreamMessageID, "current_node": currentNode, "file_ids": fileIDs, "sediment_ids": sedimentIDs, "blocked": blocked, "tool_invoked": toolInvoked, "turn_use_case": turnUseCase, "done": true})
 	sseDone(w)
 }
-func (s *Server) resolveChatStreamImages(ctx context.Context, r *http.Request, id *Identity, token, conversationID string, fileIDs, sedimentIDs []string, fallbackText string, isEdit bool) (string, bool) {
-	client, err := s.newUpstreamClientForAccount(s.accountByToken(token))
+func (s *Server) resolveChatStreamImages(ctx context.Context, r *http.Request, id *Identity, accountID int64, conversationID string, fileIDs, sedimentIDs []string, fallbackText string, isEdit bool) (string, bool) {
+	account, found, err := s.store.AccountByID(accountID)
+	if err != nil || !found {
+		return fallbackText, false
+	}
+	client, err := s.newUpstreamClientForAccount(account)
 	if err != nil {
 		return fallbackText, false
 	}
@@ -1061,6 +979,7 @@ func (s *Server) handleChatStreamImage(w http.ResponseWriter, r *http.Request, i
 		return
 	}
 	if !s.consumeImage(id, 1) {
+		s.logCallFailure(callID, "/api/chat/stream", model, "聊天", errors.New("画图额度不足"), nil)
 		writeErr(w, 402, "画图额度不足")
 		return
 	}
@@ -1167,8 +1086,19 @@ func (s *Server) handleChatAccountTypes(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	types := map[string]bool{}
-	for _, a := range s.store.LoadAccounts() {
-		types[a.Type] = true
+	rows, err := s.store.db.QueryContext(r.Context(), "SELECT DISTINCT type FROM app_account_records")
+	if err != nil {
+		writeErr(w, 500, "读取账号类型失败")
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var plan string
+		if rows.Scan(&plan) != nil {
+			writeErr(w, 500, "读取账号类型失败")
+			return
+		}
+		types[plan] = true
 	}
 	arr := []map[string]any{}
 	keys := make([]string, 0, len(types))
@@ -1258,7 +1188,7 @@ func (s *Server) handleChatConversationID(w http.ResponseWriter, r *http.Request
 				go func(cid, token string) {
 					ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 					defer cancel()
-					if c, err := s.newUpstreamClientForAccount(s.accountByToken(token)); err == nil {
+					if c, err := s.newUpstreamClientForAccount(Account{AccessToken: token}); err == nil {
 						c.DeleteConversation(ctx, cid)
 					}
 				}(upstreamCID, upstreamToken)

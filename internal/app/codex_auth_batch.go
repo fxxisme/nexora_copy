@@ -69,6 +69,16 @@ type codexAuthBatchJobs struct {
 	items map[string]*codexAuthBatchProgress
 }
 
+const authBatchRetention = 30 * time.Minute
+
+func (j *codexAuthBatchJobs) pruneLocked(now time.Time) {
+	for id, item := range j.items {
+		if item.Done && now.Sub(item.updatedAt) >= authBatchRetention {
+			delete(j.items, id)
+		}
+	}
+}
+
 func (j *codexAuthBatchJobs) create(items []CodexAuthCredential, mode authBatchMode) (string, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -76,11 +86,7 @@ func (j *codexAuthBatchJobs) create(items []CodexAuthCredential, mode authBatchM
 		j.items = map[string]*codexAuthBatchProgress{}
 	}
 	now := time.Now()
-	for id, item := range j.items {
-		if item.Done && now.Sub(item.updatedAt) >= 30*time.Minute {
-			delete(j.items, id)
-		}
-	}
+	j.pruneLocked(now)
 	if len(j.items) >= 32 {
 		return "", errors.New("too many Codex authorization jobs")
 	}
@@ -120,14 +126,10 @@ func (j *codexAuthBatchJobs) finish(id string) {
 }
 
 func (j *codexAuthBatchJobs) get(id string) (codexAuthBatchProgress, bool) {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	p := j.items[id]
-	if p == nil || (p.Done && time.Since(p.updatedAt) >= 30*time.Minute) {
-		return codexAuthBatchProgress{}, false
+	copy, ok := j.getRaw(id)
+	if !ok {
+		return copy, false
 	}
-	copy := *p
-	copy.Items = append([]codexAuthBatchItem(nil), p.Items...)
 	for i := range copy.Items {
 		copy.Items[i].Export = nil
 		copy.Items[i].Credential = nil
@@ -247,7 +249,8 @@ func (j *codexAuthBatchJobs) getRaw(id string) (codexAuthBatchProgress, bool) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	p := j.items[id]
-	if p == nil || (p.Done && time.Since(p.updatedAt) >= 30*time.Minute) {
+	if p == nil || (p.Done && time.Since(p.updatedAt) >= authBatchRetention) {
+		delete(j.items, id)
 		return codexAuthBatchProgress{}, false
 	}
 	copy := *p
@@ -371,6 +374,9 @@ func codexTokenMetadata(accessToken, idToken string) map[string]string {
 		}
 		if out["email"] == "" {
 			out["email"] = strAny(claims["email"], "")
+			if profile, ok := claims["https://api.openai.com/profile"].(map[string]any); ok && out["email"] == "" {
+				out["email"] = strAny(profile["email"], "")
+			}
 		}
 		if out["chatgpt_user_id"] == "" {
 			out["chatgpt_user_id"] = strAny(claims["sub"], "")

@@ -37,7 +37,7 @@ func TestRegistrationDeliveryPreservesCredentialsAndUpdatesByEmail(t *testing.T)
 			email := "DELIVERED@example.com"
 			if err := s.store.SaveAccounts([]Account{{
 				Email: &email, AccessToken: "old-token", GroupID: group.ID, Proxy: "direct",
-				Status: "正常", Quota: 4, Success: 7, Fail: 2,
+				Status: "active", Quota: 4, Success: 7, Fail: 2,
 			}}); err != nil {
 				t.Fatal(err)
 			}
@@ -90,7 +90,7 @@ func TestRegistrationDeliveryAddsCompletedAccountAndClearsRecovery(t *testing.T)
 		t.Fatalf("new account delivery status=%d", response.Code)
 	}
 	accounts := s.store.LoadAccounts()
-	if len(accounts) != 1 || accounts[0].Status != "正常" || !accounts[0].ImageQuotaUnknown ||
+	if len(accounts) != 1 || accounts[0].Status != "active" || !accounts[0].ImageQuotaUnknown ||
 		s.register.hasRecoveryEmail(email) || s.register.pendingPasswordForEmail(email) != "" {
 		t.Fatal("completed account was not persisted or recovery was retained")
 	}
@@ -131,7 +131,7 @@ func TestRegistrationDeliveryRejectsInvalidOrUnauthorizedPayload(t *testing.T) {
 	}
 	body, _ := json.Marshal(base)
 	response := deliverRegistrationFixture(s, string(body), s.cfg.AuthKey)
-	if response.Code != http.StatusConflict || len(s.store.LoadAccounts()) != 1 ||
+	if response.Code != http.StatusOK || len(s.store.LoadAccounts()) != 2 ||
 		ptrString(s.store.LoadAccounts()[0].Email) != email {
 		t.Fatal("delivery reassigned another mailbox's token")
 	}
@@ -178,7 +178,7 @@ func TestRegistrationDeliveryAcceptsTokenBeforeOptionalCredentials(t *testing.T)
 					t.Fatal("credential supplementation duplicated the email")
 				}
 				a := accounts[0]
-				if a.Status != "正常" || !a.RegistrationCompleted || !a.ImageQuotaUnknown || a.SourceType != source ||
+				if a.Status != "active" || !a.RegistrationCompleted || !a.ImageQuotaUnknown || a.SourceType != source ||
 					a.AccessToken != input["accessToken"] || ptrString(a.RefreshToken) != "delivered-refresh" {
 					t.Fatal("partial delivery lost the registered account")
 				}
@@ -213,8 +213,8 @@ func TestRegistrationDeliveryAcceptsTokenBeforeOptionalCredentials(t *testing.T)
 }
 
 func TestTokenOnlyDeliveryPreservesExistingManagementAndCredentials(t *testing.T) {
-	for _, status := range []string{"正常", "封号", "禁用", "异常"} {
-		t.Run(status, func(t *testing.T) {
+	for _, status := range []AccountStatus{AccountActive, AccountBanned, AccountDisabled, AccountAbnormal} {
+		t.Run(string(status), func(t *testing.T) {
 			s := pendingRecoveryTestServer(t)
 			group, err := s.store.SaveAccountGroup(accountGroupInput{Name: "preserved"})
 			if err != nil {
@@ -311,7 +311,7 @@ func TestRegistrationDeliveryRejectsInvalidArrayWithoutPartialWrites(t *testing.
 		t.Run(kind, func(t *testing.T) {
 			s := pendingRecoveryTestServer(t)
 			email := "existing@example.com"
-			if err := s.store.SaveAccounts([]Account{{Email: &email, AccessToken: "existing-token", Status: "正常"}}); err != nil {
+			if err := s.store.SaveAccounts([]Account{{Email: &email, AccessToken: "existing-token", Status: "active"}}); err != nil {
 				t.Fatal(err)
 			}
 			items := []registrationDeliveryPayload{valid, {RegistrationID: "two", Email: "two@example.com", AccessToken: "token-two"}}
@@ -325,9 +325,10 @@ func TestRegistrationDeliveryRejectsInvalidArrayWithoutPartialWrites(t *testing.
 				items[1].Email = " ONE@EXAMPLE.COM "
 			case "duplicateToken":
 				items[1].AccessToken = items[0].AccessToken
+				want = http.StatusOK
 			case "foreignToken":
 				items[1].AccessToken = "existing-token"
-				want = http.StatusConflict
+				want = http.StatusOK
 			case "wrongKey":
 				key = "not-the-array-key"
 			case "empty":
@@ -348,6 +349,12 @@ func TestRegistrationDeliveryRejectsInvalidArrayWithoutPartialWrites(t *testing.
 				t.Fatalf("status=%d want=%d body=%s", response.Code, want, response.Body.String())
 			}
 			accounts := s.store.LoadAccounts()
+			if want == http.StatusOK {
+				if len(accounts) != 3 || accountEmailKey(accounts[1].Email) != items[0].Email || accountEmailKey(accounts[2].Email) != items[1].Email {
+					t.Fatal("shared token collapsed distinct emails")
+				}
+				accounts = accounts[:1]
+			}
 			if len(accounts) != 1 || accountEmailKey(accounts[0].Email) != email || accounts[0].AccessToken != "existing-token" {
 				t.Fatal("invalid array partially changed account storage")
 			}

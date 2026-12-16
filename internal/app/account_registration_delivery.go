@@ -56,7 +56,7 @@ func (s *Server) handleRegistrationDelivery(w http.ResponseWriter, r *http.Reque
 		writeErr(w, http.StatusBadRequest, "registration payload must contain 1 to 100 accounts")
 		return
 	}
-	seenIDs, seenEmails, seenTokens := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	seenIDs, seenEmails := map[string]bool{}, map[string]bool{}
 	records := make([]map[string]any, len(items))
 	incoming := make([]Account, len(items))
 	for i := range items {
@@ -79,11 +79,11 @@ func (s *Server) handleRegistrationDelivery(w http.ResponseWriter, r *http.Reque
 			writeErr(w, http.StatusBadRequest, "sourceType must be web or codex")
 			return
 		}
-		if seenIDs[item.RegistrationID] || seenEmails[item.Email] || seenTokens[item.AccessToken] {
-			writeErr(w, http.StatusBadRequest, "duplicate registration, email or token in delivery")
+		if seenIDs[item.RegistrationID] || seenEmails[item.Email] {
+			writeErr(w, http.StatusBadRequest, "duplicate registration or email in delivery")
 			return
 		}
-		seenIDs[item.RegistrationID], seenEmails[item.Email], seenTokens[item.AccessToken] = true, true, true
+		seenIDs[item.RegistrationID], seenEmails[item.Email] = true, true
 		record := map[string]any{"email": item.Email, "registration_completed": true, "access_token": item.AccessToken, "refresh_token": item.RefreshToken, "source_type": item.SourceType, "image_quota_unknown": true}
 		// Absent optional credentials preserve the receiving pool's saved values.
 		if item.Password != "" {
@@ -106,24 +106,13 @@ func (s *Server) handleRegistrationDelivery(w http.ResponseWriter, r *http.Reque
 	}
 	acknowledgements := make([]acknowledgement, len(items))
 	saved := make([]Account, 0, len(items))
-	added, updated, conflict := 0, 0, false
-	if err := s.store.UpdateAccounts(func(accounts []Account) []Account {
-		// Validate all identities before changing the first account. A conflict in
-		// the last item must leave earlier items and management fields untouched.
-		for _, item := range items {
-			for _, a := range accounts {
-				email := accountEmailKey(a.Email)
-				if a.AccessToken == item.AccessToken && email != "" && email != item.Email {
-					conflict = true
-					return accounts
-				}
-			}
-		}
+	added, updated := 0, 0
+	if err := s.store.updateIdentities(incoming, func(accounts []Account) []Account {
 		for i, item := range items {
 			ack := acknowledgement{RegistrationID: item.RegistrationID, Email: item.Email}
 			found := false
 			for j := range accounts {
-				if accountEmailKey(accounts[j].Email) == item.Email || accounts[j].AccessToken == item.AccessToken {
+				if accountEmailKey(accounts[j].Email) == item.Email {
 					mergeImportedAccount(&accounts[j], incoming[i], records[i], true)
 					accounts[j].AccessToken = incoming[i].AccessToken
 					accounts[j].IsSignupToken = incoming[i].IsSignupToken
@@ -152,10 +141,6 @@ func (s *Server) handleRegistrationDelivery(w http.ResponseWriter, r *http.Reque
 		return accounts
 	}); err != nil {
 		writeErr(w, http.StatusInternalServerError, "保存投递账号失败")
-		return
-	}
-	if conflict {
-		writeErr(w, http.StatusConflict, "投递令牌已属于其他邮箱")
 		return
 	}
 	s.clearCompletedRegisterRecovery(saved)

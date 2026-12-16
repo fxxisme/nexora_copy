@@ -32,7 +32,7 @@ func TestRecoverySessionRetriesTimedOutReadWithFreshDeadline(t *testing.T) {
 			s := pendingRecoveryTestServer(t)
 			email, password := "partial@example.com", "candidate"
 			account := Account{
-				AccessToken: "saved-token", Email: &email, Password: &password, Status: "正常",
+				AccessToken: "saved-token", Email: &email, Password: &password, Status: "active",
 				RegistrationCompleted: true, PasswordStatus: "unverified", MFAStatus: "pending",
 			}
 			if err := s.store.SaveAccounts([]Account{account}); err != nil {
@@ -87,7 +87,7 @@ func TestRecoverySessionRetriesTimedOutReadWithFreshDeadline(t *testing.T) {
 				t.Fatal("timed-out response body was not closed before retry")
 			}
 			got := s.store.LoadAccounts()[0]
-			if ctx.Err() != nil || got.AccessToken != account.AccessToken || got.Status != "正常" ||
+			if ctx.Err() != nil || got.AccessToken != account.AccessToken || got.Status != "active" ||
 				got.PasswordStatus != "unverified" || got.MFAStatus != "pending" || !s.hasRegisterRecovery(got) {
 				t.Fatal("read timeout changed the account or discarded its repair state")
 			}
@@ -132,7 +132,7 @@ func TestRepairExistingSessionCompletesPasswordAndMFA(t *testing.T) {
 		t.Run(map[bool]string{false: "complete", true: "keep-partial-on-failure"}[failPassword], func(t *testing.T) {
 			s := pendingRecoveryTestServer(t)
 			email, password := "partial@example.com", "candidate"
-			account := Account{AccessToken: "existing-token", Email: &email, Password: &password, SourceType: "web", Status: "异常", PasswordStatus: "unverified", MFAStatus: "pending"}
+			account := Account{AccessToken: "existing-token", Email: &email, Password: &password, SourceType: "web", Status: "abnormal", PasswordStatus: "unverified", MFAStatus: "pending"}
 			if err := s.store.SaveAccounts([]Account{account}); err != nil {
 				t.Fatal(err)
 			}
@@ -180,10 +180,10 @@ func TestRepairExistingSessionCompletesPasswordAndMFA(t *testing.T) {
 				t.Fatal("password setup not called once")
 			}
 			if failPassword {
-				if err == nil || got.Status != "异常" || enrolls != 0 || !s.hasRegisterRecovery(got) {
+				if err == nil || got.Status != "abnormal" || enrolls != 0 || !s.hasRegisterRecovery(got) {
 					t.Fatal("failed password setup lost recovery state")
 				}
-			} else if err != nil || got.Status != "正常" || got.PasswordStatus != "confirmed" || got.MFAStatus != "enabled" || ptrString(got.MFASecret) == "" || enrolls != 1 || s.hasRegisterRecovery(got) {
+			} else if err != nil || got.Status != "active" || got.PasswordStatus != "confirmed" || got.MFAStatus != "enabled" || ptrString(got.MFASecret) == "" || enrolls != 1 || s.hasRegisterRecovery(got) {
 				t.Fatalf("incomplete repair: err=%v status=%s", err, got.Status)
 			}
 		})

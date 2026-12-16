@@ -8,14 +8,25 @@ import { Button } from "@/components/ui/button";
 import { Calendar } from "@/components/ui/calendar";
 import { Field } from "@/components/ui/field";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { cn } from "@/lib/utils";
 
 type DateRangeFilterProps = {
   startDate: string;
   endDate: string;
   onChange: (startDate: string, endDate: string) => void;
+  placeholder?: string;
+  className?: string;
+  triggerClassName?: string;
 };
 
-export function DateRangeFilter({ startDate, endDate, onChange }: DateRangeFilterProps) {
+export function DateRangeFilter({
+  startDate,
+  endDate,
+  onChange,
+  placeholder = "选择日期范围",
+  className,
+  triggerClassName,
+}: DateRangeFilterProps) {
   const selected: DateRange | undefined = startDate
     ? {
         from: parse(startDate, "yyyy-MM-dd", new Date()),
@@ -23,13 +34,17 @@ export function DateRangeFilter({ startDate, endDate, onChange }: DateRangeFilte
       }
     : undefined;
 
-  const label = startDate ? `${startDate} 至 ${endDate || startDate}` : "选择日期范围";
+  const label = startDate ? `${startDate} 至 ${endDate || startDate}` : placeholder;
 
   return (
-    <Field className="w-[240px]">
+    <Field className={cn("w-[240px]", className)}>
       <Popover>
         <PopoverTrigger asChild>
-          <Button variant="outline" className="h-10 justify-start rounded-xl border-stone-200 bg-white px-3 font-normal text-stone-700">
+          <Button
+            variant="outline"
+            aria-label={startDate ? `${placeholder}：${label}` : placeholder}
+            className={cn("h-10 justify-start rounded-xl border-stone-200 bg-white px-3 font-normal text-stone-700", triggerClassName)}
+          >
             <CalendarIcon className="size-4 text-stone-400" />
             {label}
           </Button>

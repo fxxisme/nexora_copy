@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -26,6 +27,9 @@ func (s *Server) accountLoginProxyRoute(ctx context.Context, account Account) (p
 }
 
 func (s *Server) newAccountLoginClient(ctx context.Context, account Account) (*UpstreamClient, error) {
+	if s.accountLoginClientFactory != nil {
+		return s.accountLoginClientFactory(ctx, account)
+	}
 	route, err := s.accountLoginProxyRoute(ctx, account)
 	if err != nil {
 		return nil, err
@@ -139,8 +143,8 @@ func accountRepairTargets(accounts []Account, pending []string) []accountRepairT
 	targets := []accountRepairTarget{}
 	seen := map[string]bool{}
 	for _, account := range accounts {
-		credentialPending := account.RegistrationCompleted && !registerCredentialsComplete(account) && account.Status == "正常"
-		if (account.Status != "异常" && !credentialPending) || account.AccessToken == "" {
+		credentialPending := account.RegistrationCompleted && !registerCredentialsComplete(account) && account.Status == AccountActive
+		if (account.Status != AccountAbnormal && !credentialPending) || account.AccessToken == "" || account.StatusReason == reasonIdentity {
 			continue
 		}
 		email := strings.TrimSpace(ptrString(account.Email))
@@ -199,9 +203,9 @@ func (s *Server) repairAccountTarget(ctx context.Context, target accountRepairTa
 			if route.NodeID != "" && s.store != nil {
 				_ = s.store.recordProxyNodeRuntimeResult(route, true)
 			}
-			return nil
+			return s.finishAccountRepair(ctx, target)
 		}
-		if ctx.Err() != nil || !isTransientRegisterNetworkError(err) || route.NodeID == "" || !strings.HasPrefix(ref, "group:") {
+		if isAccountDeactivatedError(err) || isIdentityVerificationError(err) || ctx.Err() != nil || !isTransientRegisterNetworkError(err) || route.NodeID == "" || !strings.HasPrefix(ref, "group:") {
 			return redactProxyTransportError(err, route.URL)
 		}
 		if s.store != nil {
@@ -220,6 +224,53 @@ func (s *Server) repairAccountTarget(ctx context.Context, target accountRepairTa
 		s.register.appendLog(fmt.Sprintf("[任务%d] %s 代理节点[%s]连接失败，切换到[%s]重试", index, target.email, route.NodeID, next.NodeID), "yellow")
 		route = next
 	}
+}
+
+// Saving account details alone does not verify an imported identity. Keep
+// reconciliation outside the retry loop so a failed check cannot repeat login.
+func (s *Server) finishAccountRepair(ctx context.Context, target accountRepairTarget) error {
+	observed := target.account
+	if observed.Email == nil && target.email != "" {
+		observed.Email = &target.email
+	}
+	load := func() (Account, error) {
+		current, found, err := s.store.resolveAccount(observed)
+		if err != nil {
+			return Account{}, errors.New("无法确认修复后的号池状态")
+		}
+		if !found || (accountEmailKey(observed.Email) != "" && accountEmailKey(current.Email) != accountEmailKey(observed.Email)) {
+			return Account{}, errors.New("原账号已删除或邮箱已变更，无法确认修复结果")
+		}
+		return current, nil
+	}
+	current, err := load()
+	if err != nil {
+		return err
+	}
+	if current.Status == AccountAbnormal && current.ImportPendingStatus != "" {
+		if accountEmailKey(current.Email) == "" {
+			return errImportNoEmail
+		}
+		observed = current
+		reportAccountRepairProgress(ctx, "核验导入邮箱并更新号池")
+		if err := s.refreshAccountInfo(ctx, current); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("号池核验未完成：%s", accountFailureReason(err))
+		}
+		current, err = load()
+		if err != nil {
+			return err
+		}
+	}
+	if current.ImportPendingStatus != "" {
+		return errors.New("导入邮箱尚未核验通过")
+	}
+	if current.Status != AccountActive && current.Status != AccountLimited {
+		return fmt.Errorf("修复后号池状态为「%s」", current.Status)
+	}
+	return nil
 }
 
 func (s *Server) repairAccountTargetOnRoute(ctx context.Context, target accountRepairTarget, index int, route proxyRoute, ref string) error {

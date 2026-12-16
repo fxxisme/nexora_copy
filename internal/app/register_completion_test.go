@@ -70,7 +70,7 @@ func TestRegisterSuccessCountPrecedesCredentialCompletion(t *testing.T) {
 			accounts := s.store.LoadAccounts()
 			if state.Stats.Success != 1 || state.Stats.Fail != 0 || state.Stats.Running != 1 ||
 				len(accounts) != 1 || accounts[0].AccessToken != "saved-token" || ptrString(accounts[0].RefreshToken) != "saved-refresh" ||
-				accounts[0].Status != "正常" || !accounts[0].RegistrationCompleted {
+				accounts[0].Status != "active" || !accounts[0].RegistrationCompleted {
 				t.Fatal("token persistence did not increment success while credentials were still running")
 			}
 			if cancelCompletion {
@@ -87,7 +87,7 @@ func TestRegisterSuccessCountPrecedesCredentialCompletion(t *testing.T) {
 			accounts = s.store.LoadAccounts()
 			if state.Stats.Success != 1 || state.Stats.Fail != 0 || state.Stats.Done != 1 || state.Stats.Running != 0 ||
 				len(state.Failures) != 0 || len(accounts) != 1 || accounts[0].AccessToken != "saved-token" ||
-				!s.register.hasRecoveryEmail(mailbox.Address) || s.pendingRepairCount() != 1 || accounts[0].Status != "正常" {
+				!s.register.hasRecoveryEmail(mailbox.Address) || s.pendingRepairCount() != 1 || accounts[0].Status != "active" {
 				t.Fatal("optional completion failure lost a token, counted twice or became a registration failure")
 			}
 			pool := newAccountPool(&Config{})
@@ -98,7 +98,7 @@ func TestRegisterSuccessCountPrecedesCredentialCompletion(t *testing.T) {
 				len(selectAbnormalAccounts(accounts, []string{mailbox.Address})) != 1 {
 				t.Fatal("normal account with pending credentials missing from repair selection")
 			}
-			if err := s.reconcileRegisterRecoveryAccounts(); err != nil || s.store.LoadAccounts()[0].Status != "正常" {
+			if err := s.reconcileRegisterRecoveryAccounts(); err != nil || s.store.LoadAccounts()[0].Status != "active" {
 				t.Fatal("restart reconciliation incorrectly marked token-success account abnormal")
 			}
 		})
@@ -185,7 +185,7 @@ func TestRegisteredTokenRepairReusesSavedLoginWithoutRegistration(t *testing.T) 
 		t.Fatal(err)
 	}
 	accounts := s.store.LoadAccounts()
-	if len(accounts) != 1 || accounts[0].AccessToken != "password-token" || accounts[0].Status != "正常" ||
+	if len(accounts) != 1 || accounts[0].AccessToken != "password-token" || accounts[0].Status != "active" ||
 		!registerCredentialsComplete(accounts[0]) || s.register.hasRecoveryEmail(email) || s.pendingRepairCount() != 0 ||
 		requests["/backend-api/me"] != 1 {
 		t.Fatal("registered token repair failed to complete and clear credentials without restarting registration")
@@ -195,16 +195,21 @@ func TestRegisteredTokenRepairReusesSavedLoginWithoutRegistration(t *testing.T) 
 func TestRegisterTokenReimportUpdatesEmailWithoutDuplicatingAccount(t *testing.T) {
 	s := pendingRecoveryTestServer(t)
 	email := "email-only@example.com"
-	for _, token := range []string{"first-token", "second-token"} {
-		if err := s.register.importRegisterAccount(map[string]any{"email": email, "access_token": token, "source_type": "web"}); err != nil {
+	var originalID int64
+	for i, source := range []string{"web", "codex"} {
+		token := []string{"first-token", "second-token"}[i]
+		if err := s.register.importRegisterAccount(map[string]any{"email": email, "access_token": token, "source_type": source}); err != nil {
 			t.Fatal(err)
+		}
+		if i == 0 {
+			originalID = s.store.LoadAccounts()[0].ID
 		}
 	}
 	accounts := s.store.LoadAccounts()
-	if len(accounts) != 1 || accounts[0].AccessToken != "second-token" {
+	if len(accounts) != 1 || accounts[0].ID != originalID || accounts[0].SourceType != "codex" || accounts[0].AccessToken != "second-token" {
 		t.Fatal("updated token created a duplicate email")
 	}
-	if err := s.register.importRegisterAccount(map[string]any{"email": "other@example.com", "access_token": "second-token"}); err == nil {
+	if err := s.register.importRegisterAccount(map[string]any{"email": "other@example.com", "access_token": "second-token"}); err != nil || len(s.store.LoadAccounts()) != 2 {
 		t.Fatal("token assigned to another email overwrote the account")
 	}
 }

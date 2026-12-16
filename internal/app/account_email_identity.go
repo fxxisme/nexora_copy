@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/mail"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -105,10 +106,8 @@ func (s *Server) accountByEmail(email string) *Account {
 	if key == "" {
 		return nil
 	}
-	for _, account := range s.store.LoadAccounts() {
-		if accountEmailKey(account.Email) == key {
-			return &account
-		}
+	if account, ok, _ := s.store.AccountByEmail(key); ok {
+		return &account
 	}
 	return nil
 }
@@ -122,14 +121,54 @@ func redactAccountManagementError(err error, account Account, proxy string) stri
 	return truncateText(message, 500)
 }
 func (s *Server) refreshAccountByEmail(ctx context.Context, snapshot Account) error {
-	current := s.accountByEmail(ptrString(snapshot.Email))
-	if current == nil {
+	if snapshot.ID <= 0 || accountEmailKey(snapshot.Email) == "" {
+		return errImportChanged
+	}
+	current, ok, err := s.store.AccountByID(snapshot.ID)
+	if err != nil {
+		return errors.New("读取账号失败")
+	}
+	if !ok || accountEmailKey(current.Email) != accountEmailKey(snapshot.Email) {
 		return errors.New("account not found")
 	}
-	if err := s.refreshAccountInfo(ctx, *current); err != nil {
-		return errors.New(redactAccountManagementError(err, *current, s.cfg.Proxy))
+	if err := s.refreshAccountInfo(ctx, current); err != nil {
+		return errors.New(redactAccountManagementError(err, current, s.cfg.Proxy))
 	}
 	return nil
+}
+
+// An unidentified row cannot be addressed by email. Restrict this exception
+// to a single ID and check the email again under the row lock.
+func (s *Server) handleDeleteUnidentifiedAccount(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	if r.Method != http.MethodDelete {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	id, err := strconv.ParseInt(strings.TrimPrefix(r.URL.Path, "/api/accounts/unidentified/"), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, http.StatusBadRequest, "无效的账号 ID")
+		return
+	}
+	removed := false
+	err = s.store.UpdateAccountByID(id, func(rows []Account) []Account {
+		if accountEmailKey(rows[0].Email) != "" || rows[0].ImageInflight > 0 {
+			return rows
+		}
+		removed = true
+		return nil
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "删除未识别邮箱记录失败")
+		return
+	}
+	if !removed {
+		writeErr(w, http.StatusConflict, "记录已变更或正在使用，请刷新列表")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int{"removed": 1})
 }
 
 // Hold recovery/MFA locks through deletion. An active repair must finish first;
@@ -165,7 +204,7 @@ func (s *Server) deleteAccountsByEmail(ctx context.Context, emails []string) (in
 	if s.register != nil {
 		s.register.mu.Lock()
 		defer s.register.mu.Unlock()
-		cfg = s.register.snapshotLocked()
+		cfg = s.register.cfg
 	}
 	next, removed, err := s.store.deleteAccountEmails(targets, cfg)
 	if err == nil && s.register != nil {
@@ -180,7 +219,11 @@ func (s *Server) deleteAccountsByEmail(ctx context.Context, emails []string) (in
 func (s *Store) deleteAccountEmails(targets map[string]bool, fallback RegisterConfig) (RegisterConfig, int, error) {
 	next := fallback
 	removed := map[string]bool{}
-	err := replaceCollectionRows(s, accountRows, func(accounts []Account) []Account {
+	emails := make([]string, 0, len(targets))
+	for email := range targets {
+		emails = append(emails, email)
+	}
+	err := s.mutateIdentities(nil, emails, func(accounts []Account) []Account {
 		out := make([]Account, 0, len(accounts))
 		for _, account := range accounts {
 			key := accountEmailKey(account.Email)
@@ -191,26 +234,12 @@ func (s *Store) deleteAccountEmails(targets map[string]bool, fallback RegisterCo
 			}
 		}
 		return out
-	}, func(account Account) (string, error) {
-		if account.AccessToken == "" {
-			return "", errors.New("account access_token is required")
-		}
-		return hashKey(account.AccessToken), nil
-	}, func(_, _ []Account, tx *sql.Tx) error {
-		query := "SELECT payload FROM app_documents WHERE name = " + s.bind(1)
-		if s.backend == "postgres" {
-			query += " FOR UPDATE"
-		}
-		var raw string
-		err := tx.QueryRow(query, "register.json").Scan(&raw)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	}, func(tx *sql.Tx) error {
+		doc, err := s.registerDocumentTx(tx, fallback)
+		if err != nil {
 			return err
 		}
-		if err == nil {
-			if err = json.Unmarshal([]byte(raw), &next); err != nil {
-				return err
-			}
-		}
+		next = doc.cfg
 		passwords := make([]registerPendingPassword, 0, len(next.PendingPasswords))
 		for _, item := range next.PendingPasswords {
 			key := normalizeAccountEmail(item.Email)
@@ -237,15 +266,72 @@ func (s *Store) deleteAccountEmails(targets map[string]bool, fallback RegisterCo
 				return err
 			}
 		}
-		data, err := json.Marshal(next)
-		if err != nil {
-			return err
-		}
-		_, err = tx.Exec("INSERT INTO app_documents (name,payload) VALUES ("+s.bind(1)+","+s.bind(2)+") ON CONFLICT (name) DO UPDATE SET payload=EXCLUDED.payload", "register.json", string(data))
-		return err
+		return s.saveRecoveryTx(tx, doc, next)
 	})
 	if err != nil {
 		return fallback, 0, err
 	}
 	return next, len(removed), nil
+}
+
+type registerDocument struct {
+	cfg    RegisterConfig
+	raw    map[string]json.RawMessage
+	exists bool
+}
+
+// Read under the account collection lock. Patch only the two checkpoint
+// arrays, preserving unrelated settings and fields from other app versions.
+func (s *Store) registerDocumentTx(tx *sql.Tx, fallback RegisterConfig) (registerDocument, error) {
+	var doc registerDocument
+	query := "SELECT payload FROM app_documents WHERE name='register.json'"
+	if s.backend == "postgres" {
+		query += " FOR UPDATE"
+	}
+	var data []byte
+	err := tx.QueryRow(query).Scan(&data)
+	if errors.Is(err, sql.ErrNoRows) {
+		fallback.Logs = nil
+		data, err = json.Marshal(fallback)
+	} else {
+		doc.exists = err == nil
+	}
+	if err != nil {
+		return doc, err
+	}
+	if err := json.Unmarshal(data, &doc.cfg); err != nil {
+		return doc, err
+	}
+	if err := json.Unmarshal(data, &doc.raw); err != nil {
+		return doc, err
+	}
+	return doc, nil
+}
+
+func (s *Store) saveRecoveryTx(tx *sql.Tx, doc registerDocument, next RegisterConfig) error {
+	if doc.raw == nil {
+		return errors.New("invalid register document")
+	}
+	for key, values := range map[string]any{"pending_passwords": next.PendingPasswords, "recovery_emails": next.RecoveryEmails} {
+		data, err := json.Marshal(values)
+		if err != nil {
+			return err
+		}
+		if string(data) == "null" || string(data) == "[]" {
+			delete(doc.raw, key)
+		} else {
+			doc.raw[key] = data
+		}
+	}
+	data, err := json.Marshal(doc.raw)
+	if err != nil {
+		return err
+	}
+	query := "UPDATE app_documents SET payload=" + s.bind(1) + " WHERE name='register.json'"
+	if !doc.exists {
+		// A concurrent first save must not be overwritten by the fallback.
+		query = "INSERT INTO app_documents(name,payload) VALUES ('register.json'," + s.bind(1) + ")"
+	}
+	_, err = tx.Exec(query, string(data))
+	return err
 }

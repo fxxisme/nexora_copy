@@ -164,7 +164,7 @@ func TestMFAEnrollmentSavesKeyBeforeActivation(t *testing.T) {
 	if err := s.store.SaveAccounts([]Account{{AccessToken: "token", Email: &email, MFAStatus: "pending"}}); err != nil {
 		t.Fatal(err)
 	}
-	err := s.register.enableRegisterMFAWithRequest(t.Context(), "token", func(path string, body map[string]string) (map[string]any, error) {
+	err := s.register.enableRegisterMFAWithRequest(t.Context(), s.store.LoadAccounts()[0], func(path string, body map[string]string) (map[string]any, error) {
 		if path == "/enroll" {
 			return map[string]any{"secret": secret, "session_id": "enrollment"}, nil
 		}
@@ -179,7 +179,7 @@ func TestMFAEnrollmentSavesKeyBeforeActivation(t *testing.T) {
 	if err == nil || ptrString(s.store.LoadAccounts()[0].MFASecret) != secret {
 		t.Fatal("activation disconnect discarded the enrollment key")
 	}
-	err = s.register.enableRegisterMFAWithRequest(t.Context(), "token", func(string, map[string]string) (map[string]any, error) {
+	err = s.register.enableRegisterMFAWithRequest(t.Context(), s.store.LoadAccounts()[0], func(string, map[string]string) (map[string]any, error) {
 		return nil, errors.New("HTTP 409")
 	})
 	account := s.store.LoadAccounts()[0]
@@ -194,14 +194,14 @@ func TestMFAEnrollmentRequiresSavedTokenAndPreservesEnabledKey(t *testing.T) {
 		t.Fatal("enrollment called without durable token or with MFA already enabled")
 		return nil, nil
 	}
-	if err := s.register.enableRegisterMFAWithRequest(t.Context(), "missing-token", request); err == nil {
+	if err := s.register.enableRegisterMFAWithRequest(t.Context(), Account{AccessToken: "missing-token"}, request); err == nil {
 		t.Fatal("enrollment accepted a missing token")
 	}
 	secret, email := "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", "partial@icloud.com"
 	if err := s.store.SaveAccounts([]Account{{AccessToken: "token", Email: &email, MFASecret: &secret, MFAStatus: "enabled"}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.register.enableRegisterMFAWithRequest(t.Context(), "token", request); err != nil {
+	if err := s.register.enableRegisterMFAWithRequest(t.Context(), s.store.LoadAccounts()[0], request); err != nil {
 		t.Fatal(err)
 	}
 }

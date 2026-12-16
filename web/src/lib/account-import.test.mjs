@@ -2,6 +2,15 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { normalizeAccountImportRecord, parseAccountImportJSON } from "./account-import.ts";
 
+test("preview and import keep invalid row numbers without rejected data", () => {
+  const result = parseAccountImportJSON([
+    { accessToken: "first" }, { password: "do-not-submit" }, { credentials: { token: "third" } }, null,
+  ], "batch.json");
+  assert.equal(result.rejected, 2);
+  assert.deepEqual(result.rows, [result.records[0], {}, result.records[1], {}]);
+  assert.deepEqual(result.rows.map(row => row.access_token), ["first", undefined, "third", undefined]);
+});
+
 test("standalone Web export array preserves credentials and source", () => {
   const input = [{ auth_mode: "web", email: "web@example.com", password: "fixture-password", mfa_secret: "FIXTURESECRET", tokens: { access_token: "at", refresh_token: "rt", id_token: "id" }, credentials: { access_token: "at", client_id: "web-client", chatgpt_user_id: "user-1", expires_at: "2026-12-01T00:00:00Z" } }];
   const { records, rejected } = parseAccountImportJSON(input, "codex-sub2api.json");

@@ -21,18 +21,19 @@ func TestAccountQuotaRefreshDue(t *testing.T) {
 		a    Account
 		due  bool
 	}{
-		{"normal zero", Account{Status: "正常", QuotaCheckedAt: fresh}, true},
-		{"limited", Account{Status: "限流", RateLimitResetAt: &future, QuotaCheckedAt: fresh}, true},
-		{"reset reached with quota remaining", Account{Status: "正常", Quota: 2, RateLimitResetAt: &past, QuotaCheckedAt: fresh}, true},
-		{"restore reached", Account{Status: "正常", Quota: 2, RestoreAt: &past, QuotaCheckedAt: fresh}, true},
-		{"daily fallback", Account{Status: "正常", Quota: 2, QuotaCheckedAt: old}, true},
-		{"legacy baseline", Account{Status: "正常", Quota: 2}, true},
-		{"fresh healthy", Account{Status: "正常", Quota: 2, RateLimitResetAt: &future, QuotaCheckedAt: fresh}, false},
-		{"fresh unknown", Account{Status: "正常", ImageQuotaUnknown: true, QuotaCheckedAt: fresh}, false},
-		{"invalid reset", Account{Status: "正常", Quota: 2, RestoreAt: quotaTestString("invalid"), QuotaCheckedAt: fresh}, false},
-		{"abnormal", Account{Status: "异常"}, false},
-		{"banned", Account{Status: "封号"}, false},
-		{"disabled", Account{Status: "禁用"}, false},
+		{"normal zero", Account{Status: "active", QuotaCheckedAt: fresh}, true},
+		{"limited", Account{Status: "limited", RateLimitResetAt: &future, QuotaCheckedAt: fresh}, false},
+		{"reset reached with quota remaining", Account{Status: "active", Quota: 2, RateLimitResetAt: &past, QuotaCheckedAt: fresh}, true},
+		{"restore reached", Account{Status: "active", Quota: 2, RestoreAt: &past, QuotaCheckedAt: fresh}, true},
+		{"daily fallback", Account{Status: "active", Quota: 2, QuotaCheckedAt: old}, true},
+		{"legacy baseline", Account{Status: "active", Quota: 2}, true},
+		{"fresh healthy", Account{Status: "active", Quota: 2, RateLimitResetAt: &future, QuotaCheckedAt: fresh}, false},
+		{"first unknown retry", Account{Status: "active", ImageQuotaUnknown: true, QuotaCheckedAt: fresh}, true},
+		{"persistent unknown backs off", Account{Status: "active", ImageQuotaUnknown: true, QuotaUnknownChecks: 6, QuotaCheckedAt: fresh}, false},
+		{"invalid reset", Account{Status: "active", Quota: 2, RestoreAt: quotaTestString("invalid"), QuotaCheckedAt: fresh}, false},
+		{"abnormal", Account{Status: "abnormal"}, false},
+		{"banned", Account{Status: "banned"}, false},
+		{"disabled", Account{Status: "disabled"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.a.AccessToken = "token"
@@ -53,11 +54,11 @@ func TestQuotaWatcherRestoresExhaustedAccountsOnStartup(t *testing.T) {
 	old := time.Now().Add(-24 * time.Hour).UTC().Format(time.RFC3339)
 	fresh := nowISO()
 	accounts := []Account{
-		{AccessToken: "local-zero", Status: "正常", QuotaCheckedAt: fresh},
-		{AccessToken: "upstream-zero", Status: "限流", RateLimitResetAt: &old},
-		{AccessToken: "fresh", Status: "正常", Quota: 2, QuotaCheckedAt: fresh},
-		{AccessToken: "disabled", Status: "禁用"},
-		{AccessToken: "failed", Status: "正常", QuotaCheckedAt: fresh},
+		{AccessToken: "local-zero", Status: "active", QuotaCheckedAt: fresh},
+		{AccessToken: "upstream-zero", Status: "limited", RateLimitResetAt: &old},
+		{AccessToken: "fresh", Status: "active", Quota: 2, QuotaCheckedAt: fresh},
+		{AccessToken: "disabled", Status: "disabled"},
+		{AccessToken: "failed", Status: "active", QuotaCheckedAt: fresh},
 	}
 	if err := store.SaveAccounts(accounts); err != nil {
 		t.Fatal(err)
@@ -65,8 +66,9 @@ func TestQuotaWatcherRestoresExhaustedAccountsOnStartup(t *testing.T) {
 	cfg := Config{ImageAccountConcurrency: 1}
 	s := &Server{store: store, accountPool: newAccountPool(&cfg)}
 	s.setAccountQuotaRefreshInterval(60)
-	if token, err := s.accountPool.pickTokenExcluding(accounts, false, "", map[string]bool{"fresh": true}); err == nil {
-		t.Fatalf("exhausted accounts unexpectedly selectable before refresh: %s", token)
+	accounts = store.LoadAccounts()
+	if token, err := s.pickAccountExcluding("gpt-image-2", "", map[string]bool{accountImageKey(accounts[2]): true}); err == nil {
+		t.Fatalf("exhausted accounts unexpectedly selectable before refresh: %v", token)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -115,15 +117,15 @@ func TestQuotaWatcherRestoresExhaustedAccountsOnStartup(t *testing.T) {
 	}
 	stored := store.LoadAccounts()
 	for _, a := range stored[:2] {
-		if a.Status != "正常" || a.Quota != 3 || a.QuotaCheckedAt == "" || accountQuotaRefreshDue(a, time.Now()) {
+		if a.Status != "active" || a.Quota != 3 || a.QuotaCheckedAt == "" || accountQuotaRefreshDue(a, time.Now()) {
 			t.Fatalf("recovered account = %+v", a)
 		}
 	}
-	if stored[4].Quota != 0 || stored[4].Status != "正常" {
+	if stored[4].Quota != 0 || stored[4].Status != "active" {
 		t.Fatalf("network failure changed quota/status: %+v", stored[4])
 	}
-	if token, err := s.accountPool.pickTokenExcluding(stored, false, "", map[string]bool{"fresh": true}); err != nil || token != "local-zero" {
-		t.Fatalf("recovered account not selectable: %q, %v", token, err)
+	if token, err := s.pickAccountExcluding("gpt-image-2", "", map[string]bool{accountImageKey(accounts[2]): true}); err != nil || token.AccessToken != "local-zero" {
+		t.Fatalf("recovered account not selectable: %v, %v", token, err)
 	}
 }
 
@@ -134,7 +136,7 @@ func TestQuotaRefreshRejectsConcurrentStateChanges(t *testing.T) {
 	}{
 		{"quota", func(a *Account) { a.Quota = 2 }},
 		{"usage", func(a *Account) { a.Success++ }},
-		{"disabled", func(a *Account) { a.Status = "禁用" }},
+		{"disabled", func(a *Account) { a.Status = "disabled" }},
 		{"newer check", func(a *Account) { a.QuotaCheckedAt = nowISO() }},
 		{"token rotated", func(a *Account) { a.AccessToken = "new-token" }},
 		{"refresh token rotated", func(a *Account) { a.RefreshToken = quotaTestString("new-rt") }},
@@ -143,7 +145,7 @@ func TestQuotaRefreshRejectsConcurrentStateChanges(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			store := NewStore(t.TempDir())
 			defer store.Close()
-			observed := Account{AccessToken: "token", Status: "正常", RefreshToken: quotaTestString("old-rt")}
+			observed := Account{AccessToken: "token", Status: "active", RefreshToken: quotaTestString("old-rt")}
 			if err := store.SaveAccounts([]Account{observed}); err != nil {
 				t.Fatal(err)
 			}
@@ -154,7 +156,7 @@ func TestQuotaRefreshRejectsConcurrentStateChanges(t *testing.T) {
 				t.Fatal(err)
 			}
 			s := &Server{store: store}
-			if err := s.applyAccountInfoRefresh(observed, Account{Status: "正常", Quota: 9}); err == nil {
+			if err := s.applyAccountInfoRefresh(observed, Account{Status: "active", Quota: 9}); err == nil {
 				t.Fatal("stale refresh succeeded")
 			}
 			if a := store.LoadAccounts()[0]; a.Quota == 9 {
@@ -169,15 +171,15 @@ func quotaTestString(value string) *string { return &value }
 func TestQuotaRefreshReplacesOldResetAndPersistsCheckTime(t *testing.T) {
 	old := "2026-11-04T00:00:00Z"
 	next := "2026-11-06T00:00:00Z"
-	for _, status := range []string{"正常", "限流"} {
+	for _, status := range []AccountStatus{AccountActive, AccountLimited} {
 		a := Account{Status: status, RestoreAt: &old, RateLimitResetAt: &old}
-		mergeRefreshedAccount(&a, Account{Status: "正常", Quota: 3, RestoreAt: &next, RateLimitResetAt: &next, QuotaCheckedAt: nowISO()})
-		if a.Status != "正常" || ptrString(a.RestoreAt) != next || ptrString(a.RateLimitResetAt) != next || a.QuotaCheckedAt == "" {
+		mergeRefreshedAccount(&a, Account{Status: "active", Quota: 3, RestoreAt: &next, RateLimitResetAt: &next, QuotaCheckedAt: nowISO()})
+		if a.Status != "active" || ptrString(a.RestoreAt) != next || ptrString(a.RateLimitResetAt) != next || a.QuotaCheckedAt == "" {
 			t.Fatalf("new quota window not retained: %+v", a)
 		}
-		mergeRefreshedAccount(&a, Account{Status: "正常", ImageQuotaUnknown: true, QuotaCheckedAt: nowISO()})
-		if a.RestoreAt != nil || a.RateLimitResetAt != nil || !a.ImageQuotaUnknown {
-			t.Fatalf("obsolete quota window not cleared: %+v", a)
+		mergeRefreshedAccount(&a, Account{Status: "active", ImageQuotaUnknown: true, QuotaCheckedAt: nowISO()})
+		if ptrString(a.RestoreAt) != next || ptrString(a.RateLimitResetAt) != next || !a.ImageQuotaUnknown || a.LastConfirmedQuota == nil || *a.LastConfirmedQuota != 3 || a.Quota != 3 {
+			t.Fatalf("last confirmed quota or window lost: %+v", a)
 		}
 	}
 }

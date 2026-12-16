@@ -16,7 +16,7 @@ func TestMFAEnrollment401ReauthorizesSameAccountOnce(t *testing.T) {
 			s := pendingRecoveryTestServer(t)
 			email, password := "mfa-repair@example.com", "confirmed-password"
 			account := Account{Email: &email, Password: &password, PasswordStatus: "confirmed",
-				AccessToken: "old-token", SourceType: "web", MFAStatus: "pending", RegistrationCompleted: true, Status: "正常"}
+				AccessToken: "old-token", SourceType: "web", MFAStatus: "pending", RegistrationCompleted: true, Status: "active"}
 			if strings.HasPrefix(scenario, "legacy-") {
 				secret := "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
 				account.MFASecret = &secret
@@ -130,7 +130,7 @@ func TestMFAEnrollment401ReauthorizesSameAccountOnce(t *testing.T) {
 				wantOldEnrolls = 0
 			}
 			if current == nil || !current.RegistrationCompleted || current.PasswordStatus != "confirmed" ||
-				ptrString(current.Password) != password || current.Status != "正常" || oldEnrolls != wantOldEnrolls {
+				ptrString(current.Password) != password || current.Status != "active" || oldEnrolls != wantOldEnrolls {
 				t.Fatal("MFA failure changed account registration, password or serving status")
 			}
 			if err != nil && strings.Contains(err.Error(), "opaque upstream") {
@@ -185,7 +185,7 @@ func TestMFAEnrollment401ReauthorizesSameAccountOnce(t *testing.T) {
 func TestMFAActivationResumesOriginalEnrollmentAfterRestart(t *testing.T) {
 	s := pendingRecoveryTestServer(t)
 	email := "resume-mfa@example.com"
-	if err := s.store.SaveAccounts([]Account{{Email: &email, AccessToken: "old-token", RegistrationCompleted: true, Status: "正常", MFAStatus: "pending"}}); err != nil {
+	if err := s.store.SaveAccounts([]Account{{Email: &email, AccessToken: "old-token", RegistrationCompleted: true, Status: "active", MFAStatus: "pending"}}); err != nil {
 		t.Fatal(err)
 	}
 	secret := "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
@@ -214,7 +214,7 @@ func TestMFAActivationResumesOriginalEnrollmentAfterRestart(t *testing.T) {
 			return nil, nil
 		}
 	}
-	if err := s.register.enableRegisterMFAWithRequest(t.Context(), "old-token", request); err == nil {
+	if err := s.register.enableRegisterMFAWithRequest(t.Context(), s.store.LoadAccounts()[0], request); err == nil {
 		t.Fatal("activation disconnect was ignored")
 	}
 	// Token rotation does not change the email identity or its enrollment.
@@ -227,7 +227,7 @@ func TestMFAActivationResumesOriginalEnrollmentAfterRestart(t *testing.T) {
 	firstActivation = false
 	reloaded := newRegisterService(t.TempDir(), s.store)
 	reloaded.server = s
-	if err := reloaded.enableRegisterMFAWithRequest(t.Context(), "new-token", request); err != nil {
+	if err := reloaded.enableRegisterMFAWithRequest(t.Context(), s.store.LoadAccounts()[0], request); err != nil {
 		t.Fatal(err)
 	}
 	current := s.accountByEmail(email)
@@ -242,7 +242,7 @@ func TestLegacyPendingMFASeedNeverReenrolls(t *testing.T) {
 	if err := s.store.SaveAccounts([]Account{{Email: &email, AccessToken: "old-token", MFAStatus: "pending", MFASecret: &secret}}); err != nil {
 		t.Fatal(err)
 	}
-	err := s.register.enableRegisterMFAWithRequest(context.Background(), "old-token", func(string, map[string]string) (map[string]any, error) {
+	err := s.register.enableRegisterMFAWithRequest(context.Background(), s.store.LoadAccounts()[0], func(string, map[string]string) (map[string]any, error) {
 		t.Fatal("legacy pending seed was overwritten through reenrollment")
 		return nil, nil
 	})
@@ -254,7 +254,7 @@ func TestLegacyPendingMFASeedNeverReenrolls(t *testing.T) {
 func TestDeleteAccountRemovesPrivateMFAEnrollment(t *testing.T) {
 	s := pendingRecoveryTestServer(t)
 	email := "deleted-mfa@example.com"
-	if err := s.store.SaveAccounts([]Account{{Email: &email, AccessToken: "old-token", Status: "异常"}}); err != nil {
+	if err := s.store.SaveAccounts([]Account{{Email: &email, AccessToken: "old-token", Status: "abnormal"}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.store.saveRegisterMFAEnrollment(registerMFAEnrollmentCheckpoint{

@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -45,6 +46,13 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			body["image_storage"] = settings
+		}
+		if raw, ok := body["log_retention_days"]; ok {
+			days, valid := raw.(float64)
+			if !valid || days < 0 || days > 36500 || days != float64(int(days)) {
+				writeErr(w, http.StatusBadRequest, "日志保留天数必须是 0 至 36500 的整数")
+				return
+			}
 		}
 		for k, v := range body {
 			s.cfg.Extra[k] = v
@@ -89,6 +97,9 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if v, ok := body["image_retention_days"]; ok {
 			s.cfg.ImageRetentionDays = intAny(v, s.cfg.ImageRetentionDays)
 		}
+		if v, ok := body["image_upload_timeout_secs"]; ok {
+			s.cfg.ImageUploadTimeoutSecs = min(3600, max(1, intAny(v, s.cfg.ImageUploadTimeoutSecs)))
+		}
 		if v, ok := body["image_poll_timeout_secs"]; ok {
 			s.cfg.ImagePollTimeoutSecs = intAny(v, s.cfg.ImagePollTimeoutSecs)
 		}
@@ -104,10 +115,16 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if v, ok := body["auto_remove_rate_limited_accounts"]; ok {
 			s.cfg.AutoRemoveRateLimitedAccounts = boolAny(v, false)
 		}
+		previousRetention := s.cfg.LogRetentionDays
+		if raw, ok := body["log_retention_days"]; ok {
+			s.cfg.LogRetentionDays = intAny(raw, previousRetention)
+		}
 		if err := s.saveConfig(); err != nil {
+			s.cfg.LogRetentionDays = previousRetention
 			writeErr(w, http.StatusInternalServerError, "保存应用设置失败")
 			return
 		}
+		s.logRetentionDays.Store(int64(s.cfg.LogRetentionDays))
 		writeJSON(w, 200, map[string]any{"config": s.configMap(false)})
 	default:
 		writeErr(w, 405, "method not allowed")
@@ -148,10 +165,13 @@ func (s *Server) handleSystemStatus(w http.ResponseWriter, r *http.Request) {
 			binOK = true
 		}
 	}
-	status := map[string]any{"ok": true, "version": s.version(), "storage": s.store.backend, "transport": transport, "curl_impersonate_bin": bin, "curl_impersonate_executable": binOK, "accounts": len(s.store.LoadAccounts()), "tasks": len(s.store.LoadTasks())}
-	if s.imageTasks != nil {
-		status["image_task_runner"] = s.imageTaskRunnerStatus()
+	var accounts, tasks int
+	if err := s.store.db.QueryRowContext(r.Context(), "SELECT (SELECT COUNT(*) FROM app_account_records),(SELECT COUNT(*) FROM app_image_tasks)").Scan(&accounts, &tasks); err != nil {
+		writeErr(w, 500, "读取系统统计失败")
+		return
 	}
+	status := map[string]any{"ok": true, "version": s.version(), "storage": s.store.backend, "transport": transport, "curl_impersonate_bin": bin, "curl_impersonate_executable": binOK, "accounts": accounts, "tasks": tasks, "performance": s.store.performanceStatus()}
+	status["image_task_runner"] = s.imageTaskRunnerStatus()
 	writeJSON(w, 200, status)
 }
 
@@ -578,15 +598,49 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAdmin(w, r); !ok {
 		return
 	}
-	typ := strings.TrimSpace(r.URL.Query().Get("type"))
-	startDate := strings.TrimSpace(r.URL.Query().Get("start_date"))
-	endDate := strings.TrimSpace(r.URL.Query().Get("end_date"))
-	status := strings.TrimSpace(r.URL.Query().Get("status"))
-	endpoint := strings.TrimSpace(r.URL.Query().Get("endpoint"))
-	model := strings.TrimSpace(r.URL.Query().Get("model"))
-	query := strings.TrimSpace(r.URL.Query().Get("q"))
-	items := s.logSvc.listFiltered(typ, startDate, endDate, status, endpoint, model, query, 200)
-	writeJSON(w, 200, map[string]any{"items": items})
+	params := r.URL.Query()
+	query := logQuery{
+		typ:       strings.TrimSpace(params.Get("type")),
+		startDate: strings.TrimSpace(params.Get("start_date")),
+		endDate:   strings.TrimSpace(params.Get("end_date")),
+		status:    strings.TrimSpace(params.Get("status")),
+		endpoint:  strings.TrimSpace(params.Get("endpoint")),
+		model:     strings.TrimSpace(params.Get("model")),
+		search:    strings.TrimSpace(params.Get("q")),
+	}
+	if params.Get("ids_only") == "true" {
+		ids, err := s.logSvc.listIDs(query)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "读取日志失败")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ids": ids})
+		return
+	}
+	page, _ := strconv.Atoi(params.Get("page"))
+	pageSize := 200
+	if value := params.Get("page_size"); value != "" {
+		pageSize, _ = strconv.Atoi(value)
+	}
+	if cursor, err := strconv.ParseInt(params.Get("cursor"), 10, 64); err == nil && cursor > 0 && s.logSvc.store != nil {
+		window, err := s.logSvc.store.logWindow(query, min(200, max(1, pageSize)), 0, cursor, params.Get("direction") == "prev")
+		if err != nil {
+			writeErr(w, 500, "读取日志失败")
+			return
+		}
+		if len(window.Items) > 0 {
+			window.Page = max(1, page)
+			window.Total = -1
+			writeJSON(w, 200, window)
+			return
+		}
+	}
+	result, err := s.logSvc.listPage(query, page, pageSize)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "读取日志失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
 }
 func (s *Server) handleLogsDelete(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAdmin(w, r); !ok {

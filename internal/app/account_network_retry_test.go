@@ -146,7 +146,7 @@ func TestPasswordRecoveryRetriesEligibilityAndOnlyBrowserStartup(t *testing.T) {
 		t.Run(fmt.Sprintf("afterSubmission=%t", afterSubmission), func(t *testing.T) {
 			s := pendingRecoveryTestServer(t)
 			email, password := "partial@icloud.com", "candidate-password"
-			account := Account{Email: &email, Password: &password, AccessToken: "old-at", Status: "异常"}
+			account := Account{Email: &email, Password: &password, AccessToken: "old-at", Status: "abnormal"}
 			if err := s.store.SaveAccounts([]Account{account}); err != nil {
 				t.Fatal(err)
 			}

@@ -107,7 +107,7 @@ func (p *iCloudAPIRegisterProvider) MarkFailed(mailbox *registerMailbox, reason 
 	}
 	email := strings.ToLower(strings.TrimSpace(mailbox.Address))
 	if p.service != nil {
-		for _, account := range p.service.loadCurrentAccounts() {
+		for _, account := range p.service.accountsForEmail(email) {
 			if strings.EqualFold(ptrString(account.Email), email) {
 				return
 			}

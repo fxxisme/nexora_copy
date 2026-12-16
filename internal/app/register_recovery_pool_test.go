@@ -2,24 +2,28 @@ package app
 
 import (
 	"errors"
+	"strings"
 	"testing"
 )
 
 func TestLegacyRegistrationTokensEnterPoolWithoutCredentials(t *testing.T) {
 	for _, tc := range []struct {
-		name, token, status, step, wantStatus string
-		registered, wantRegistered, serving   bool
+		name, token                         string
+		status                              AccountStatus
+		step                                string
+		wantStatus                          AccountStatus
+		registered, wantRegistered, serving bool
 	}{
-		{"credential-failed", "saved-token", "异常", "邮箱登录成功，但密码尚未确认: context deadline exceeded", "正常", false, true, true},
-		{"mfa-failed", "saved-token", "异常", "2FA 未完成: EOF", "正常", false, true, true},
-		{"already-normal", "saved-token", "正常", "密码和 2FA 待完成", "正常", false, true, true},
-		{"blank-token", " \t", "异常", "等待邮箱验证码超时", "异常", false, false, false},
-		{"banned", "saved-token", "封号", "密码和 2FA 待完成", "封号", false, true, false},
-		{"disabled", "saved-token", "禁用", "密码和 2FA 待完成", "禁用", false, true, false},
-		{"invalid-token", "saved-token", "异常", "校验现有登录会话失败: HTTP 401", "异常", false, true, false},
-		{"identity", "saved-token", "异常", "当前步骤 /verify-your-identity", "异常", false, true, false},
-		{"deactivated", "saved-token", "异常", "HTTP 403 code=account_deactivated", "异常", false, true, false},
-		{"subsequent-failure", "saved-token", "异常", "密码和 2FA 待完成", "异常", true, true, false},
+		{"credential-failed", "saved-token", "abnormal", "邮箱登录成功，但密码尚未确认: context deadline exceeded", "active", false, true, true},
+		{"mfa-failed", "saved-token", "abnormal", "2FA 未完成: EOF", "active", false, true, true},
+		{"already-normal", "saved-token", "active", "密码和 2FA 待完成", "active", false, true, true},
+		{"blank-token", " \t", "abnormal", "等待邮箱验证码超时", "abnormal", false, false, false},
+		{"banned", "saved-token", "banned", "密码和 2FA 待完成", "banned", false, true, false},
+		{"disabled", "saved-token", "disabled", "密码和 2FA 待完成", "disabled", false, true, false},
+		{"invalid-token", "saved-token", "abnormal", "校验现有登录会话失败: HTTP 401", "abnormal", false, true, false},
+		{"identity", "saved-token", "abnormal", "当前步骤 /verify-your-identity", "abnormal", false, true, false},
+		{"deactivated", "saved-token", "abnormal", "HTTP 403 code=account_deactivated", "abnormal", false, true, false},
+		{"subsequent-failure", "saved-token", "abnormal", "密码和 2FA 待完成", "abnormal", true, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := pendingRecoveryTestServer(t)
@@ -68,13 +72,13 @@ func TestLegacyRegistrationTokensEnterPoolWithoutCredentials(t *testing.T) {
 					t.Fatal("pooled account lost its repair target or was duplicated as tokenless")
 				}
 				// A later invalid-token response must survive reconciliation.
-				if err := s.recordReLoginFailure(tc.token, errors.New("HTTP 401 token_invalidated")); err != nil {
+				if err := s.recordObservedFailure(s.store.LoadAccounts()[0], errors.New("HTTP 401 token_invalidated")); err != nil {
 					t.Fatal(err)
 				}
 				if err := s.reconcileRegisterRecoveryAccounts(); err != nil {
 					t.Fatal(err)
 				}
-				if s.store.LoadAccounts()[0].Status != "异常" {
+				if s.store.LoadAccounts()[0].Status != "abnormal" {
 					t.Fatal("reconciliation revived a subsequently invalidated token")
 				}
 			}
@@ -85,7 +89,7 @@ func TestLegacyRegistrationTokensEnterPoolWithoutCredentials(t *testing.T) {
 func TestUnrelatedAbnormalAccountIsNotPromoted(t *testing.T) {
 	s := pendingRecoveryTestServer(t)
 	email := "unrelated@example.com"
-	if err := s.store.SaveAccounts([]Account{{AccessToken: "saved-token", Email: &email, Status: "异常"}}); err != nil {
+	if err := s.store.SaveAccounts([]Account{{AccessToken: "saved-token", Email: &email, Status: "abnormal"}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.register.recordRecoveryEmail("different@example.com", "密码和 2FA 待完成"); err != nil {
@@ -95,7 +99,57 @@ func TestUnrelatedAbnormalAccountIsNotPromoted(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := s.store.LoadAccounts()[0]
-	if got.Status != "异常" || got.RegistrationCompleted {
+	if got.Status != "abnormal" || got.RegistrationCompleted {
 		t.Fatal("unrelated abnormal account was treated as a partial registration")
+	}
+}
+
+func TestBannedPendingBecomeTokenlessPoolRecords(t *testing.T) {
+	s := pendingRecoveryTestServer(t)
+	for _, email := range []string{"first@example.com", "second@example.com"} {
+		if err := s.register.recordRecoveryEmail(email, "account_deactivated"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.register.recordRecoveryEmail("pending@example.com", "等待验证码"); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := s.reconcileRegisterRecoveryAccounts(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	accounts := s.store.LoadAccounts()
+	if len(accounts) != 2 {
+		t.Fatalf("pool rows=%d", len(accounts))
+	}
+	for _, a := range accounts {
+		if a.Status != "banned" || a.AccessToken != "" {
+			t.Fatal("invalid banned record")
+		}
+	}
+	if p := s.pendingRegisterAccountsFrom(accounts); len(p) != 1 || p[0].Email != "pending@example.com" {
+		t.Fatal("unexpected pending records")
+	}
+}
+
+func TestRepairFailureArchivesBeforeNextAttempt(t *testing.T) {
+	s := pendingRecoveryTestServer(t)
+	mailbox := &registerMailbox{Address: "terminal@example.com"}
+	for range 2 {
+		err := s.register.recordRegistrationContinuationFailure(mailbox, "", "", errors.New("account_deactivated"))
+		if err == nil {
+			t.Fatal("expected original failure")
+		}
+	}
+	rows := s.store.LoadAccounts()
+	if len(rows) != 1 || rows[0].Status != "banned" || rows[0].AccessToken != "" {
+		t.Fatal("terminal result not archived immediately")
+	}
+	if len(s.pendingRegisterAccounts()) != 0 || len(accountRepairTargets(rows, nil)) != 0 {
+		t.Fatal("terminal result was queued again")
+	}
+	if err := s.repairPendingRegistration(t.Context(), mailbox.Address); err == nil || !strings.Contains(err.Error(), "已进入号池") {
+		t.Fatalf("queued repair was not skipped: %v", err)
 	}
 }

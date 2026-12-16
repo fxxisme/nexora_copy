@@ -52,7 +52,7 @@ func TestWebAuthBatchImportUpsertsEmailAndPreservesAccountSettings(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.store.SaveAccounts([]Account{{AccessToken: "old-token", Email: &email, Password: &oldPassword, MFASecret: &oldSecret, Status: "异常", Type: "Plus", Quota: 4, Success: 9, Fail: 2, GroupID: group.ID, Proxy: "direct", CreatedAt: &created}}); err != nil {
+	if err := s.store.SaveAccounts([]Account{{AccessToken: "old-token", Email: &email, Password: &oldPassword, MFASecret: &oldSecret, Status: "abnormal", Type: "Plus", Quota: 4, Success: 9, Fail: 2, GroupID: group.ID, Proxy: "direct", CreatedAt: &created}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.register.savePendingPassword(email, "old-password", "待接续"); err != nil {
@@ -90,7 +90,7 @@ func TestWebAuthBatchImportUpsertsEmailAndPreservesAccountSettings(t *testing.T)
 		t.Fatalf("duplicate email or failed login imported: %d", len(accounts))
 	}
 	old, added := accounts[0], accounts[1]
-	if old.AccessToken != "new-token" || old.Status != "正常" || old.Type != "Plus" || old.Quota != 4 || old.Success != 9 || old.Fail != 2 || old.GroupID != group.ID || old.Proxy != "direct" || ptrString(old.CreatedAt) != created {
+	if old.AccessToken != "new-token" || old.Status != "active" || old.Type != "Plus" || old.Quota != 4 || old.Success != 9 || old.Fail != 2 || old.GroupID != group.ID || old.Proxy != "direct" || ptrString(old.CreatedAt) != created {
 		t.Fatal("upsert lost account settings or did not replace expired token")
 	}
 	if old.PasswordStatus != "confirmed" || old.MFAStatus != "enabled" || ptrString(old.Password) != "accepted-password" || ptrString(old.MFASecret) != "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ" || ptrString(old.RefreshToken) != "new-refresh" || ptrString(old.ClientID) != webOAuthClientID {
@@ -150,7 +150,7 @@ func TestWebAuthBatchImportRejectsIdentityConflictsAtomically(t *testing.T) {
 			s.mux = http.NewServeMux()
 			s.routes()
 			email := "original@example.com"
-			if err := s.store.SaveAccounts([]Account{{AccessToken: "conflicting-token", Email: &email, Status: "正常"}}); err != nil {
+			if err := s.store.SaveAccounts([]Account{{AccessToken: "conflicting-token", Email: &email, Status: "active"}}); err != nil {
 				t.Fatal(err)
 			}
 			bad := webAuthBatchTestResult("other@example.com", "conflicting-token")
@@ -158,10 +158,14 @@ func TestWebAuthBatchImportRejectsIdentityConflictsAtomically(t *testing.T) {
 				bad.Export.Email = "wrong@example.com"
 			}
 			id := addWebAuthBatchTestJob(t, s, authBatchModeWeb, true, webAuthBatchTestResult("new@example.com", "new-token"), bad)
-			if rec := callWebAuthBatchImport(s, id, "admin-key", http.MethodPost); rec.Code != 409 {
+			wantStatus, wantRows := 200, 3
+			if mismatch {
+				wantStatus, wantRows = 409, 1
+			}
+			if rec := callWebAuthBatchImport(s, id, "admin-key", http.MethodPost); rec.Code != wantStatus {
 				t.Fatalf("conflicting import status=%d", rec.Code)
 			}
-			if accounts := s.store.LoadAccounts(); len(accounts) != 1 || ptrString(accounts[0].Email) != email || accounts[0].AccessToken != "conflicting-token" {
+			if accounts := s.store.LoadAccounts(); len(accounts) != wantRows || ptrString(accounts[0].Email) != email || accounts[0].AccessToken != "conflicting-token" {
 				t.Fatal("conflicting batch partially changed records")
 			}
 		})
@@ -169,8 +173,8 @@ func TestWebAuthBatchImportRejectsIdentityConflictsAtomically(t *testing.T) {
 }
 
 func TestWebAuthBatchImportPreservesDisabledAndLimitedStatus(t *testing.T) {
-	for _, status := range []string{"禁用", "限流"} {
-		t.Run(status, func(t *testing.T) {
+	for _, status := range []AccountStatus{AccountDisabled, AccountBanned, AccountLimited} {
+		t.Run(string(status), func(t *testing.T) {
 			s := pendingRecoveryTestServer(t)
 			s.mux = http.NewServeMux()
 			s.routes()
@@ -189,16 +193,16 @@ func TestWebAuthBatchImportPreservesDisabledAndLimitedStatus(t *testing.T) {
 	}
 }
 
-func TestWebAuthBatchImportFillsTokenOnlyEmailAndMergesOldRecord(t *testing.T) {
+func TestWebAuthBatchImportLeavesUnidentifiedPeerAlone(t *testing.T) {
 	for _, withOldEmailRecord := range []bool{false, true} {
 		t.Run(map[bool]string{false: "token-only", true: "token-and-old-email"}[withOldEmailRecord], func(t *testing.T) {
 			s := pendingRecoveryTestServer(t)
 			s.mux = http.NewServeMux()
 			s.routes()
-			accounts := []Account{{AccessToken: "new-token", Status: "正常"}}
+			accounts := []Account{{AccessToken: "new-token", Status: "active"}}
 			email := "existing@example.com"
 			if withOldEmailRecord {
-				accounts = append(accounts, Account{Email: &email, AccessToken: "old-token", Status: "异常", Type: "Plus", Success: 7, Proxy: "direct"})
+				accounts = append(accounts, Account{Email: &email, AccessToken: "old-token", Status: "abnormal", Type: "Plus", Success: 7, Proxy: "direct"})
 			}
 			if err := s.store.SaveAccounts(accounts); err != nil {
 				t.Fatal(err)
@@ -208,10 +212,10 @@ func TestWebAuthBatchImportFillsTokenOnlyEmailAndMergesOldRecord(t *testing.T) {
 				t.Fatalf("import status=%d", rec.Code)
 			}
 			got := s.store.LoadAccounts()
-			if len(got) != 1 || ptrString(got[0].Email) != email || got[0].AccessToken != "new-token" {
-				t.Fatal("token-only import did not merge into one identified account")
+			if len(got) != 2 || got[0].Email != nil || ptrString(got[1].Email) != email || got[1].AccessToken != "new-token" {
+				t.Fatal("import changed the unidentified peer")
 			}
-			if withOldEmailRecord && (got[0].Type != "Plus" || got[0].Success != 7 || got[0].Proxy != "direct") {
+			if withOldEmailRecord && (got[1].Type != "Plus" || got[1].Success != 7 || got[1].Proxy != "direct") {
 				t.Fatal("merging token-only duplicate lost original account settings")
 			}
 		})

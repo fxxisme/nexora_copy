@@ -1,9 +1,9 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { AlertCircle, Ban, CheckCircle2, Clock3, Coins, LoaderCircle, Users } from "lucide-react";
+import { Activity, AlertCircle, CheckCircle2, Coins, Layers, LoaderCircle, Users } from "lucide-react";
 
-import { fetchDashboard, type DashboardRange, type DashboardResponse } from "@/lib/api";
+import { fetchAccountHealth, fetchDashboard, type AccountHealthStats, type DashboardRange, type DashboardResponse } from "@/lib/api";
 import { useAuthGuard } from "@/lib/use-auth-guard";
 
 const ranges: DashboardRange[] = ["24h", "7d", "30d"];
@@ -118,6 +118,67 @@ function CallsChart({ data }: { data: DashboardResponse }) {
   </div>;
 }
 
+function PoolHealth({ accounts }: { accounts?: DashboardResponse["accounts"] }) {
+  const [stats, setStats] = useState<AccountHealthStats>();
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let stopped = false;
+    let busy = false;
+    const update = async () => {
+      if (document.hidden || busy) return;
+      busy = true;
+      try {
+        const data = await fetchAccountHealth();
+        if (!stopped) { setStats(data); setFailed(false); }
+      } catch {
+        if (!stopped) { setStats(undefined); setFailed(true); }
+      } finally {
+        busy = false;
+      }
+    };
+    void update();
+    const timer = window.setInterval(update, 15000);
+    document.addEventListener("visibilitychange", update);
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", update);
+    };
+  }, []);
+  const total = stats?.total ?? accounts?.total;
+  const uncounted = stats?.uncounted_quota ?? accounts?.unknown_quota;
+  const remaining = stats?.remaining_quota ?? accounts?.remaining_quota;
+  const metrics = [
+    ["可用账号 / 总数", stats ? `${stats.available.toLocaleString()} / ${total?.toLocaleString() ?? "—"}` : "—", "符合普通生图条件且仍有空闲槽位的账号 / 全部账号", Users, "bg-sky-100 text-sky-700"],
+    [uncounted ? "已知剩余额度" : "剩余图片额度", uncounted && uncounted === total ? "—" : remaining, "全池已知图片额度，不含额度未知及不限额账号", Coins, "bg-cyan-100 text-cyan-700"],
+    ["使用中账号", stats?.in_use, "正在占用生图槽位的账号", Activity, "bg-indigo-100 text-indigo-700"],
+    ["空闲并发槽位", stats?.free_slots, "普通生图当前可用的并发数", Layers, "bg-teal-100 text-teal-700"],
+    ["今日生图成功率", stats?.completed ? `${(stats.success * 100 / stats.completed).toFixed(1)}%` : "—",
+      `今日生图和编辑请求：${stats?.success ?? 0} / ${stats?.completed ?? 0}，部分成功计为成功`, CheckCircle2, "bg-emerald-100 text-emerald-700"],
+    ["刷新失败", stats?.refresh_failed, "最近一次刷新失败的账号", AlertCircle, "bg-rose-100 text-rose-700"],
+  ] as const;
+  return (
+    <section aria-label="号池实时状态">
+      {failed && <p role="status" className="mb-2 text-xs text-amber-600">统计暂不可用</p>}
+      <dl className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
+        {metrics.map(([label, value, title, Icon, tone]) => (
+          <div key={label} title={title} className="min-h-[110px] min-w-0 rounded-md border border-border bg-card p-3 sm:p-4">
+            <dt className="flex min-h-9 items-start justify-between gap-1 text-xs text-muted-foreground">
+              <span>{label}</span>
+              <span className={`grid size-8 shrink-0 place-items-center rounded-full sm:size-9 ${tone}`}>
+                <Icon aria-hidden="true" className="size-4" />
+              </span>
+            </dt>
+            <dd className="mt-2 break-words text-xl font-semibold tabular-nums sm:text-2xl">
+              {typeof value === "number" ? value.toLocaleString() : value ?? "—"}
+            </dd>
+          </div>
+        ))}
+      </dl>
+    </section>
+  );
+}
+
 export default function HomePage() {
   const { session, isCheckingAuth } = useAuthGuard(["admin"]);
   const [modelRange, setModelRange] = useState<DashboardRange>("30d");
@@ -128,24 +189,8 @@ export default function HomePage() {
 
   if (isCheckingAuth || !session || session.role !== "admin") return <div className="flex min-h-[40vh] items-center justify-center"><LoaderCircle className="size-5 animate-spin text-muted-foreground" /></div>;
 
-  const cards = [
-    { label: "账号总数", value: accounts?.total, icon: Users, tone: "bg-sky-100 text-sky-700" },
-    { label: "正常账号", value: accounts?.statuses["正常"], icon: CheckCircle2, tone: "bg-emerald-100 text-emerald-700" },
-    { label: "限流账号", value: accounts?.statuses["限流"], icon: Clock3, tone: "bg-amber-100 text-amber-700" },
-    { label: "异常账号", value: accounts?.statuses["异常"], icon: AlertCircle, tone: "bg-rose-100 text-rose-700" },
-    { label: "封号账号", value: accounts?.statuses["封号"], icon: Ban, tone: "bg-red-100 text-red-800" },
-    { label: "禁用账号", value: accounts?.statuses["禁用"], icon: Ban, tone: "bg-slate-100 text-slate-700" },
-    { label: accounts?.unknown_quota ? "已知剩余额度" : "剩余额度", value: accounts?.remaining_quota, icon: Coins, tone: "bg-cyan-100 text-cyan-700" },
-  ];
-
   return <div className="space-y-5 py-6 sm:py-8">
-    <section aria-label="账号概览" className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
-      {cards.map(({ label, value, icon: Icon, tone }) => <div key={label} className="relative min-h-[110px] rounded-md border border-border bg-card p-4">
-        <p className="pr-9 text-xs text-muted-foreground">{label}</p>
-        <span className={`absolute right-4 top-4 grid size-9 place-items-center rounded-full ${tone}`}><Icon className="size-4" /></span>
-        <p className="mt-4 text-2xl font-semibold tabular-nums">{model.loading ? "--" : value ?? "--"}</p>
-      </div>)}
-    </section>
+    <PoolHealth accounts={accounts} />
     <ChartPanel title="模型请求分布" range={modelRange} onRangeChange={setModelRange} loading={model.loading} error={model.error}>
       {model.data && <ModelChart data={model.data} />}
     </ChartPanel>

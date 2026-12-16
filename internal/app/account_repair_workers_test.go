@@ -15,6 +15,85 @@ import (
 	"time"
 )
 
+func TestRepairRechecksHeldImportBeforeReportingSuccess(t *testing.T) {
+	for _, backend := range []string{"sqlite", "postgres"} {
+		t.Run(backend, func(t *testing.T) {
+			email := "held@example.com"
+			s := importSafetyServer(t, backend, "different@example.com")
+			if err := s.store.SaveAccounts([]Account{{
+				Email: &email, AccessToken: "fixture", Status: "abnormal", ImportPendingStatus: "abnormal",
+				LastRefreshError: "授权失效", LastError: "授权失效", RefreshFailures: 1,
+			}}); err != nil {
+				t.Fatal(err)
+			}
+			row, ok, err := s.store.AccountByEmail(email)
+			if err != nil || !ok {
+				t.Fatal("missing imported row", err)
+			}
+			target := accountRepairTarget{account: row, email: email}
+			if err := s.finishAccountRepair(t.Context(), target); err == nil || !strings.Contains(err.Error(), errImportIdentity.Error()) {
+				t.Fatalf("mismatched identity reported success: %v", err)
+			}
+			current, ok, err := s.store.AccountByID(row.ID)
+			if err != nil || !ok || current.Status != "abnormal" || current.ImportPendingStatus == "" {
+				t.Fatal("identity mismatch released the hold", err)
+			}
+			mockImportIdentity(s, email)
+			if err := s.finishAccountRepair(t.Context(), target); err != nil {
+				t.Fatal(err)
+			}
+			current, ok, err = s.store.AccountByID(row.ID)
+			if err != nil || !ok || current.Status != "active" || current.ImportPendingStatus != "" || current.LastRefreshError != "" ||
+				current.LastError != "" || current.RefreshFailures != 0 || current.Quota != 8 || current.QuotaConfirmedAt == "" {
+				t.Fatal("repair did not persist verified account state", err)
+			}
+			for status, want := range map[string]int{"abnormal": 0, "active": 1, "all": 1} {
+				page, err := s.store.accountPage(t.Context(), accountPageQuery{Status: status, Compact: true})
+				if err != nil || page["total"] != want {
+					t.Fatalf("status %s: total=%v err=%v", status, page["total"], err)
+				}
+				stats := page["summary"].(map[string]int)
+				if stats["active"] != 1 || stats["abnormal"] != 0 || stats["quota"] != 8 {
+					t.Fatalf("stale pool summary: %v", stats)
+				}
+			}
+		})
+	}
+}
+
+func TestRepairResultRejectsUnresolvedOrReplacedRow(t *testing.T) {
+	email := "replaced@example.com"
+	s := importSafetyServer(t, "sqlite", email)
+	if err := s.store.SaveAccounts([]Account{{Email: &email, AccessToken: "original", Status: "abnormal"}}); err != nil {
+		t.Fatal(err)
+	}
+	row, ok, err := s.store.AccountByEmail(email)
+	if err != nil || !ok {
+		t.Fatal("missing original row", err)
+	}
+	target := accountRepairTarget{account: row, email: email}
+	for _, status := range []AccountStatus{AccountAbnormal, AccountBanned, AccountDisabled} {
+		if err := s.store.UpdateAccountByID(row.ID, func(rows []Account) []Account {
+			rows[0].Status = status
+			return rows
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.finishAccountRepair(t.Context(), target); err == nil || !strings.Contains(err.Error(), string(status)) {
+			t.Fatalf("unexpected result for %s: %v", status, err)
+		}
+	}
+	if err := s.store.UpdateAccountByID(row.ID, func([]Account) []Account { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.store.SaveAccounts([]Account{{Email: &email, AccessToken: "replacement", Status: "active"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.finishAccountRepair(t.Context(), target); err == nil {
+		t.Fatal("same-email replacement counted as the original repair")
+	}
+}
+
 func TestAccountRepairProgressShowsStageWhileWorkerWaits(t *testing.T) {
 	logs := make(chan string, 20)
 	release := make(chan struct{})
@@ -59,7 +138,7 @@ func TestRepairTargetsRotateProxyPoolOncePerTask(t *testing.T) {
 	}
 	s.register.cfg.Proxy = "group:" + group.ID
 	email, password := "repair@example.com", "test-password"
-	account := Account{AccessToken: "token", Email: &email, Password: &password, Status: "异常", Proxy: "direct"}
+	account := Account{AccessToken: "token", Email: &email, Password: &password, Status: "abnormal", Proxy: "direct"}
 	if err := s.store.SaveAccounts([]Account{account}); err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +181,7 @@ func TestRepairTargetRetriesTransientProxyFailure(t *testing.T) {
 	}
 	s.register.cfg.Proxy = "group:" + group.ID
 	email, password := "failover@example.com", "saved-password"
-	account := Account{AccessToken: "failover-token", Email: &email, Password: &password, Status: "异常"}
+	account := Account{AccessToken: "failover-token", Email: &email, Password: &password, Status: "abnormal"}
 	if err := s.store.SaveAccounts([]Account{account}); err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +232,7 @@ func TestStoppedRepairFinishesActiveMFAAndLeavesQueueUntouched(t *testing.T) {
 	accounts := []Account{}
 	for i := 0; i < 8; i++ {
 		email := fmt.Sprintf("cancel%d@icloud.com", i)
-		accounts = append(accounts, Account{AccessToken: fmt.Sprintf("cancel-token%d", i), Email: &email, Status: "异常", MFAStatus: "pending", MFASecret: &secret})
+		accounts = append(accounts, Account{AccessToken: fmt.Sprintf("cancel-token%d", i), Email: &email, Status: "abnormal", MFAStatus: "pending", MFASecret: &secret})
 	}
 	if err := s.store.SaveAccounts(accounts); err != nil {
 		t.Fatal(err)
@@ -232,10 +311,10 @@ func TestStoppedRepairFinishesActiveMFAAndLeavesQueueUntouched(t *testing.T) {
 	}
 	for i, account := range s.store.LoadAccounts() {
 		if i < 5 {
-			if account.MFAStatus != "enabled" || account.Status != "正常" {
+			if account.MFAStatus != "enabled" || account.Status != "active" {
 				t.Fatal("active account did not finish MFA")
 			}
-		} else if account.MFAStatus != "pending" || ptrString(account.MFASecret) != secret || account.Status != "异常" {
+		} else if account.MFAStatus != "pending" || ptrString(account.MFASecret) != secret || account.Status != "abnormal" {
 			t.Fatalf("queued account was processed after stop: %s", ptrString(account.Email))
 		}
 	}
@@ -243,7 +322,7 @@ func TestStoppedRepairFinishesActiveMFAAndLeavesQueueUntouched(t *testing.T) {
 
 func TestAccountRepairTargetsDeduplicateEmailAcrossPoolAndPending(t *testing.T) {
 	first, second := " amicus.medias-9q@icloud.com ", "AMICUS.MEDIAS-9Q@icloud.com"
-	accounts := []Account{{AccessToken: "first", Email: &first, Status: "异常"}, {AccessToken: "second", Email: &second, Status: "异常"}, {AccessToken: "normal", Status: "正常"}, {AccessToken: "no-email", Status: "异常"}}
+	accounts := []Account{{AccessToken: "first", Email: &first, Status: "abnormal"}, {AccessToken: "second", Email: &second, Status: "abnormal"}, {AccessToken: "normal", Status: "active"}, {AccessToken: "no-email", Status: "abnormal"}}
 	targets := accountRepairTargets(accounts, []string{second, "other@icloud.com", " OTHER@icloud.com ", ""})
 	if len(targets) != 3 || targets[0].account.AccessToken != "first" || targets[1].pending || !targets[2].pending {
 		t.Fatalf("duplicate repair targets: %+v", targets)
@@ -450,7 +529,7 @@ func TestPendingRepairsRunLoginAndMFAConcurrently(t *testing.T) {
 		t.Fatalf("completed repairs lost: accounts=%d pending=%d", len(accounts), len(s.pendingRegisterAccounts()))
 	}
 	for _, account := range accounts {
-		if account.Status != "正常" || account.MFAStatus != "enabled" {
+		if account.Status != "active" || account.MFAStatus != "enabled" {
 			t.Fatalf("incomplete repair: %+v", account)
 		}
 	}
@@ -473,7 +552,7 @@ func TestRegisterRepairJobReportsFiveActiveWorkers(t *testing.T) {
 	accounts := []Account{}
 	for i := 0; i < 8; i++ {
 		email := fmt.Sprintf("account%d@icloud.com", i)
-		accounts = append(accounts, Account{AccessToken: fmt.Sprintf("token%d", i), Email: &email, Status: "异常", MFAStatus: "pending"})
+		accounts = append(accounts, Account{AccessToken: fmt.Sprintf("token%d", i), Email: &email, Status: "abnormal", MFAStatus: "pending"})
 	}
 	if err := s.store.SaveAccounts(accounts); err != nil {
 		t.Fatal(err)

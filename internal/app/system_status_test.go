@@ -11,7 +11,7 @@ import (
 func TestSystemStatusReportsImageTaskRunner(t *testing.T) {
 	store := NewStore(filepath.Join(t.TempDir(), "data"))
 	defer store.Close()
-	runner := newImageTaskRunner(2, 3)
+	runner := newImageTaskRunner()
 	s := &Server{store: store, cfg: Config{AuthKey: "admin-key"}, imageTasks: runner}
 	req := httptest.NewRequest(http.MethodGet, "/api/system/status", nil)
 	req.Header.Set("Authorization", "Bearer admin-key")
@@ -26,8 +26,11 @@ func TestSystemStatusReportsImageTaskRunner(t *testing.T) {
 	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
 		t.Fatal(err)
 	}
-	if payload.Runner["workers"] != float64(2) || payload.Runner["capacity"] != float64(5) || payload.Runner["accepted"] != float64(0) || payload.Runner["started"] != false {
+	if payload.Runner["mode"] != "goroutine" || payload.Runner["accepted"] != float64(0) || payload.Runner["started"] != false {
 		t.Fatalf("runner status = %+v", payload.Runner)
+	}
+	if _, exists := payload.Runner["max_active_per_owner"]; exists {
+		t.Fatal("system status still advertises an owner task limit")
 	}
 	runner.close()
 }

@@ -17,15 +17,20 @@ func (s *Server) mergeDynamicModels(result map[string]any) map[string]any {
 	for _, item := range data {
 		seen[strings.TrimSpace(strAny(item["id"], ""))] = true
 	}
-	accounts := s.store.LoadAccounts()
+	rows, err := s.store.db.Query("SELECT DISTINCT LOWER(source_type),LOWER(type) FROM app_account_records WHERE access_token<>''")
+	if err != nil {
+		return result
+	}
+	defer rows.Close()
 	hasWeb := false
 	codexTypes := map[string]bool{}
-	for _, a := range accounts {
-		if a.AccessToken == "" {
-			continue
+	for rows.Next() {
+		var source, plan string
+		if rows.Scan(&source, &plan) != nil {
+			return result
 		}
-		if strings.ToLower(a.SourceType) == "codex" {
-			codexTypes[strings.ToLower(a.Type)] = true
+		if source == "codex" {
+			codexTypes[plan] = true
 		} else {
 			hasWeb = true
 		}

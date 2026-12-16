@@ -2,11 +2,42 @@ package app
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"image/color"
 	"testing"
 
 	http "github.com/bogdanfinn/fhttp"
 )
+
+func TestGenerateCodexImageReferenceTypes(t *testing.T) {
+	refs := [][]byte{referenceJPEGWithExif(t), webReferenceFixture(t), markupTestPNG(t, 1, 1, color.NRGBA{A: 255})}
+	client := &UpstreamClient{token: "test-token", client: upstreamDoerFunc(func(req *http.Request) (*http.Response, error) {
+		var body struct {
+			Input []struct {
+				Content []struct {
+					URL string `json:"image_url"`
+				}
+			}
+			Tools []struct{ Action string }
+		}
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		if len(body.Input) != 1 || len(body.Input[0].Content) != 4 || len(body.Tools) != 1 || body.Tools[0].Action != "edit" {
+			t.Fatalf("unexpected edit request")
+		}
+		for i, mime := range []string{"image/jpeg", "image/webp", "image/png"} {
+			if body.Input[0].Content[i+1].URL != "data:"+mime+";base64,"+base64.StdEncoding.EncodeToString(refs[i]) {
+				t.Errorf("reference %d: expected unchanged %s bytes and matching MIME", i+1, mime)
+			}
+		}
+		return upstreamTestResponse(200, "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"image_generation_call\",\"result\":\"aW1hZ2U=\"}}\n\ndata: [DONE]\n\n"), nil
+	})}
+	if _, err := client.GenerateImage(t.Context(), "edit", "gpt-image-2", "", "2k", refs, imageGenerationOptions{}); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestGenerateCodexImageRequest(t *testing.T) {
 	client := &UpstreamClient{

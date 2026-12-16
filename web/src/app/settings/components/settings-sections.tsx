@@ -396,6 +396,7 @@ export function ImageSection() {
   const setCleanupProtectGallery = useSettingsStore((s) => s.setCleanupProtectGallery);
   const setCleanupProtectUserImages = useSettingsStore((s) => s.setCleanupProtectUserImages);
   const setImagePollTimeoutSecs = useSettingsStore((s) => s.setImagePollTimeoutSecs);
+  const setImageUploadTimeoutSecs = useSettingsStore((s) => s.setImageUploadTimeoutSecs);
   const setImagePollIntervalSecs = useSettingsStore((s) => s.setImagePollIntervalSecs);
   const setImagePollInitialWaitSecs = useSettingsStore((s) => s.setImagePollInitialWaitSecs);
   const setImageAccountConcurrency = useSettingsStore((s) => s.setImageAccountConcurrency);
@@ -507,6 +508,14 @@ export function ImageSection() {
       </div>
 
       <div className="grid gap-4 md:grid-cols-2">
+        <div className="space-y-2">
+          <label className={LABEL_CLASS} htmlFor="reference-upload-timeout">参考图上传超时（秒）</label>
+          <Input id="reference-upload-timeout" type="number" min={1} max={3600}
+            value={config?.image_upload_timeout_secs ?? ""}
+            onChange={(e) => setImageUploadTimeoutSecs(e.target.value)}
+            placeholder="120" className={INPUT_CLASS} />
+          <p className={HELP_CLASS}>每张参考图单独计时，包含重试等待。默认 120 秒。</p>
+        </div>
         <div className="space-y-2">
           <label className={LABEL_CLASS}>图片总等待超时（秒）</label>
           <Input
@@ -691,10 +700,16 @@ export function AIReviewSection() {
 export function LogSection() {
   const config = useSettingsStore((s) => s.config);
   const setLogLevel = useSettingsStore((s) => s.setLogLevel);
+  const setLogRetentionDays = useSettingsStore((s) => s.setLogRetentionDays);
   const logLevelOptions = ["debug", "info", "warning", "error"];
 
   return (
     <div className="space-y-3">
+      <label htmlFor="log-retention-days" className={LABEL_CLASS}>日志保留天数</label>
+      <Input id="log-retention-days" type="number" min={0} max={36500} step={1}
+        className={INPUT_CLASS + " md:max-w-xs"} value={config?.log_retention_days ?? 0}
+        onChange={(e) => setLogRetentionDays(e.target.value)} />
+      <p className={HELP_CLASS}>0 表示永久保留。填写正整数后，系统每小时清理一次，仅保留最近指定自然日的日志（含今天）。</p>
       <label className={LABEL_CLASS}>控制台日志级别</label>
       <p className={HELP_CLASS}>不选择时使用默认 info / warning / error。</p>
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">

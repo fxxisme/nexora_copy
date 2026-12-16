@@ -7,8 +7,9 @@
 - 部署参数统一由 `.env` 或启动环境提供，管理员密钥使用 `CHATGPT2API_AUTH_KEY`；`config.json` 仅保存管理页面维护的应用设置。旧 JSON 密钥首次启动时迁移到 `.env`，后续设置保存不修改 `.env` 或回写密钥。`start.sh` 和 `make run` 默认沿用部署配置，只有明确的启动参数覆盖对应值。Docker 应用设置保存在持久化目录 `data/config.json`。
 - 保留 `web/` Next.js 前端，生产环境由 Go 后端直接服务 `web_dist/`。
 - 默认使用 SQLite，支持通过 PostgreSQL `DATABASE_URL` 切换数据库。
-- 旧业务 JSON 文件首次启动时导入数据库，原件保留作备份；生成图片默认存放在 `data/images/`，可在系统设置中改为 WebDAV、Cloudflare R2 或双份保存。远端图片索引保存在 `data/image_index.json`，备份时需与 `config.json` 一起保留。
-- 生成 PNG 上传 WebDAV/R2 前执行 `pngquant --quality=65-85 --speed=6 --skip-if-larger`，历史图片同步也执行压缩；参考图原样上传。发布包不内置 `pngquant`，请在服务运行环境安装并用 `pngquant --version` 确认可用。压缩不可用、失败或未变小时保留原图；URL、Base64 和新保存图片使用同一份数据。
+- 旧业务 JSON 文件首次启动时导入数据库，原件保留作备份；生成图片默认存放在 `data/images/`，可在系统设置中改为 WebDAV、Cloudflare R2 或双份保存。图片索引保存在数据库表 `app_image_index`。升级时会逐条导入并核对旧 `data/image_index.json`，事务提交后移除该文件。
+- 源码构建最低要求 Go 1.27。ChatGPT Web 生图上传参考图前，服务端使用内置的纯 Go 编码器将静态 JPEG 和 PNG 转为质量 85 的 WebP。仅使用尺寸相同且体积更小的结果；带 EXIF 或 ICC 配置、动画图和转码失败的图片均保留原图。独立发布包和 Docker 镜像均无需额外安装 `cwebp` 或 `libwebp`。
+- 生成 PNG 上传 WebDAV/R2 前执行 `pngquant --quality=65-85 --speed=6 --skip-if-larger`，历史图片同步也执行压缩。发布包不内置 `pngquant`，请在服务运行环境安装并用 `pngquant --version` 确认可用。压缩不可用、失败或未变小时保留原图；URL、Base64 和新保存图片使用同一份数据。
 - 注册任务、邮箱 provider、异常账号修复、密码登录、邮箱验证码登录和账号 2FA 已统一接入注册模块；注册或修复成功后账号与密码、2FA 状态存入数据库。启动前需在管理面板配置可用的邮箱 provider。账号修复入口为 `POST /api/register/repair`；账号管理只保留异常/封号统计和 Token 刷新。
 - 2FA 的 `/enroll` 明确返回 HTTP 401 时，使用原任务代理和已确认密码重新授权一次，核对同邮箱并保存新令牌后重试一次；激活请求失败不触发此重试，也不重复注册。未携带明确令牌失效错误码的单独 MFA 401 不直接将正常账号判为异常。
 - 2FA 密钥与激活 `session_id` 在激活前保存至 `app_documents`，按邮箱隔离，激活中断后接续原会话。历史记录只有密钥时先通过密码登录和原密钥核对是否已启用；登录没有验证原密钥时，再读取 `/backend-api/accounts/mfa_info`。仅明确返回 `mfa_enabled=false` 且 `factors.totp=[]` 时允许重新申请完整激活会话；状态未知、请求失败或存在 TOTP 时保留原密钥。激活完成或删除账号会清除对应私有会话；无需新增 SQL 表或迁移。
