@@ -49,13 +49,13 @@ func (s *Server) imageResult(w http.ResponseWriter, r *http.Request, id *Identit
 	}
 	if err := s.checkContent(prompt); err != nil {
 		s.logCallFailure(callID, endpoint, model, action, err, nil)
-		writeErr(w, 400, err.Error())
+		writeImageErr(w, 400, err.Error())
 		return
 	}
 	if !s.consumeImage(id, n) {
 		err := fmt.Errorf("画图额度不足")
 		s.logCallFailure(callID, endpoint, model, action, err, nil)
-		writeErr(w, 402, err.Error())
+		writeImageErr(w, 402, err.Error())
 		return
 	}
 	refs := inputs
@@ -71,7 +71,7 @@ func (s *Server) imageResult(w http.ResponseWriter, r *http.Request, id *Identit
 			failFields["proxy"] = p
 		}
 		s.logCallFailure(callID, endpoint, model, action, err, failFields)
-		writeErr(w, 502, err.Error())
+		writeImageErr(w, 502, err.Error())
 		return
 	}
 	data, saveErr := collectSavedImageResults(items, n, func(result upstreamImageResult) (map[string]any, error) {
@@ -95,7 +95,7 @@ func (s *Server) imageResult(w http.ResponseWriter, r *http.Request, id *Identit
 			status = http.StatusBadGateway
 		}
 		s.logCallFailure(callID, endpoint, model, action, saveErr, map[string]any{"n": n})
-		writeErr(w, status, saveErr.Error())
+		writeImageErr(w, status, saveErr.Error())
 		return
 	}
 	logFields := map[string]any{"n": n, "image_count": len(data)}
@@ -145,7 +145,7 @@ func (s *Server) handleV1ImagesGenerations(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if strings.TrimSpace(b.Prompt) == "" {
-		writeErr(w, 400, "prompt is required")
+		writeImageErr(w, 400, "prompt is required")
 		return
 	}
 	if b.Model == "" {
@@ -164,7 +164,7 @@ func (s *Server) handleV1ImagesEdits(w http.ResponseWriter, r *http.Request) {
 	}
 	parsed, err := parseImageEditRequest(r)
 	if err != nil {
-		writeErr(w, 400, err.Error())
+		writeImageErr(w, 400, err.Error())
 		return
 	}
 	s.imageResult(w, r, id, parsed.Prompt, parsed.Model, parsed.Size, parsed.Resolution, parsed.ResponseFormat, parsed.N, true, parsed.Inputs)
@@ -728,12 +728,12 @@ func (s *Server) imageResultStream(w http.ResponseWriter, r *http.Request, id *I
 	callID := s.logCallStart(id, "/v1/images/generations", model, "文生图", prompt)
 	if err := s.checkContent(prompt); err != nil {
 		s.logCallFailure(callID, "/v1/images/generations", model, "文生图", err, nil)
-		writeErr(w, 400, err.Error())
+		writeImageErr(w, 400, err.Error())
 		return
 	}
 	if !s.consumeImage(id, n) {
 		s.logCallFailure(callID, "/v1/images/generations", model, "文生图", errors.New("画图额度不足"), nil)
-		writeErr(w, 402, "画图额度不足")
+		writeImageErr(w, 402, "画图额度不足")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), s.imageRequestTimeout())

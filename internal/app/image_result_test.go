@@ -1,10 +1,54 @@
 package app
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"testing"
 )
+
+func TestImageGenerationErrorReturnsDetailedOpenAIMessage(t *testing.T) {
+	store := NewStore(filepath.Join(t.TempDir(), "data"))
+	defer store.Close()
+
+	cfg := Config{AuthKey: "admin-key"}
+	s := &Server{
+		cfg:         cfg,
+		store:       store,
+		accountPool: newAccountPool(&cfg),
+		logSvc:      &logService{path: filepath.Join(t.TempDir(), "logs.jsonl")},
+	}
+	request := httptest.NewRequest(http.MethodPost, "/v1/images/generations", bytes.NewBufferString(`{"prompt":"a test image"}`))
+	request.Header.Set("Authorization", "Bearer admin-key")
+	response := httptest.NewRecorder()
+
+	s.handleV1ImagesGenerations(response, request)
+
+	if response.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want %d: %s", response.Code, http.StatusBadGateway, response.Body.String())
+	}
+	var body struct {
+		Error struct {
+			Message string `json:"message"`
+			Type    string `json:"type"`
+		} `json:"error"`
+		Detail struct {
+			Error string `json:"error"`
+		} `json:"detail"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.Error.Message != "no available image quota" || body.Detail.Error != body.Error.Message {
+		t.Fatalf("expected detailed error in both response formats, got %+v", body)
+	}
+	if body.Error.Type != "server_error" {
+		t.Fatalf("error type = %q, want server_error", body.Error.Type)
+	}
+}
 
 func TestPartialImageSaveChargesOnlyDeliveredResults(t *testing.T) {
 	store := NewStore(filepath.Join(t.TempDir(), "data"))

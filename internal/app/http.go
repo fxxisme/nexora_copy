@@ -19,6 +19,19 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 func writeErr(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]any{"detail": map[string]any{"error": msg}})
 }
+func writeImageErr(w http.ResponseWriter, status int, msg string) {
+	typ := "server_error"
+	switch status {
+	case http.StatusBadRequest:
+		typ = "invalid_request_error"
+	case http.StatusPaymentRequired:
+		typ = "insufficient_quota"
+	}
+	writeJSON(w, status, map[string]any{
+		"error":  map[string]any{"message": msg, "type": typ},
+		"detail": map[string]any{"error": msg},
+	})
+}
 func readBody[T any](w http.ResponseWriter, r *http.Request, dst *T) bool {
 	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
 		writeErr(w, 400, "invalid json body")
