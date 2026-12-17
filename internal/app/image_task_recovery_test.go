@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestRecoverUnfinishedTasksRejectsUnreadableTaskData(t *testing.T) {
@@ -87,7 +86,7 @@ func TestRecoverUnfinishedTaskFinishesCallLog(t *testing.T) {
 	root := t.TempDir()
 	store := NewStore(filepath.Join(root, "data"))
 	defer store.Close()
-	s := &Server{store: store, logSvc: newLogService(filepath.Join(root, "data")), callStarts: map[string]time.Time{}}
+	s := &Server{store: store, logSvc: newLogService(filepath.Join(root, "data")), callStarts: map[string]callStart{}}
 	s.logSvc.store = store
 	task := ImageTask{ID: "pending", OwnerID: "admin", Status: "running", Mode: "generate", Model: "gpt-image-2", ChargedCount: 1}
 	if err := store.SaveTasks([]ImageTask{task}); err != nil {

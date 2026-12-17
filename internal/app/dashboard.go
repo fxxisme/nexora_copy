@@ -33,8 +33,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rows, err := s.store.db.QueryContext(r.Context(), `SELECT status,COUNT(*),
-	 SUM(CASE WHEN image_quota_unknown OR type IN ('pro','prolite') THEN 1 ELSE 0 END),
-	 SUM(CASE WHEN NOT image_quota_unknown AND type NOT IN ('pro','prolite') AND quota>0 THEN quota ELSE 0 END)
+	 `+accountQuotaStatsSQL+`
 	 FROM app_account_records GROUP BY status`)
 	if err != nil {
 		writeErr(w, 500, "读取账号统计失败")
@@ -44,11 +43,11 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	total := 0
 	statuses := map[AccountStatus]int{AccountActive: 0, AccountLimited: 0, AccountAbnormal: 0, AccountBanned: 0, AccountDisabled: 0}
 	quota := 0
-	unknownQuota := 0
+	unknownQuota, unlimited := 0, 0
 	for rows.Next() {
 		var status AccountStatus
-		var count, unknown, remaining int
-		if err := rows.Scan(&status, &count, &unknown, &remaining); err != nil {
+		var count, unknown, remaining, unbounded int
+		if err := rows.Scan(&status, &count, &unknown, &remaining, &unbounded); err != nil {
 			writeErr(w, 500, "读取账号统计失败")
 			return
 		}
@@ -58,13 +57,14 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		total += count
 		quota += remaining
 		unknownQuota += unknown
+		unlimited += unbounded
 	}
 	if rows.Err() != nil {
 		writeErr(w, 500, "读取账号统计失败")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"accounts": map[string]any{"total": total, "statuses": statuses, "remaining_quota": quota, "unknown_quota": unknownQuota},
+		"accounts": map[string]any{"total": total, "statuses": statuses, "remaining_quota": quota, "unknown_quota": unknownQuota, "unlimited": unlimited},
 		"range":    rangeName,
 		"buckets":  s.logSvc.dashboardBuckets(rangeName, time.Now()),
 	})

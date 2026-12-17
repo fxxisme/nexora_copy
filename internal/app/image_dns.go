@@ -5,13 +5,17 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sync"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 )
 
-// One reader handles the references and markup of a single edit, sequentially.
-// Only fully validated address sets are shared, never across requests.
+// Share in-flight lookups and validated results only within this edit.
 type imageSourceReader struct {
-	hosts map[string][]net.IP
+	mu      sync.Mutex
+	lookups singleflight.Group
+	hosts   map[string][]net.IP
 }
 
 type imageDNSFailure struct {
@@ -31,9 +35,22 @@ var imageDNSAttempts = [...]struct {
 }
 
 func (reader *imageSourceReader) publicAddresses(ctx context.Context, host string) ([]net.IP, error) {
-	if ips := reader.hosts[host]; len(ips) > 0 {
-		return ips, nil
+	result, err, _ := reader.lookups.Do(host, func() (any, error) {
+		reader.mu.Lock()
+		ips := reader.hosts[host]
+		reader.mu.Unlock()
+		if len(ips) > 0 {
+			return ips, nil
+		}
+		return reader.lookupPublicAddresses(ctx, host)
+	})
+	if err != nil {
+		return nil, err
 	}
+	return result.([]net.IP), nil
+}
+
+func (reader *imageSourceReader) lookupPublicAddresses(ctx context.Context, host string) ([]net.IP, error) {
 	started := time.Now()
 	attempts := 0
 	failure := func(reason string) error {
@@ -63,10 +80,12 @@ func (reader *imageSourceReader) publicAddresses(ctx context.Context, host strin
 				}
 				ips = append(ips, entry.IP)
 			}
+			reader.mu.Lock()
 			if reader.hosts == nil {
 				reader.hosts = make(map[string][]net.IP)
 			}
 			reader.hosts[host] = ips
+			reader.mu.Unlock()
 			return ips, nil
 		}
 		reason, retry := imageDNSReason(err)

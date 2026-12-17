@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,7 +22,55 @@ import (
 
 var errImageStoragePUT = errors.New("image upload failed")
 
+// approvedAt is published by closing approved. All files in one turn wait
+// for the same decision and retain their independent upload time budgets.
+type imageUploadGate struct {
+	approved   chan struct{}
+	approvedAt time.Time
+}
+
+func (gate *imageUploadGate) wait(ctx context.Context, started, allocated time.Time) error {
+	var decision time.Time
+	select {
+	case <-ctx.Done():
+		decision = time.Now()
+	case <-gate.approved:
+		decision = gate.approvedAt
+	}
+	metrics := imageTimingFrom(ctx)
+	metrics.add("upload_allocate_overlap_ms", max(0, min(allocated.Sub(started), decision.Sub(started)).Milliseconds()))
+	metrics.add("upload_plan_wait_ms", max(0, decision.Sub(allocated).Milliseconds()))
+	return ctx.Err()
+}
+
 func (c *UpstreamClient) uploadImage(ctx context.Context, data []byte, name string, timeout time.Duration) (map[string]any, error) {
+	return c.uploadImageWithGate(ctx, data, name, timeout, nil)
+}
+
+func (c *UpstreamClient) allocateImageUpload(ctx context.Context, meta map[string]any) (map[string]any, error) {
+	defer imageBreakdown(ctx, "upload_allocate_ms")()
+	resp, err := c.do(ctx, http.MethodPost, "/backend-api/files", map[string]string{"Content-Type": "application/json", "Accept": "application/json"}, meta, false)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	var up map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&up); err != nil {
+		return nil, fmt.Errorf("decode image upload metadata: %w", err)
+	}
+	if strAny(up["upload_url"], "") == "" || strAny(up["file_id"], "") == "" {
+		return nil, errors.New("file upload metadata missing")
+	}
+	return up, nil
+}
+
+func (c *UpstreamClient) uploadImageWithGate(parent context.Context, data []byte, name string, timeout time.Duration, gate *imageUploadGate) (map[string]any, error) {
+	if timeout <= 0 {
+		timeout = defaultImageUploadSeconds * time.Second
+	}
+	started := time.Now()
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
 	mimeType := stdhttp.DetectContentType(data)
 	ext := ".bin"
 	switch mimeType {
@@ -39,29 +88,39 @@ func (c *UpstreamClient) uploadImage(ctx context.Context, data []byte, name stri
 		cfg.Width = 1024
 		cfg.Height = 1024
 	}
-	path := "/backend-api/files"
 	meta := map[string]any{"file_name": name, "file_size": len(data), "use_case": "multimodal", "width": cfg.Width, "height": cfg.Height}
 	traceLogf(ctx, "│  │  image metadata width=%d height=%d mime=%s", cfg.Width, cfg.Height, mimeType)
-	resp, err := c.do(ctx, http.MethodPost, path, map[string]string{"Content-Type": "application/json", "Accept": "application/json"}, meta, false)
+	allocating := time.Now()
+	up, err := c.allocateImageUpload(ctx, meta)
 	if err != nil {
 		return nil, err
 	}
-	var up map[string]any
-	err = json.NewDecoder(resp.Body).Decode(&up)
-	resp.Body.Close()
+	if gate != nil {
+		// Pause only the file budget while waiting for approval. Caller
+		// cancellation and the preflight's own deadline remain authoritative.
+		allocated := time.Now()
+		remaining := timeout - allocated.Sub(started)
+		cancel()
+		if remaining <= 0 {
+			return nil, context.DeadlineExceeded
+		}
+		if err := gate.wait(parent, allocating, allocated); err != nil {
+			return nil, err
+		}
+		var stop context.CancelFunc
+		ctx, stop = context.WithTimeout(parent, remaining)
+		defer stop()
+	}
+	finish := imageBreakdown(ctx, "upload_put_ms")
+	err = c.putImage(ctx, strAny(up["upload_url"], ""), data, mimeType, timeout)
+	finish()
 	if err != nil {
-		return nil, fmt.Errorf("decode image upload metadata: %w", err)
-	}
-	uploadURL := strAny(up["upload_url"], "")
-	fileID := strAny(up["file_id"], "")
-	if uploadURL == "" || fileID == "" {
-		return nil, errors.New("file upload metadata missing")
-	}
-	if err := c.putImage(ctx, uploadURL, data, mimeType, timeout); err != nil {
 		return nil, fmt.Errorf("%w: %w", errImageStoragePUT, err)
 	}
+	defer imageBreakdown(ctx, "upload_confirm_ms")()
+	fileID := strAny(up["file_id"], "")
 	done := fmt.Sprintf("/backend-api/files/%s/uploaded", fileID)
-	resp, err = c.do(ctx, http.MethodPost, done, map[string]string{"Content-Type": "application/json", "Accept": "application/json"}, map[string]any{}, false)
+	resp, err := c.do(ctx, http.MethodPost, done, map[string]string{"Content-Type": "application/json", "Accept": "application/json"}, map[string]any{}, false)
 	if err != nil {
 		return nil, err
 	}
@@ -75,13 +134,21 @@ func (c *UpstreamClient) uploadImage(ctx context.Context, data []byte, name stri
 	return uploaded, nil
 }
 
-var imagePUTClient = func() *stdhttp.Client {
+var imagePUTClient = newImagePUTClient()
+
+func newImagePUTClient() *stdhttp.Client {
 	t := stdhttp.DefaultTransport.(*stdhttp.Transport).Clone()
 	t.MaxIdleConnsPerHost = 32
 	t.MaxIdleConns = 128
 	t.ResponseHeaderTimeout = 30 * time.Second
+	// Signed object URLs can outlive idle sockets. Reuse TLS sessions for
+	// subsequent connections to that storage host, never the signed URLs.
+	if t.TLSClientConfig == nil {
+		t.TLSClientConfig = &tls.Config{}
+	}
+	t.TLSClientConfig.ClientSessionCache = tls.NewLRUClientSessionCache(64)
 	return &stdhttp.Client{Transport: t}
-}()
+}
 
 func (c *UpstreamClient) putImage(ctx context.Context, uploadURL string, data []byte, mimeType string, timeout time.Duration) (result error) {
 	started := time.Now()
@@ -93,7 +160,7 @@ func (c *UpstreamClient) putImage(ctx context.Context, uploadURL string, data []
 		serviceMetrics.uploads.Add(1)
 	}()
 	if timeout <= 0 {
-		timeout = 120 * time.Second
+		timeout = defaultImageUploadSeconds * time.Second
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -114,18 +181,17 @@ func (c *UpstreamClient) putImage(ctx context.Context, uploadURL string, data []
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		req := putReq.Clone(ctx)
 		if attempt > 1 {
 			serviceMetrics.retries.Add(1)
+			imageTimingFrom(ctx).add("upload_put_retries", 1)
 		}
-		req.Body, _ = putReq.GetBody()
 		start := time.Now()
-		resp, err := imagePUTClient.Do(req)
+		// Relax the idle threshold on slower links. All attempts still
+		// share the caller's original per-file deadline.
+		resp, err := sendImagePUT(putReq, (5*time.Second)<<(attempt-1))
 		delay := time.Duration(attempt) * 300 * time.Millisecond
 		retry := false
 		if err == nil {
-			io.Copy(io.Discard, io.LimitReader(resp.Body, 8192))
-			resp.Body.Close()
 			status := resp.StatusCode
 			if status >= 200 && status < 300 {
 				traceLogf(ctx, "object storage PUT ok attempt=%d duration=%s", attempt, traceHTTPDuration(start))
@@ -150,10 +216,13 @@ func (c *UpstreamClient) putImage(ctx context.Context, uploadURL string, data []
 		if !retry || attempt >= 3 || delay >= time.Until(deadline) {
 			return err
 		}
+		endBackoff := imageBreakdown(ctx, "upload_put_backoff_ms")
 		select {
 		case <-ctx.Done():
+			endBackoff()
 			return ctx.Err()
 		case <-time.After(delay):
+			endBackoff()
 		}
 	}
 }

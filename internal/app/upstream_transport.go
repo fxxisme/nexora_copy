@@ -7,6 +7,8 @@ import (
 	tlsclient "github.com/bogdanfinn/tls-client"
 )
 
+const upstreamRequestSeconds = 300
+
 func newUpstreamHTTPClient(proxyURL string, binGetter func() (string, error)) (upstreamHTTPDoer, error) {
 	if strings.EqualFold(strings.TrimSpace(os.Getenv("CHATGPT2API_UPSTREAM_TRANSPORT")), "curl-impersonate") {
 		return newCurlImpersonateClient(proxyURL, binGetter)
@@ -14,7 +16,7 @@ func newUpstreamHTTPClient(proxyURL string, binGetter func() (string, error)) (u
 	options := []tlsclient.HttpClientOption{
 		tlsclient.WithClientProfile(upstreamTLSProfile()),
 		tlsclient.WithCookieJar(tlsclient.NewCookieJar()),
-		tlsclient.WithTimeoutSeconds(300),
+		tlsclient.WithTimeoutSeconds(upstreamRequestSeconds),
 		tlsclient.WithNotFollowRedirects(),
 	}
 	if strings.TrimSpace(proxyURL) != "" {

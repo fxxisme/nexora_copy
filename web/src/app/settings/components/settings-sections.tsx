@@ -386,6 +386,36 @@ export function NetworkSection() {
 
 /* ───────────────────────── 图片 ───────────────────────── */
 
+function UploadCompressionSwitch({ id, label, help, checked, disabled, onChange }: {
+  id: string;
+  label: string;
+  help: string;
+  checked: boolean;
+  disabled: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  return (
+    <div className="flex items-center justify-between gap-4">
+      <div className="space-y-1">
+        <label htmlFor={id} className={LABEL_CLASS}>{label}</label>
+        <p id={`${id}-help`} className={HELP_CLASS}>{help}</p>
+      </div>
+      <button
+        id={id}
+        type="button"
+        role="switch"
+        aria-describedby={`${id}-help`}
+        aria-checked={checked}
+        disabled={disabled}
+        onClick={() => onChange(!checked)}
+        className="group inline-flex h-6 w-11 shrink-0 items-center rounded-full bg-stone-300 p-0.5 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-stone-800 disabled:cursor-not-allowed disabled:opacity-50 aria-checked:bg-stone-900"
+      >
+        <span className="size-5 rounded-full bg-white shadow-sm transition-transform group-aria-checked:translate-x-5" />
+      </button>
+    </div>
+  );
+}
+
 export function ImageSection() {
   const [isTestingStorage, setIsTestingStorage] = useState(false);
   const [isSyncingStorage, setIsSyncingStorage] = useState(false);
@@ -395,6 +425,7 @@ export function ImageSection() {
   const setImageRetentionDays = useSettingsStore((s) => s.setImageRetentionDays);
   const setCleanupProtectGallery = useSettingsStore((s) => s.setCleanupProtectGallery);
   const setCleanupProtectUserImages = useSettingsStore((s) => s.setCleanupProtectUserImages);
+  const setImageAccountRetries = useSettingsStore((s) => s.setImageAccountRetries);
   const setImagePollTimeoutSecs = useSettingsStore((s) => s.setImagePollTimeoutSecs);
   const setImageUploadTimeoutSecs = useSettingsStore((s) => s.setImageUploadTimeoutSecs);
   const setImagePollIntervalSecs = useSettingsStore((s) => s.setImagePollIntervalSecs);
@@ -417,6 +448,7 @@ export function ImageSection() {
   };
 
   const r2Selected = config?.image_storage?.mode === "r2" || config?.image_storage?.mode === "r2_both";
+  const localOnly = !config?.image_storage?.enabled || config.image_storage.mode === "local";
 
   const handleSyncStorage = async () => {
     setIsSyncingStorage(true);
@@ -455,12 +487,20 @@ export function ImageSection() {
               {isTestingStorage ? <LoaderCircle className="size-4 animate-spin" /> : <PlugZap className="size-4" />}
               测试连接
             </Button>
-            <Button variant="outline" size="sm" disabled={!config?.image_storage?.enabled || config.image_storage.mode === "local" || isSyncingStorage} onClick={() => void handleSyncStorage()}>
+            <Button variant="outline" size="sm" disabled={localOnly || isSyncingStorage} onClick={() => void handleSyncStorage()}>
               {isSyncingStorage ? <LoaderCircle className="size-4 animate-spin" /> : <RefreshCw className="size-4" />}
               同步历史图片
             </Button>
           </div>
         </div>
+        <UploadCompressionSwitch
+          id="compress-reference-before-upload"
+          label="参考图上传前压缩"
+          help="上传到 ChatGPT Web 前，尝试将 JPEG、PNG 转为更小的 WebP。仅本机模式下也生效。"
+          checked={config?.image_storage?.compress_reference_before_upload ?? true}
+          disabled={!config?.image_storage}
+          onChange={(checked) => setImageStorageField("compress_reference_before_upload", checked)}
+        />
         <div className="grid gap-4 md:grid-cols-2">
           <div className="space-y-2">
             <label className={LABEL_CLASS}>保存模式</label>
@@ -513,18 +553,26 @@ export function ImageSection() {
           <Input id="reference-upload-timeout" type="number" min={1} max={3600}
             value={config?.image_upload_timeout_secs ?? ""}
             onChange={(e) => setImageUploadTimeoutSecs(e.target.value)}
-            placeholder="120" className={INPUT_CLASS} />
-          <p className={HELP_CLASS}>每张参考图单独计时，包含重试等待。默认 120 秒。</p>
+            placeholder="300" className={INPUT_CLASS} />
+          <p className={HELP_CLASS}>每张参考图的上传单独计时，包含重试等待。默认 300 秒。</p>
         </div>
         <div className="space-y-2">
-          <label className={LABEL_CLASS}>图片总等待超时（秒）</label>
+          <label className={LABEL_CLASS} htmlFor="image-account-retries">失败换号重试次数</label>
+          <Input id="image-account-retries" type="number" min={0} step={1}
+            value={config?.image_account_retries ?? ""}
+            onChange={(e) => setImageAccountRetries(e.target.value)}
+            placeholder="2" className={INPUT_CLASS} />
+          <p className={HELP_CLASS}>仅在可重试的错误发生时更换账号。默认重试 2 次，填 0 关闭。</p>
+        </div>
+        <div className="space-y-2">
+          <label className={LABEL_CLASS}>图片结果轮询超时（秒）</label>
           <Input
             value={String(config?.image_poll_timeout_secs || "")}
             onChange={(e) => setImagePollTimeoutSecs(e.target.value)}
-            placeholder="120"
+            placeholder="300"
             className={INPUT_CLASS}
           />
-          <p className={HELP_CLASS}>控制图片 SSE 等待和最终图片记录轮询的最长时间；例如 600 表示最多等待 10 分钟。</p>
+          <p className={HELP_CLASS}>SSE 结束后，解析图片地址和查询会话共用这段时间，默认 300 秒。SSE 请求单独限时 300 秒。</p>
         </div>
         <div className="space-y-2">
           <label className={LABEL_CLASS}>图片轮询间隔（秒）</label>
@@ -534,17 +582,17 @@ export function ImageSection() {
             placeholder="4"
             className={INPUT_CLASS}
           />
-          <p className={HELP_CLASS}>等待图片任务完成时查询上游记录的间隔，调大可减少无效请求。</p>
+          <p className={HELP_CLASS}>首次查询后仍未拿到成图时，按此间隔继续查询原会话，默认 4 秒。</p>
         </div>
         <div className="space-y-2">
           <label className={LABEL_CLASS}>首次轮询等待（秒）</label>
           <Input
-            value={String(config?.image_poll_initial_wait_secs || "")}
+            value={String(config?.image_poll_initial_wait_secs ?? "")}
             onChange={(e) => setImagePollInitialWaitSecs(e.target.value)}
             placeholder="0"
             className={INPUT_CLASS}
           />
-          <p className={HELP_CLASS}>SSE 结束后首次查询前的等待时间；网络慢或容易 429 时可设为 5-10。</p>
+          <p className={HELP_CLASS}>收到有效图片 ID 后并行取图，SSE 结束后确认结果。需要查询原会话时才等待这段时间。设为 0 表示立即查询。</p>
         </div>
         <div className="space-y-2">
           <label className={LABEL_CLASS}>单账号图片并发</label>

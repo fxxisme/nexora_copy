@@ -7,6 +7,7 @@ type Config struct {
 	RefreshAccountIntervalMinute  int            `json:"refresh_account_interval_minute"`
 	LogRetentionDays              int            `json:"log_retention_days"`
 	ImageRetentionDays            int            `json:"image_retention_days"`
+	ImageAccountRetries           int            `json:"image_account_retries"`
 	ImagePollTimeoutSecs          int            `json:"image_poll_timeout_secs"`
 	ImageUploadTimeoutSecs        int            `json:"image_upload_timeout_secs"`
 	ImagePollIntervalSecs         int            `json:"image_poll_interval_secs"`
@@ -31,6 +32,7 @@ type Account struct {
 	ID                    int64 `json:"id,omitempty"`
 	ImageInflight         int   `json:"image_inflight"`
 	imageLeaseID          string
+	imageLeaseExpiry      time.Time
 	AccessToken           string              `json:"access_token"`
 	GroupID               string              `json:"group_id,omitempty"`
 	Proxy                 string              `json:"proxy,omitempty"`
@@ -73,6 +75,8 @@ type Account struct {
 	LastRefreshAt         string              `json:"last_refresh_at,omitempty"`
 	LastRefreshError      string              `json:"last_refresh_error,omitempty"`
 	RefreshFailures       int                 `json:"refresh_failures,omitempty"`
+	LastOAuthRefreshAt    string              `json:"last_oauth_refresh_at,omitempty"`
+	OAuthRefreshRetryAt   string              `json:"oauth_refresh_retry_at,omitempty"`
 	LastSuccessAt         string              `json:"last_success_at,omitempty"`
 	ConsecutiveFailures   int                 `json:"consecutive_failures"`
 	LastError             string              `json:"last_error,omitempty"`

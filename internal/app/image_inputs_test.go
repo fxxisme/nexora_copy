@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -103,7 +104,7 @@ func TestImageURLValidationRejectsUnsafeDestinations(t *testing.T) {
 	if _, _, err := reader.resolvePublicImageURL(context.Background(), "https://1.1.1.1/image.png"); err != nil {
 		t.Fatalf("rejected public image URL: %v", err)
 	}
-	if _, err := reader.fetchPublicImageURL(context.Background(), "http://127.0.0.1/image.png"); err == nil {
+	if _, err := reader.fetchPublicImageURL(context.Background(), "http://127.0.0.1/image.png", new(atomic.Int64)); err == nil {
 		t.Fatal("private destination reached fetch")
 	}
 }
@@ -122,11 +123,13 @@ func stubImageDNS(t *testing.T, lookup func(context.Context, string) ([]net.IPAd
 }
 
 func TestImageEditRecoversFromDNSFailureAndPinsBothImages(t *testing.T) {
-	lookups, downloads := 0, 0
+	lookups := 0
+	var downloads atomic.Int32
+	secondStarted := make(chan struct{})
 	lookup := func(ctx context.Context, host string) ([]net.IPAddr, error) {
 		lookups++
 		if _, ok := ctx.Deadline(); !ok || host != "images.example.com" {
-			t.Fatalf("unexpected DNS lookup %q or missing deadline", host)
+			t.Errorf("unexpected DNS lookup %q or missing deadline", host)
 		}
 		if lookups == 1 {
 			return nil, &net.DNSError{IsTimeout: true}
@@ -137,10 +140,19 @@ func TestImageEditRecoversFromDNSFailureAndPinsBothImages(t *testing.T) {
 	original := publicImageClient
 	t.Cleanup(func() { publicImageClient = original })
 	publicImageClient = &http.Client{Transport: imageInputTransport(func(r *http.Request) (*http.Response, error) {
-		downloads++
+		downloads.Add(1)
+		if r.URL.Path == "/first.png" {
+			select {
+			case <-secondStarted:
+			case <-time.After(2 * time.Second):
+				return nil, errors.New("downloads did not overlap")
+			}
+		} else {
+			close(secondStarted)
+		}
 		ips, _ := r.Context().Value(imageAddressesKey{}).([]net.IP)
 		if len(ips) != 1 || ips[0].String() != "1.1.1.1" || r.URL.RawQuery != "x-oss-process=image%2Fresize%2Cw_1536" {
-			t.Fatal("validated addresses or original OSS parameters lost")
+			t.Error("validated addresses or original OSS parameters lost")
 		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(r.URL.Path))}, nil
 	})}
@@ -149,8 +161,8 @@ func TestImageEditRecoversFromDNSFailureAndPinsBothImages(t *testing.T) {
 		"https://IMAGES.example.com/second.png?x-oss-process=image%2Fresize%2Cw_1536",
 	}})
 	data := edit.Inputs
-	if err != nil || len(data) != 2 || string(data[0]) != "/first.png" || string(data[1]) != "/second.png" || lookups != 2 || downloads != 2 {
-		t.Fatalf("images=%q lookups=%d downloads=%d error=%v", data, lookups, downloads, err)
+	if err != nil || len(data) != 2 || string(data[0]) != "/first.png" || string(data[1]) != "/second.png" || lookups != 2 || downloads.Load() != 2 {
+		t.Fatalf("images=%q lookups=%d downloads=%d error=%v", data, lookups, downloads.Load(), err)
 	}
 	var next imageSourceReader
 	if _, err := next.publicAddresses(t.Context(), "images.example.com"); err != nil || lookups != 3 {
@@ -226,11 +238,21 @@ func TestImageEditDNSTimeoutLogsOnlySafeDetails(t *testing.T) {
 	s := &Server{cfg: Config{AuthKey: "fixture"}, store: store, logSvc: &logService{store: store}, mux: http.NewServeMux()}
 	s.mux.HandleFunc("/v1/images/edits", s.handleV1ImagesEdits)
 	calls := 0
+	var secondCanceled atomic.Bool
+	started := make(chan struct{})
 	stubImageDNS(t, func(ctx context.Context, host string) ([]net.IPAddr, error) {
-		calls++
-		if host != "first.example.com" {
-			t.Fatalf("unexpected second image lookup: %s", host)
+		if host == "second.example.com" {
+			close(started)
+			<-ctx.Done()
+			secondCanceled.Store(errors.Is(ctx.Err(), context.Canceled))
+			return nil, ctx.Err()
 		}
+		select {
+		case <-started:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		calls++
 		return nil, &net.DNSError{IsTimeout: true, Name: host, Server: "private-resolver", Err: "private-detail"}
 	})
 	req := httptest.NewRequest(http.MethodPost, "/v1/images/edits", strings.NewReader(
@@ -241,7 +263,7 @@ func TestImageEditDNSTimeoutLogsOnlySafeDetails(t *testing.T) {
 	s.Handler().ServeHTTP(rec, req)
 	var body struct{ Error imageGenerationAPIError }
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || rec.Code != 400 || body.Error.Code != "image_url_fetch_failed" ||
-		body.Error.Message != "参考图下载失败" || body.Error.Param != "image_url" || calls != 2 {
+		body.Error.Message != "参考图下载失败" || body.Error.Param != "image_url" || calls != 2 || !secondCanceled.Load() {
 		t.Fatalf("unexpected edit response: %d %s, lookups=%d", rec.Code, rec.Body, calls)
 	}
 	id := rec.Header().Get("X-Request-Id")

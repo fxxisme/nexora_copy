@@ -48,7 +48,7 @@ func (s *Store) accountWhere(q accountPageQuery) (string, []any) {
 	case "refresh":
 		filter("last_refresh_error<>''")
 	case "unknown":
-		filter("image_quota_unknown=TRUE")
+		filter("image_quota_unknown=TRUE AND type NOT IN ('pro','prolite')")
 	}
 	if q.Type != "" && q.Type != "all" {
 		filter("type=" + bind(q.Type))
@@ -245,10 +245,15 @@ func (s *Store) accountPage(ctx context.Context, q accountPageQuery) (map[string
 	return result, tx.Commit()
 }
 
+// All pool summaries use the same scope, independent of pagination and filters.
+// An unknown account can retain a previous quota that must not be added here.
+const accountQuotaStatsSQL = `COUNT(CASE WHEN status='active' AND type NOT IN ('pro','prolite') AND image_quota_unknown THEN 1 END),
+ COALESCE(SUM(CASE WHEN status='active' AND type NOT IN ('pro','prolite') AND NOT image_quota_unknown AND quota>0 THEN quota ELSE 0 END),0),
+ COUNT(CASE WHEN status='active' AND type IN ('pro','prolite') THEN 1 END)`
+
 func accountPageStats(ctx context.Context, tx *sql.Tx, result map[string]any) error {
 	rows, err := tx.QueryContext(ctx, `SELECT status,type,group_id,COUNT(*),
-	SUM(CASE WHEN image_quota_unknown THEN 1 ELSE 0 END),
-	SUM(CASE WHEN NOT image_quota_unknown AND quota>0 THEN quota ELSE 0 END)
+	`+accountQuotaStatsSQL+`
 	FROM app_account_records GROUP BY status,type,group_id`)
 	if err != nil {
 		return err
@@ -261,8 +266,8 @@ func accountPageStats(ctx context.Context, tx *sql.Tx, result map[string]any) er
 	for rows.Next() {
 		var status AccountStatus
 		var typ, group string
-		var n, unknown, quota int
-		if err := rows.Scan(&status, &typ, &group, &n, &unknown, &quota); err != nil {
+		var n, unknown, quota, unlimited int
+		if err := rows.Scan(&status, &typ, &group, &n, &unknown, &quota, &unlimited); err != nil {
 			return err
 		}
 		stats["total"] += n
@@ -274,14 +279,9 @@ func accountPageStats(ctx context.Context, tx *sql.Tx, result map[string]any) er
 			types = append(types, typ)
 			seen[typ] = true
 		}
-		if status == AccountActive {
-			if typ == "pro" || typ == "prolite" {
-				stats["unlimited"] += n
-			} else {
-				stats["quota"] += quota
-				stats["pendingQuota"] += unknown
-			}
-		}
+		stats["unlimited"] += unlimited
+		stats["quota"] += quota
+		stats["pendingQuota"] += unknown
 	}
 	sort.Strings(types)
 	result["summary"], result["groups"], result["types"] = stats, groups, types

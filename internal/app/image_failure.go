@@ -3,13 +3,60 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 )
 
+const imageGatewayTimeoutMessage = "网关超时，请稍后重试"
+
 var errNoImageGenerated = errors.New("upstream returned no image")
+var errImageToolNotInvoked = errors.New("上游未调用生图工具，请稍后重试")
+
+// A definitive preflight rejection is safe to retry on another account.
+// No image request has been submitted yet.
+type imagePreflightError struct {
+	reason    AccountStatusReason
+	cause     error
+	exhausted *Account
+}
+
+func (e *imagePreflightError) Error() string { return "生图账号预检失败：" + e.reason.label() }
+func (e *imagePreflightError) Unwrap() error { return e.cause }
+
+// Keep the cause for cancellation, retry and account health checks. Only the
+// stage description is safe to expose to clients and store in task errors.
+type imageTimeoutError struct {
+	code, message string
+	cause         error
+}
+
+func (e *imageTimeoutError) Error() string { return e.message }
+func (e *imageTimeoutError) Unwrap() error { return e.cause }
+
+func imageDeadline(err error, code, stage string) error {
+	var timeout *imageTimeoutError
+	if !errors.Is(err, context.DeadlineExceeded) || errors.As(err, &timeout) {
+		return err
+	}
+	return &imageTimeoutError{code: code, message: stage + "超时，请稍后重试", cause: err}
+}
+
+func imageQueueDeadline(err error, code, stage string, started time.Time) error {
+	if !errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	// Report only the time spent waiting at this stage.
+	elapsed := time.Since(started)
+	wait := fmt.Sprintf("%d 毫秒", elapsed.Milliseconds())
+	if elapsed >= time.Second {
+		wait = fmt.Sprintf("%d 秒", int64(elapsed.Round(time.Second)/time.Second))
+	}
+	return &imageTimeoutError{code: code, message: stage + "超时（已等待 " + wait + "），请稍后重试", cause: err}
+}
 
 type imageTextReplyError struct{ message string }
 
@@ -27,11 +74,12 @@ func imageTextReplyFailure(message string) error {
 
 func isImageTextReplyFailure(err error) bool {
 	var textErr *imageTextReplyError
-	return errors.As(err, &textErr)
+	return errors.Is(err, errImageToolNotInvoked) || errors.As(err, &textErr)
 }
 
 type imageGenerationAPIError struct {
 	Status  int    `json:"-"`
+	Timeout bool   `json:"-"`
 	Message string `json:"message"`
 	Type    string `json:"type"`
 	Param   any    `json:"param"`
@@ -78,7 +126,17 @@ func imageGenerationErrorDetails(err error) imageGenerationAPIError {
 	if err == nil {
 		return detail
 	}
+	var timeout *imageTimeoutError
+	if errors.As(err, &timeout) {
+		detail.Code, detail.Message, detail.Timeout = timeout.code, imageGatewayTimeoutMessage, true
+		return detail
+	}
 	detail.Message = err.Error()
+	if errors.Is(err, errImageToolNotInvoked) {
+		detail.Code = "image_tool_not_invoked"
+		detail.Message = errImageToolNotInvoked.Error()
+		return detail
+	}
 	if isImagePrepareRejection(err) {
 		detail.Status = http.StatusUnprocessableEntity
 		detail.Type = "invalid_request_error"
@@ -108,7 +166,8 @@ func imageGenerationErrorDetails(err error) imageGenerationAPIError {
 		strings.Contains(message, "timed out") ||
 		(errors.As(err, &networkError) && networkError.Timeout()) ||
 		(errors.As(err, &upstreamError) && upstreamError.StatusCode == http.StatusGatewayTimeout)) {
-		detail.Message = "上游图像结果获取超时，请稍后重试"
+		detail.Message = imageGatewayTimeoutMessage
+		detail.Timeout = true
 		return detail
 	}
 	// Keep upstream routes and response bodies out of the public error message.
@@ -127,7 +186,11 @@ func imageGenerationErrorStatus(err error) int {
 
 func writeImageGenerationError(w http.ResponseWriter, err error) {
 	detail := imageGenerationErrorDetails(err)
-	writeJSON(w, detail.Status, map[string]any{"error": detail})
+	body := map[string]any{"error": detail}
+	if detail.Timeout {
+		body["message"] = detail.Message
+	}
+	writeJSON(w, detail.Status, body)
 }
 
 type imageDeliveryError struct{ cause error }

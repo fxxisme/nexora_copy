@@ -36,8 +36,9 @@ type Server struct {
 	mihomoMu                   sync.Mutex
 	imageEgressMu              sync.Mutex
 	imageEgressInflight        map[string]int
-	imageEgressNotify          chan struct{}
-	callStarts                 map[string]time.Time
+	imageEgressQueue           imageFIFO
+	imageSettingsMu            sync.RWMutex
+	callStarts                 map[string]callStart
 	taskCancels                map[imageTaskKey]context.CancelFunc
 	taskRunnerOnce             sync.Once
 	imageTasks                 *imageTaskRunner
@@ -50,6 +51,9 @@ type Server struct {
 	codexAuthJobs              codexAuthBatchJobs
 	quotaRefreshInterval       atomic.Int64
 	quotaRefreshChanged        chan struct{}
+	quotaProbes                chan quotaProbe
+	quotaProbeLocks            accountOperationLocks
+	accountOAuthLocks          accountOperationLocks
 	accountLoginSessionFactory func(string, int) (*registerSession, error)
 	accountLoginClientFactory  func(context.Context, Account) (*UpstreamClient, error)
 	logSvc                     *logService
@@ -76,11 +80,12 @@ func NewServer(root string) (*Server, error) {
 	if cfg.ImageRetentionDays <= 0 {
 		cfg.ImageRetentionDays = 15
 	}
+	cfg.ImageAccountRetries = max(0, cfg.ImageAccountRetries)
 	if cfg.ImageUploadTimeoutSecs <= 0 {
-		cfg.ImageUploadTimeoutSecs = 120
+		cfg.ImageUploadTimeoutSecs = defaultImageUploadSeconds
 	}
 	if cfg.ImagePollTimeoutSecs <= 0 {
-		cfg.ImagePollTimeoutSecs = 120
+		cfg.ImagePollTimeoutSecs = defaultImagePollSeconds
 	}
 	if cfg.ImagePollIntervalSecs <= 0 {
 		cfg.ImagePollIntervalSecs = 4
@@ -94,7 +99,7 @@ func NewServer(root string) (*Server, error) {
 	if cfg.AIReview == nil {
 		cfg.AIReview = map[string]any{"enabled": false}
 	}
-	s := &Server{root: root, dataDir: filepath.Join(root, "data"), imagesDir: filepath.Join(root, "data", "images"), webDist: filepath.Join(root, "web_dist"), cfg: cfg, callStarts: map[string]time.Time{}, taskCancels: map[imageTaskKey]context.CancelFunc{}, accountPool: newAccountPool(&cfg)}
+	s := &Server{root: root, dataDir: filepath.Join(root, "data"), imagesDir: filepath.Join(root, "data", "images"), webDist: filepath.Join(root, "web_dist"), cfg: cfg, callStarts: map[string]callStart{}, taskCancels: map[imageTaskKey]context.CancelFunc{}, accountPool: newAccountPool(&cfg)}
 	if err := os.MkdirAll(s.imagesDir, 0755); err != nil {
 		return nil, err
 	}
@@ -110,6 +115,7 @@ func NewServer(root string) (*Server, error) {
 		return nil, s.register.initErr
 	}
 	s.register.server = s
+	s.quotaProbes = make(chan quotaProbe, 128)
 	if err := s.reconcileRegisterRecoveryAccounts(); err != nil {
 		s.store.Close()
 		return nil, fmt.Errorf("restore incomplete registration states: %w", err)
@@ -136,15 +142,20 @@ func (s *Server) startBackground() {
 	s.backgroundDone = make(chan struct{})
 	s.quotaRefreshChanged = make(chan struct{}, 1)
 	s.setAccountQuotaRefreshInterval(s.cfg.RefreshAccountIntervalMinute)
+	var syncWorkers sync.WaitGroup
+	for range 2 {
+		syncWorkers.Go(func() { s.runQuotaProbes(ctx) })
+	}
 	watcherDone := make(chan struct{})
 	go func() {
 		defer close(watcherDone)
-		s.runAccountQuotaWatcher(ctx, nil, s.refreshAccountInfo)
+		s.runAccountQuotaWatcher(ctx, nil, s.refreshWatchedQuota)
 	}()
 	go func() {
 		defer close(s.backgroundDone)
 		s.runMaintenance(ctx)
 		<-watcherDone
+		syncWorkers.Wait()
 	}()
 }
 
@@ -183,7 +194,8 @@ func loadConfig(path string) (Config, error) {
 			return Config{}, fmt.Errorf("parse config %s: %w", path, err)
 		}
 	}
-	var cfg Config
+	delete(raw, "image_queue_timeout_secs")
+	cfg := Config{ImageAccountRetries: 2}
 	if b, _ := json.Marshal(raw); len(b) > 0 {
 		if err := json.Unmarshal(b, &cfg); err != nil {
 			return Config{}, fmt.Errorf("decode config %s: %w", path, err)
@@ -215,6 +227,7 @@ func (s *Server) configMap(includeSecrets bool) map[string]any {
 	m["refresh_account_interval_minute"] = s.cfg.RefreshAccountIntervalMinute
 	m["log_retention_days"] = s.cfg.LogRetentionDays
 	m["image_retention_days"] = s.cfg.ImageRetentionDays
+	m["image_account_retries"] = s.cfg.ImageAccountRetries
 	m["image_poll_timeout_secs"] = s.cfg.ImagePollTimeoutSecs
 	m["image_upload_timeout_secs"] = s.cfg.ImageUploadTimeoutSecs
 	m["image_poll_interval_secs"] = s.cfg.ImagePollIntervalSecs

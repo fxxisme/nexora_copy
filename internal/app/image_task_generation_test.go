@@ -4,7 +4,25 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 )
+
+func TestImageTaskInterruptionPreservesTimeoutStage(t *testing.T) {
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	queue := imageQueueDeadline(ctx.Err(), "image_account_queue_timeout", "等待可用生图账号", time.Now().Add(-time.Minute))
+	if status, err := imageTaskInterruption(ctx, queue, false); status != "error" || err != queue {
+		t.Fatalf("lost timeout stage: %s %v", status, err)
+	}
+	if status, err := imageTaskInterruption(ctx, nil, true); status != "error" || imageGenerationErrorDetails(err).Code != "image_storage_timeout" {
+		t.Fatalf("storage timeout: %s %v", status, err)
+	}
+	canceled, stop := context.WithCancel(t.Context())
+	stop()
+	if status, err := imageTaskInterruption(canceled, queue, false); status != "canceled" || err.Error() != "canceled" {
+		t.Fatalf("explicit cancellation: %s %v", status, err)
+	}
+}
 
 func TestCollectImageTaskGenerationsContinuesAfterSlotFailure(t *testing.T) {
 	firstFailure := errors.New("first slot failed")

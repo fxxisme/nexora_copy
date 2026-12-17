@@ -74,11 +74,23 @@ import {
   type Model,
   type ProxyGroup,
 } from "@/lib/api";
+import { useAccountHealth, queueBreakdown, quotaDisplay } from "@/lib/use-account-health";
 import { useAuthGuard } from "@/lib/use-auth-guard";
 import { cn } from "@/lib/utils";
 
 import { AccountImportDialog } from "./components/account-import-dialog";
 import { AccountGroupsDialog } from "./components/account-groups-dialog";
+function ImagePoolStatus({ stats, failed }: ReturnType<typeof useAccountHealth>) {
+  return (
+    <div className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-1 border-t border-border/60 pt-3 text-xs text-muted-foreground tabular-nums">
+      <span title={queueBreakdown(stats)}>实时排队数 <strong className="text-foreground">{stats?.queued ?? "—"}</strong></span>
+      <span>可用并发数 <strong className="text-teal-600">{stats?.free_slots ?? "—"}</strong></span>
+      <span>已占用并发数 <strong className="text-foreground">{stats?.used_slots ?? "—"}</strong></span>
+      {failed ? <span role="status">统计暂不可用</span> : stats?.queued ? <span>{queueBreakdown(stats)}</span> : null}
+    </div>
+  );
+}
+
 function emailKey(email: string | null | undefined) {
   return email?.trim().toLowerCase() ?? "";
 }
@@ -586,9 +598,10 @@ function AccountsPageContent() {
   const [editProxyGroupID, setEditProxyGroupID] = useState("");
   const [editProxyURL, setEditProxyURL] = useState("");
   const [isLoading, setIsLoading] = useState(true);
-  const [result, setResult] = useState<AccountPage & { queryKey: string }>();
+  const health = useAccountHealth();
+  const [result, setResult] = useState<AccountPage & { queryKey: string; statsAt: number }>();
   const [failedQuery, setFailedQuery] = useState<string>();
-  const statsCache = useRef<{ until: number; data: AccountStats } | null>(null);
+  const statsCache = useRef<{ fetchedAt: number; data: AccountStats } | null>(null);
   const repairSync = useRef<{ running: boolean; failures: number; timer?: number }>({ running: false, failures: 0 });
   const filters = useMemo(() => {
     const end = createdEndDate || createdStartDate;
@@ -719,7 +732,9 @@ function AccountsPageContent() {
     setFailedQuery(undefined);
     try {
       const cache = statsCache.current;
-      const cached = cache && cache.until > Date.now() ? cache.data : undefined;
+      const fresh = cache && Date.now() - cache.fetchedAt < 30_000 ? cache : undefined;
+      const cached = fresh?.data;
+      const statsAt = fresh?.fetchedAt ?? Date.now();
       const data = await fetchAccountPage(requested, cached);
       if (version !== accountsLoadVersionRef.current) return;
       sync.running = Boolean(data.repair_running);
@@ -728,9 +743,9 @@ function AccountsPageContent() {
         statsCache.current = null;
       } else if (!cached) {
         const { summary, groups, types } = data;
-        statsCache.current = { until: Date.now() + 30_000, data: { summary, groups, types } };
+        statsCache.current = { fetchedAt: statsAt, data: { summary, groups, types } };
       }
-      setResult({ ...data, queryKey: JSON.stringify({ ...requested, page: data.page }) });
+      setResult({ ...data, statsAt, queryKey: JSON.stringify({ ...requested, page: data.page }) });
       if (requested.page !== data.page) setPage(data.page);
     } catch (error) {
       if (version !== accountsLoadVersionRef.current) return;
@@ -839,7 +854,23 @@ function AccountsPageContent() {
   const currentRows = accounts;
   const allCurrentSelected = currentRows.some((row) => emailKey(row.email)) && currentRows.filter((row) => emailKey(row.email)).every((row) => selectedSet.has(emailKey(row.email)));
   const stats = result?.summary ?? {total:0, active:0, limited:0, abnormal:0, banned:0, disabled:0, quota:0, pendingQuota:0, unlimited:0};
-  const summary = { ...stats, quota: stats.unlimited ? "∞" : formatCompact(stats.quota) + (stats.pendingQuota ? "+" : "") };
+  const live = health.updatedAt > (result?.statsAt ?? 0) ? health.stats : undefined;
+  const unknown = live?.unknown ?? stats.pendingQuota;
+  const unlimited = live?.unlimited ?? stats.unlimited;
+  const summary = { ...stats, quota: quotaDisplay(live?.remaining_quota ?? result?.summary.quota, live?.active ?? stats.active, unknown, unlimited) };
+  const showUnknownQuota = () => {
+    statsCache.current = null;
+    setQuery("");
+    setTypeFilter("all");
+    setGroupFilter("all");
+    setTrialFilter("all");
+    setCreatedStartDate("");
+    setCreatedEndDate("");
+    setStatusFilter("active");
+    setHealthFilter("unknown");
+    setPage(1);
+    if (statusFilter === "active" && healthFilter === "unknown" && page === 1 && !query && typeFilter === "all" && groupFilter === "all" && trialFilter === "all" && !createdStartDate && !createdEndDate) void loadAccounts(true);
+  };
   const accountTypeOptions = [{label:"全部类型",value:"all"}, ...(result?.types ?? []).map(value => ({label:value,value}))];
   const selectedEmails = selecting ? [] : selectedIds;
   const selectAll = async (filtered: boolean) => {
@@ -1225,20 +1256,21 @@ function AccountsPageContent() {
               <div key={item.key} className="min-w-0 border-l border-border pl-3 sm:pl-4">
                 <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
                   <Icon className={cn("size-3.5 shrink-0", item.color)} />
-                  <span>{item.label}</span>
+                  <span>{item.key === "quota" && unknown && !unlimited ? "已知剩余额度" : item.label}</span>
                 </div>
                 <div className={cn("mt-1 font-data text-xl font-semibold tabular-nums", item.color)}>
                   {typeof value === "number" ? formatCompact(value) : value}
                 </div>
-                {item.key === "quota" && summary.pendingQuota > 0 && value !== "∞" ? (
-                  <div className="mt-1 text-xs text-muted-foreground">
-                    已知额度，另有 {summary.pendingQuota} 个账号待获取
-                  </div>
+                {item.key === "quota" && unknown > 0 ? (
+                  <button type="button" onClick={showUnknownQuota} className="mt-1 cursor-pointer text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline" title="查看正常账号中额度未知的账号，这些账号未计入剩余额度">
+                    {unknown} 个正常账号额度未知
+                  </button>
                 ) : null}
               </div>
             );
           })}
         </div>
+        <ImagePoolStatus {...health} />
       </section>
 
       <section className="border-b border-border py-4" aria-label="系统可用模型">

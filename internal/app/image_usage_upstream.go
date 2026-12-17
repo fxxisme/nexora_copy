@@ -1,21 +1,8 @@
 package app
 
-import (
-	"encoding/json"
-	"sort"
-	"strings"
-)
+import "strings"
 
-// upstreamImageUsageFromSSE only accepts token usage objects from an upstream
-// event. Quota and rate-limit metadata must not become billed token usage.
-func upstreamImageUsageFromSSE(payload string) map[string]any {
-	var event map[string]any
-	if json.Unmarshal([]byte(payload), &event) != nil {
-		return nil
-	}
-	return findImageTokenUsage(event, 0)
-}
-
+// Quota and rate-limit metadata must not become billed token usage.
 func findImageTokenUsage(value any, depth int) map[string]any {
 	if depth > 5 {
 		return nil
@@ -54,17 +41,9 @@ func hasImageTokenCount(usage map[string]any) bool {
 	return false
 }
 
-// imageUsageFieldNamesFromSSE reports only field names. It never retains event
+// collectImageUsageFields reports only field names. It never retains event
 // values, which can contain conversation text or generated image data.
-func imageUsageFieldNamesFromSSE(payload string) []string {
-	if !strings.Contains(payload, "usage") && !strings.Contains(payload, "token") {
-		return nil
-	}
-	var event any
-	if json.Unmarshal([]byte(payload), &event) != nil {
-		return nil
-	}
-	fields := map[string]bool{}
+func collectImageUsageFields(event any, fields map[string]bool) {
 	var visit func(any, int)
 	visit = func(value any, depth int) {
 		if depth > 12 {
@@ -86,10 +65,4 @@ func imageUsageFieldNamesFromSSE(payload string) []string {
 		}
 	}
 	visit(event, 0)
-	result := make([]string, 0, len(fields))
-	for key := range fields {
-		result = append(result, key)
-	}
-	sort.Strings(result)
-	return result
 }

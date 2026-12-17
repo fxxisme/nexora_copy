@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"image"
 	"image/png"
+	"maps"
 	"reflect"
+	"slices"
 	"testing"
 )
 
@@ -47,7 +49,7 @@ func TestUpstreamImageUsageFromSSE(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			usage := upstreamImageUsageFromSSE(test.payload)
+			usage := findImageTokenUsage(decodeConversationEvent(test.payload), 0)
 			if test.want < 0 {
 				if usage != nil {
 					t.Fatalf("unexpected usage = %+v", usage)
@@ -62,15 +64,20 @@ func TestUpstreamImageUsageFromSSE(t *testing.T) {
 }
 
 func TestImageUsageFieldNamesFromSSE(t *testing.T) {
-	got := imageUsageFieldNamesFromSSE(`{"message":{"content":"private prompt","metadata":{"usage":{"input_tokens":12,"output_tokens":34}}}}`)
+	fieldNames := func(payload string) []string {
+		fields := map[string]bool{}
+		collectImageUsageFields(decodeConversationEvent(payload), fields)
+		return slices.Sorted(maps.Keys(fields))
+	}
+	got := fieldNames(`{"message":{"content":"private prompt","metadata":{"usage":{"input_tokens":12,"output_tokens":34}}}}`)
 	want := []string{"input_tokens", "output_tokens", "usage"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("usage field names = %v, want %v", got, want)
 	}
-	if got := imageUsageFieldNamesFromSSE(`{"message":{"content":"usage tokens private prompt"}}`); len(got) != 0 {
+	if got := fieldNames(`{"message":{"content":"usage tokens private prompt"}}`); len(got) != 0 {
 		t.Fatalf("private content was reported as fields: %v", got)
 	}
-	if got := imageUsageFieldNamesFromSSE(`{"metadata":{"token_count":12}}`); !reflect.DeepEqual(got, []string{"token_count"}) {
+	if got := fieldNames(`{"metadata":{"token_count":12}}`); !reflect.DeepEqual(got, []string{"token_count"}) {
 		t.Fatalf("token count field not reported: %v", got)
 	}
 }

@@ -33,6 +33,14 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if !readBody(w, r, &body) {
 			return
 		}
+		delete(body, "image_queue_timeout_secs")
+		if raw, ok := body["image_account_retries"]; ok {
+			value, valid := raw.(float64)
+			if !valid || value < 0 || value != float64(int(value)) {
+				writeErr(w, http.StatusBadRequest, "失败换号重试次数必须是非负整数")
+				return
+			}
+		}
 		for key := range body {
 			if isDeploymentConfigKey(key) {
 				writeErr(w, http.StatusBadRequest, "部署参数 "+key+" 请在 .env 或启动环境中配置")
@@ -97,11 +105,18 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if v, ok := body["image_retention_days"]; ok {
 			s.cfg.ImageRetentionDays = intAny(v, s.cfg.ImageRetentionDays)
 		}
+		s.imageSettingsMu.Lock()
+		if v, ok := body["image_account_retries"]; ok {
+			s.cfg.ImageAccountRetries = intAny(v, s.cfg.ImageAccountRetries)
+		}
+		if v, ok := body["image_account_concurrency"]; ok {
+			s.cfg.ImageAccountConcurrency = max(1, intAny(v, s.cfg.ImageAccountConcurrency))
+		}
 		if v, ok := body["image_upload_timeout_secs"]; ok {
 			s.cfg.ImageUploadTimeoutSecs = min(3600, max(1, intAny(v, s.cfg.ImageUploadTimeoutSecs)))
 		}
 		if v, ok := body["image_poll_timeout_secs"]; ok {
-			s.cfg.ImagePollTimeoutSecs = intAny(v, s.cfg.ImagePollTimeoutSecs)
+			s.cfg.ImagePollTimeoutSecs = max(1, intAny(v, s.cfg.ImagePollTimeoutSecs))
 		}
 		if v, ok := body["image_poll_interval_secs"]; ok {
 			s.cfg.ImagePollIntervalSecs = intAny(v, s.cfg.ImagePollIntervalSecs)
@@ -109,6 +124,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if v, ok := body["image_poll_initial_wait_secs"]; ok {
 			s.cfg.ImagePollInitialWaitSecs = intAny(v, s.cfg.ImagePollInitialWaitSecs)
 		}
+		s.imageSettingsMu.Unlock()
 		if v, ok := body["auto_remove_invalid_accounts"]; ok {
 			s.cfg.AutoRemoveInvalidAccounts = boolAny(v, false)
 		}

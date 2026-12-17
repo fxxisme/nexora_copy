@@ -744,6 +744,14 @@ func mergeAccount(dst *Account, src Account) {
 func mergeRefreshedAccount(dst *Account, info Account) {
 	status := dst.Status
 	previousQuota, previousReset, previousRateReset := dst.Quota, dst.RestoreAt, dst.RateLimitResetAt
+	if status == AccountLimited && dst.StatusReason == reasonQuota && info.Status == AccountLimited && !info.ImageQuotaUnknown && info.Quota == 0 {
+		now := time.Now()
+		if reset, err := parseAccountTime(ptrString(info.RestoreAt)); err != nil || !reset.After(now) {
+			if prior, err := parseAccountTime(ptrString(previousRateReset)); err == nil && prior.After(now) {
+				info.RestoreAt, info.RateLimitResetAt = previousRateReset, previousRateReset
+			}
+		}
+	}
 	baseline := refreshedImageQuotaBaseline(*dst, info)
 	refreshAccountWindowStats(dst, info, time.Now())
 	info.SourceType = ""
@@ -785,7 +793,7 @@ func refreshedImageQuotaBaseline(previous, info Account) *int {
 		return nil
 	}
 	baseline := max(0, info.Quota)
-	previousReset, previousErr := parseAccountTime(ptrString(previous.RestoreAt))
+	previousReset, previousErr := parseAccountTime(accountQuotaWindowReset(previous))
 	currentReset, currentErr := parseAccountTime(ptrString(info.RestoreAt))
 	if previous.ImageQuotaBaseline != nil && previousErr == nil && currentErr == nil && previousReset.Equal(currentReset) {
 		baseline = max(baseline, *previous.ImageQuotaBaseline)
@@ -849,6 +857,12 @@ func (s *Server) refreshAccountInfoWithFinalToken(ctx context.Context, a Account
 }
 
 func (s *Server) refreshAccountForJob(ctx context.Context, a Account, onToken func(string), work *importWork) (result error) {
+	return s.refreshAccountData(ctx, a, onToken, work, (*UpstreamClient).GetUserInfo, false)
+}
+
+// Manual refresh and imports verify the profile. The watcher only needs the
+// quota endpoint. Share credential rotation, failure handling and stale guards.
+func (s *Server) refreshAccountData(ctx context.Context, a Account, onToken func(string), work *importWork, fetch func(*UpstreamClient, context.Context) (Account, error), scheduled bool) (result error) {
 	if onToken != nil {
 		defer func() { onToken(a.AccessToken) }()
 	}
@@ -857,7 +871,7 @@ func (s *Server) refreshAccountForJob(ctx context.Context, a Account, onToken fu
 		return err
 	}
 	defer release()
-	recordFailure := true
+	recordFailure := fetch != nil
 	applyFailure := false
 	defer func() {
 		if recordFailure && result != nil && !errors.Is(result, context.Canceled) && !errors.Is(result, errImportClosed) && !errors.Is(result, errImportChanged) {
@@ -866,9 +880,22 @@ func (s *Server) refreshAccountForJob(ctx context.Context, a Account, onToken fu
 			}
 		}
 	}()
+	refreshOAuth := func() (Account, error) {
+		next, err := s.refreshObservedOAuthForJob(ctx, a, codexOAuthTokenURL, work.jobID())
+		if scheduled && err != nil && !errors.Is(err, context.Canceled) {
+			s.deferScheduledOAuthRefresh(a, err)
+		}
+		return next, err
+	}
 	var preflightErr error
-	if ptrString(a.RefreshToken) != "" && (accessTokenNeedsRefresh(a.AccessToken) || isSignupAccessToken(a.AccessToken)) {
-		if refreshed, err := s.refreshObservedOAuthForJob(ctx, a, codexOAuthTokenURL, work.jobID()); err == nil {
+	var wantsRefresh bool
+	if scheduled {
+		wantsRefresh = accountOAuthMaintenanceDue(a, time.Now())
+	} else {
+		wantsRefresh = ptrString(a.RefreshToken) != "" && (accountTokenTimes(a).needsRefresh(time.Now()) || isSignupAccessToken(a.AccessToken))
+	}
+	if wantsRefresh {
+		if refreshed, err := refreshOAuth(); err == nil {
 			a = refreshed
 		} else if errors.Is(err, errImportClosed) {
 			return err
@@ -876,21 +903,24 @@ func (s *Server) refreshAccountForJob(ctx context.Context, a Account, onToken fu
 			preflightErr = err
 		}
 	}
+	if fetch == nil {
+		return preflightErr
+	}
 	client, err := s.newAccountLoginClient(ctx, a)
 	if err != nil {
 		return err
 	}
-	info, err := client.GetUserInfo(ctx)
+	info, err := fetch(client, ctx)
 	if isInvalidTokenErrorText(err) && ptrString(a.RefreshToken) != "" {
 		refreshErr := preflightErr
-		if refreshErr == nil {
+		if refreshErr == nil && (!scheduled || (!wantsRefresh && !oauthMaintenanceDeferred(a, time.Now()))) {
 			var refreshed Account
-			refreshed, refreshErr = s.refreshObservedOAuthForJob(ctx, a, codexOAuthTokenURL, work.jobID())
+			refreshed, refreshErr = refreshOAuth()
 			if refreshErr == nil {
 				a = refreshed
 				client, err = s.newAccountLoginClient(ctx, a)
 				if err == nil {
-					info, err = client.GetUserInfo(ctx)
+					info, err = fetch(client, ctx)
 				}
 			}
 		}
@@ -937,7 +967,8 @@ func (s *Server) recordRefreshFailureForJob(observed Account, err error, applyFa
 			}
 			if sameAccountSession(current[i], observed) && ptrString(current[i].RefreshToken) == ptrString(observed.RefreshToken) &&
 				current[i].LastRefreshAt == observed.LastRefreshAt && current[i].Status == observed.Status &&
-				current[i].StatusReason == observed.StatusReason && current[i].ImportPendingStatus == observed.ImportPendingStatus {
+				current[i].StatusReason == observed.StatusReason && current[i].ImportPendingStatus == observed.ImportPendingStatus &&
+				ptrString(current[i].RateLimitedAt) == ptrString(observed.RateLimitedAt) && current[i].QuotaCheckedAt == observed.QuotaCheckedAt {
 				current[i].LastRefreshAt, current[i].LastRefreshError = nowISO(), accountFailureReason(err)
 				if current[i].ImportPendingStatus != "" {
 					current[i].LastError = current[i].LastRefreshError
@@ -985,7 +1016,7 @@ func (s *Server) applyAccountInfoRefreshForJob(observed, info Account, work *imp
 			if current[i].AccessToken != observed.AccessToken {
 				continue
 			}
-			if current[i].Success != observed.Success || current[i].Fail != observed.Fail || current[i].Status != observed.Status ||
+			if current[i].ImageInflight != observed.ImageInflight || current[i].Success != observed.Success || current[i].Fail != observed.Fail || current[i].Status != observed.Status ||
 				current[i].StatusReason != observed.StatusReason || current[i].LastRefreshAt != observed.LastRefreshAt ||
 				current[i].Quota != observed.Quota || current[i].ImageQuotaUnknown != observed.ImageQuotaUnknown ||
 				current[i].QuotaCheckedAt != observed.QuotaCheckedAt ||

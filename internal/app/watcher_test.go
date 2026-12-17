@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -13,7 +14,6 @@ import (
 func TestAccountQuotaRefreshDue(t *testing.T) {
 	now := time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC)
 	fresh := now.Add(-time.Hour).Format(time.RFC3339)
-	old := now.Add(-24 * time.Hour).Format(time.RFC3339)
 	past := now.Add(-time.Minute).Format(time.RFC3339)
 	future := now.Add(time.Hour).Format(time.RFC3339)
 	for _, tc := range []struct {
@@ -25,12 +25,12 @@ func TestAccountQuotaRefreshDue(t *testing.T) {
 		{"limited", Account{Status: "limited", RateLimitResetAt: &future, QuotaCheckedAt: fresh}, false},
 		{"reset reached with quota remaining", Account{Status: "active", Quota: 2, RateLimitResetAt: &past, QuotaCheckedAt: fresh}, true},
 		{"restore reached", Account{Status: "active", Quota: 2, RestoreAt: &past, QuotaCheckedAt: fresh}, true},
-		{"daily fallback", Account{Status: "active", Quota: 2, QuotaCheckedAt: old}, true},
 		{"legacy baseline", Account{Status: "active", Quota: 2}, true},
-		{"fresh healthy", Account{Status: "active", Quota: 2, RateLimitResetAt: &future, QuotaCheckedAt: fresh}, false},
+		{"fresh healthy", Account{Status: "active", Quota: 2, RateLimitResetAt: &future, QuotaCheckedAt: fresh}, true},
 		{"first unknown retry", Account{Status: "active", ImageQuotaUnknown: true, QuotaCheckedAt: fresh}, true},
-		{"persistent unknown backs off", Account{Status: "active", ImageQuotaUnknown: true, QuotaUnknownChecks: 6, QuotaCheckedAt: fresh}, false},
-		{"invalid reset", Account{Status: "active", Quota: 2, RestoreAt: quotaTestString("invalid"), QuotaCheckedAt: fresh}, false},
+		{"persistent unknown still checked", Account{Status: "active", ImageQuotaUnknown: true, QuotaUnknownChecks: 6, QuotaCheckedAt: fresh}, true},
+		{"transient failure checked next round", Account{Status: "active", LastRefreshError: "请求超时", LastRefreshAt: fresh, RefreshFailures: 7}, true},
+		{"pending import", Account{Status: "active", ImportPendingStatus: "active"}, false},
 		{"abnormal", Account{Status: "abnormal"}, false},
 		{"banned", Account{Status: "banned"}, false},
 		{"disabled", Account{Status: "disabled"}, false},
@@ -79,7 +79,7 @@ func TestQuotaWatcherRestoresExhaustedAccountsOnStartup(t *testing.T) {
 		s.runAccountQuotaWatcher(ctx, accounts, func(ctx context.Context, a Account) error {
 			mu.Lock()
 			seen[a.AccessToken] = true
-			if len(seen) == 3 {
+			if len(seen) == 4 {
 				defer cancel()
 			}
 			mu.Unlock()
@@ -112,12 +112,12 @@ func TestQuotaWatcherRestoresExhaustedAccountsOnStartup(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("startup waited for the hourly timer instead of refreshing immediately")
 	}
-	if len(seen) != 3 || !seen["local-zero"] || !seen["upstream-zero"] || !seen["failed"] {
+	if len(seen) != 4 || !seen["local-zero"] || !seen["upstream-zero"] || !seen["fresh"] || !seen["failed"] {
 		t.Fatalf("selected accounts = %v", seen)
 	}
 	stored := store.LoadAccounts()
 	for _, a := range stored[:2] {
-		if a.Status != "active" || a.Quota != 3 || a.QuotaCheckedAt == "" || accountQuotaRefreshDue(a, time.Now()) {
+		if a.Status != "active" || a.Quota != 3 || a.QuotaCheckedAt == "" {
 			t.Fatalf("recovered account = %+v", a)
 		}
 	}
@@ -196,7 +196,7 @@ func TestQuotaWatcherIntervalChangesWhileWaiting(t *testing.T) {
 	defer cancel()
 	done := make(chan struct{})
 	go func() {
-		s.waitForAccountQuotaRefresh(ctx)
+		s.waitForAccountQuotaRefresh(ctx, time.Now())
 		close(done)
 	}()
 	s.quotaRefreshInterval.Store(int64(5 * time.Millisecond))
@@ -205,5 +205,169 @@ func TestQuotaWatcherIntervalChangesWhileWaiting(t *testing.T) {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("interval change did not reschedule the pending timer")
+	}
+}
+
+func TestQuotaWatcherSeparatesProfileRefresh(t *testing.T) {
+	store := NewStore(t.TempDir())
+	defer store.Close()
+	email, slug := "test@example.com", "original"
+	a := Account{AccessToken: "fixture", Email: &email, Type: "plus", TrialState: "eligible", TrialCheckedAt: "prior", DefaultModelSlug: &slug, Quota: 2, Success: 4, Fail: 1, QuotaCheckedAt: "prior", LastRefreshAt: "prior"}
+	if err := store.SaveAccounts([]Account{a}); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{store: store}
+	calls := map[string]int{}
+	s.accountLoginClientFactory = func(ctx context.Context, a Account) (*UpstreamClient, error) {
+		return &UpstreamClient{token: a.AccessToken, client: upstreamDoerFunc(func(req *http.Request) (*http.Response, error) {
+			calls[req.URL.Path]++
+			switch req.URL.Path {
+			case "/backend-api/conversation/init":
+				return upstreamTestResponse(200, `{"default_model_slug":"new-model","limits_progress":[{"feature_name":"image_gen","remaining":5}]}`), nil
+			case "/backend-api/me":
+				return upstreamTestResponse(200, `{"email":"test@example.com","id":"user"}`), nil
+			case "/backend-api/accounts/check/v4-2023-04-27":
+				return upstreamTestResponse(200, `{"accounts":{"default":{"account":{"plan_type":"team"}}}}`), nil
+			default:
+				return nil, errors.New("unexpected upstream call")
+			}
+		})}, nil
+	}
+	rows, err := readAccountColumns(store.db, quotaWatchCodec, "ORDER BY id")
+	if err != nil || len(rows) != 1 {
+		t.Fatal(err)
+	}
+	if err := s.refreshWatchedQuota(t.Context(), rows[0]); err != nil {
+		t.Fatal(err)
+	}
+	got := store.LoadAccounts()[0]
+	if len(calls) != 1 || calls["/backend-api/conversation/init"] != 1 || got.Quota != 5 || got.QuotaConfirmedAt == "" || got.Type != "plus" || got.TrialCheckedAt != "prior" || got.TrialState != "eligible" || ptrString(got.DefaultModelSlug) != slug || got.UserID != nil {
+		t.Fatal("scheduled quota check changed profile or requested extra endpoints", calls)
+	}
+	if err := s.refreshAccountInfo(t.Context(), got); err != nil {
+		t.Fatal(err)
+	}
+	got = store.LoadAccounts()[0]
+	if len(calls) != 3 || calls["/backend-api/conversation/init"] != 2 || got.Type != "Team" || ptrString(got.UserID) != "user" || ptrString(got.DefaultModelSlug) != "new-model" || got.TrialCheckedAt == "prior" {
+		t.Fatal("manual refresh skipped full profile", calls)
+	}
+}
+
+func TestQuotaWatcherRefreshesOAuthIndependentlyOfQuotaAge(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		oauthAge  time.Duration
+		lifetime  time.Duration
+		wantOAuth bool
+	}{
+		{"keepalive", 72 * time.Hour, 7 * 24 * time.Hour, true},
+		{"expiring access token", time.Hour, 24 * time.Hour, true},
+		{"fresh credentials", time.Hour, 7 * 24 * time.Hour, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			store := NewStore(t.TempDir())
+			defer store.Close()
+			now := time.Now()
+			oldToken := testAccessToken(t, now.Add(test.lifetime).Unix())
+			newToken := testAccessToken(t, now.Add(10*24*time.Hour).Unix())
+			oldOAuthAt := now.Add(-test.oauthAge).UTC().Format(time.RFC3339Nano)
+			if err := store.SaveAccounts([]Account{{
+				AccessToken: oldToken, RefreshToken: quotaTestString("old-rt"),
+				Status: AccountActive, Quota: 2, LastOAuthRefreshAt: oldOAuthAt,
+				LastRefreshAt: nowISO(), QuotaCheckedAt: nowISO(),
+			}}); err != nil {
+				t.Fatal(err)
+			}
+			s := &Server{store: store}
+			oauth, quota := 0, 0
+			s.accountLoginClientFactory = func(_ context.Context, a Account) (*UpstreamClient, error) {
+				return &UpstreamClient{token: a.AccessToken, client: upstreamDoerFunc(func(req *http.Request) (*http.Response, error) {
+					switch req.URL.Path {
+					case "/oauth/token":
+						oauth++
+						return upstreamTestResponse(200, `{"access_token":"`+newToken+`","refresh_token":"new-rt"}`), nil
+					case "/backend-api/conversation/init":
+						quota++
+						wantToken := oldToken
+						if test.wantOAuth {
+							wantToken = newToken
+						}
+						if a.AccessToken != wantToken {
+							t.Fatal("quota request used the wrong credential")
+						}
+						return upstreamTestResponse(200, `{"limits_progress":[{"feature_name":"image_gen","remaining":5}]}`), nil
+					}
+					return nil, errors.New("unexpected upstream request")
+				})}, nil
+			}
+			for range 2 {
+				rows, err := readAccountColumns(store.db, quotaWatchCodec, "ORDER BY id")
+				if err != nil || len(rows) != 1 {
+					t.Fatal("could not read account", err)
+				}
+				if err := s.refreshWatchedQuota(t.Context(), rows[0]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got := store.LoadAccounts()[0]
+			if quota != 2 || (oauth == 1) != test.wantOAuth || oauth > 1 || got.Quota != 5 {
+				t.Fatalf("oauth=%d quota=%d remaining=%d", oauth, quota, got.Quota)
+			}
+			if test.wantOAuth && (got.LastOAuthRefreshAt == oldOAuthAt || ptrString(got.RefreshToken) != "new-rt") {
+				t.Fatal("OAuth rotation time or refresh token was not saved")
+			}
+		})
+	}
+}
+
+func TestQuotaWatcherExpiryAfterSQLRoundTrip(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	expiry := now.Add(12 * time.Hour)
+	store := NewStore(t.TempDir())
+	defer store.Close()
+	values := []any{expiry.Unix(), expiry.UnixMilli(), strconv.FormatInt(expiry.Unix(), 10),
+		strconv.FormatInt(expiry.UnixMilli(), 10), expiry.Format(time.RFC3339)}
+	var accounts []Account
+	for i, v := range values {
+		accounts = append(accounts, Account{
+			AccessToken: "opaque-" + strconv.Itoa(i), RefreshToken: quotaTestString("fixture"),
+			LastOAuthRefreshAt: now.Add(-36 * time.Hour).Format(time.RFC3339), ExpiresAt: v,
+		})
+	}
+	if err := store.SaveAccounts(accounts); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := readAccountColumns(store.db, quotaWatchCodec, "ORDER BY id")
+	if err != nil || len(rows) != len(values) {
+		t.Fatalf("read expiry fixtures: count=%d err=%v", len(rows), err)
+	}
+	for _, a := range rows {
+		if accountOAuthMaintenanceDue(a, expiry.Add(-24*time.Hour-time.Second)) ||
+			!accountOAuthMaintenanceDue(a, expiry.Add(-24*time.Hour)) || !accountOAuthMaintenanceDue(a, now) {
+			t.Errorf("24h renewal window incorrect for %T %v", a.ExpiresAt, a.ExpiresAt)
+		}
+	}
+}
+
+func TestQuotaWatcherShortLivedAccessToken(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	for _, tc := range []struct {
+		name   string
+		token  string
+		expiry any
+	}{
+		{"JWT", testAccessToken(t, now.Add(12*time.Hour).Unix()), nil},
+		{"opaque", "fixture", float64(now.Add(12 * time.Hour).UnixMilli())},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := Account{Status: AccountActive, AccessToken: tc.token, RefreshToken: quotaTestString("fixture"),
+				ExpiresAt: tc.expiry, LastOAuthRefreshAt: now.Format(time.RFC3339)}
+			if accountOAuthMaintenanceDue(a, now.Add(5*time.Minute)) || accountOAuthMaintenanceDue(a, now.Add(9*time.Hour)) {
+				t.Fatal("recently issued short-lived credential would rotate again")
+			}
+			if !accountOAuthMaintenanceDue(a, now.Add(10*time.Hour)) || !accountOAuthMaintenanceDue(a, now.Add(12*time.Hour)) {
+				t.Fatal("short-lived credential did not refresh near expiry")
+			}
+		})
 	}
 }

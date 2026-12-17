@@ -80,6 +80,8 @@ func intAny(v any, def int) int {
 		return int(x)
 	case int:
 		return x
+	case int64:
+		return int(x)
 	case json.Number:
 		i, _ := x.Int64()
 		return int(i)

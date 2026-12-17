@@ -23,13 +23,13 @@ func testAccessToken(t *testing.T, exp int64) string {
 
 func TestAccessTokenNeedsRefresh(t *testing.T) {
 	now := time.Now()
-	if !accessTokenNeedsRefresh(testAccessToken(t, now.Add(time.Hour).Unix())) {
+	if !accountTokenTimes(Account{AccessToken: testAccessToken(t, now.Add(time.Hour).Unix())}).needsRefresh(now) {
 		t.Fatal("token expiring within 24 hours should refresh")
 	}
-	if accessTokenNeedsRefresh(testAccessToken(t, now.Add(48*time.Hour).Unix())) {
+	if accountTokenTimes(Account{AccessToken: testAccessToken(t, now.Add(48*time.Hour).Unix())}).needsRefresh(now) {
 		t.Fatal("token with more than 24 hours left should not refresh")
 	}
-	if accessTokenNeedsRefresh("not-a-jwt") {
+	if accountTokenTimes(Account{AccessToken: "not-a-jwt"}).needsRefresh(now) {
 		t.Fatal("non-JWT token should not trigger preflight refresh")
 	}
 }

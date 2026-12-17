@@ -11,12 +11,241 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	fhttp "github.com/bogdanfinn/fhttp"
 )
+
+func TestImageAccountPreflight401MarksAbnormalAndSwitchesAccounts(t *testing.T) {
+	for _, tc := range []struct {
+		code   string
+		status AccountStatus
+		reason AccountStatusReason
+	}{
+		{"token_invalidated", AccountAbnormal, reasonAuth},
+		{"invalid_client", AccountAbnormal, reasonOAuthClient},
+		{"identity_verification_required", AccountAbnormal, reasonIdentity},
+		{"account_deactivated", AccountBanned, reasonDeactivated},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			testImagePreflightSwitch(t, http.StatusUnauthorized, `{"error":{"code":"`+tc.code+`"}}`, tc.status, tc.reason)
+		})
+	}
+}
+
+func TestImageAccountPreflightExhaustedSwitchesAccounts(t *testing.T) {
+	testImagePreflightSwitch(t, http.StatusOK, `{"default_model_slug":"ignored","limits_progress":[{"feature_name":"image_gen","remaining":0,"reset_after":"2099-01-01T00:00:00Z"}]}`, AccountLimited, reasonQuota)
+}
+
+func testImagePreflightSwitch(t *testing.T, status int, body string, wantStatus AccountStatus, wantReason AccountStatusReason) {
+	t.Helper()
+	store := NewStore(t.TempDir())
+	defer store.Close()
+	if err := store.SaveAccounts([]Account{
+		{AccessToken: "expired", SourceType: "codex", Type: "plus", Quota: 1, QuotaCheckedAt: "2026-01-01T00:00:00Z"},
+		{AccessToken: "valid", SourceType: "codex", Type: "plus", Quota: 2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{store: store, cfg: Config{ImageAccountRetries: 1, AutoRemoveInvalidAccounts: true, AutoRemoveRateLimitedAccounts: true}}
+	var mu sync.Mutex
+	var calls []string
+	req := timedImageRequest(httptest.NewRequest(http.MethodPost, "/v1/images/edits", nil))
+	model := "plus-codex-gpt-image-2"
+	items, err := s.withImageAccount(req.Context(), model, "", func(ctx context.Context, a *Account) ([]upstreamImageResult, error, bool) {
+		client := &UpstreamClient{token: a.AccessToken, client: upstreamDoerFunc(func(req *fhttp.Request) (*fhttp.Response, error) {
+			mu.Lock()
+			calls = append(calls, a.AccessToken+" "+req.URL.Path)
+			mu.Unlock()
+			switch req.URL.Path {
+			case "/backend-api/me", "/backend-api/accounts/check/v4-2023-04-27":
+				return upstreamTestResponse(http.StatusOK, `{}`), nil
+			case "/backend-api/conversation/init":
+				if a.AccessToken == "expired" {
+					return upstreamTestResponse(status, body), nil
+				}
+				return upstreamTestResponse(http.StatusOK, `{}`), nil
+			case "/backend-api/codex/responses":
+				return upstreamTestResponse(http.StatusOK, "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"image_generation_call\",\"result\":\"aW1hZ2U=\"}}\n\ndata: [DONE]\n\n"), nil
+			default:
+				return nil, errors.New("unexpected upstream request")
+			}
+		})}
+		return s.runImageAttemptWithClient(ctx, client, *a, "test", model, "", "", nil)
+	})
+	if len(calls) != 7 || calls[6] != "valid /backend-api/codex/responses" || err != nil || len(items) != 1 {
+		t.Fatalf("calls=%v items=%d err=%v", calls, len(items), err)
+	}
+	for i, token := range []string{"expired", "valid"} {
+		group := calls[i*3 : i*3+3]
+		slices.Sort(group)
+		if !slices.Equal(group, []string{token + " /backend-api/accounts/check/v4-2023-04-27", token + " /backend-api/conversation/init", token + " /backend-api/me"}) {
+			t.Fatalf("unexpected preflight requests: %v", group)
+		}
+	}
+	rows := store.LoadAccounts()
+	if len(rows) != 2 || rows[0].Status != wantStatus || rows[0].StatusReason != wantReason ||
+		rows[0].ImageInflight != 0 || rows[1].ImageInflight != 0 || rows[1].Quota != 1 {
+		t.Fatalf("expected a retained %s account (%s) and one settled generation", wantStatus, wantReason)
+	}
+	wantAuthFailures := int64(1)
+	if wantReason == reasonQuota {
+		wantAuthFailures = 0
+		a := rows[0]
+		if a.Quota != 0 || a.ImageQuotaUnknown || a.QuotaConfirmedAt == "" || a.QuotaCheckedAt != a.QuotaConfirmedAt ||
+			ptrString(a.RateLimitResetAt) != "2099-01-01T00:00:00Z" || a.DefaultModelSlug != nil ||
+			a.Fail != 0 || a.ConsecutiveFailures != 0 || pendingQuotaProbe(a) {
+			t.Fatal("a known zero must persist the reset without charging an attempt or triggering another probe")
+		}
+	}
+	detail := map[string]any{}
+	imageTimingFrom(req.Context()).write(detail)
+	timing := detail["image_timing"].(map[string]int64)
+	if _, ok := timing["account_preflight_ms"]; !ok || timing["account_preflight_auth_failures"] != wantAuthFailures || timing["attempts"] != 1 ||
+		timing["account_switches"] != 1 || timing["preflight_retries"] != 1 {
+		t.Fatalf("unexpected timings: %v", timing)
+	}
+}
+
+func TestImagePreflightDeadlinesAndBreakdown(t *testing.T) {
+	for _, tc := range []struct {
+		name, slowPath  string
+		parent, elapsed time.Duration
+		retry, degraded bool
+	}{
+		{"optional timeout", accountCheckPath, time.Minute, 3 * time.Second, false, true},
+		{"quota timeout", "/backend-api/conversation/init", time.Minute, 10 * time.Second, true, false},
+		{"identity timeout", accountMePath, time.Minute, 10 * time.Second, true, false},
+		{"caller timeout", accountMePath, 2 * time.Second, 2 * time.Second, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), tc.parent)
+				defer cancel()
+				m := &imageTimings{started: time.Now(), values: map[string]int64{}}
+				ctx = context.WithValue(ctx, imageTimingKey{}, m)
+				c := &UpstreamClient{client: upstreamDoerFunc(func(r *fhttp.Request) (*fhttp.Response, error) {
+					if r.URL.Path == tc.slowPath {
+						<-r.Context().Done()
+						return nil, r.Context().Err()
+					}
+					time.Sleep(time.Second)
+					return upstreamTestResponse(200, `{}`), nil
+				})}
+				err := c.checkImageAccount(ctx)
+				if (err == nil) != tc.degraded || shouldRetryImageAccount(err) != tc.retry ||
+					(tc.retry && imageGenerationErrorDetails(err).Code != "image_account_preflight_timeout") {
+					t.Fatalf("unexpected preflight error: %v", err)
+				}
+				detail := map[string]any{}
+				total := m.write(detail)
+				stats := detail["image_timing"].(map[string]int64)
+				if stats["account_preflight_ms"] != tc.elapsed.Milliseconds() || total != stats["account_preflight_ms"] ||
+					stats["other_ms"] != 0 || stats["overlap_ms"] != 0 || (stats["preflight_check_skipped"] == 1) != tc.degraded ||
+					stats["preflight_me_ms"]+stats["preflight_init_ms"]+stats["preflight_check_ms"] != total+2000 {
+					t.Fatalf("invalid timing breakdown %v", stats)
+				}
+			})
+		})
+	}
+}
+
+func TestImagePreflightOptionalCheckRespectsDenials(t *testing.T) {
+	for _, status := range []int{401, 403, 429, 502} {
+		c := &UpstreamClient{client: upstreamDoerFunc(func(r *fhttp.Request) (*fhttp.Response, error) {
+			if r.URL.Path == accountCheckPath {
+				return upstreamTestResponse(status, `{}`), nil
+			}
+			return upstreamTestResponse(200, `{}`), nil
+		})}
+		if err := c.checkImageAccount(t.Context()); (err == nil) != (status == 502) {
+			t.Fatalf("status=%d error=%v", status, err)
+		}
+	}
+}
+
+func TestImageAccountPreflightZeroDoesNotOverwriteNewerQuota(t *testing.T) {
+	store := NewStore(t.TempDir())
+	defer store.Close()
+	if err := store.SaveAccounts([]Account{{AccessToken: "fixture", Quota: 2}}); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{store: store}
+	observed := store.LoadAccounts()[0]
+	client := &UpstreamClient{token: observed.AccessToken, client: upstreamDoerFunc(func(req *fhttp.Request) (*fhttp.Response, error) {
+		if req.URL.Path == accountMePath || req.URL.Path == accountCheckPath {
+			return upstreamTestResponse(200, `{}`), nil
+		}
+		if req.URL.Path != "/backend-api/conversation/init" {
+			return nil, errors.New("unexpected generation")
+		}
+		if err := s.applyAccountInfoRefresh(observed, Account{Status: AccountActive, Quota: 2, QuotaCheckedAt: nowISO()}); err != nil {
+			return nil, err
+		}
+		return upstreamTestResponse(200, `{"limits_progress":[{"feature_name":"image_gen","remaining":0}]}`), nil
+	})}
+	_, err, retry := s.runImageAttemptWithClient(t.Context(), client, observed, "test", "gpt-image-2", "", "", nil)
+	current := store.LoadAccounts()[0]
+	if !retry || imageGenerationErrorStatus(err) != http.StatusTooManyRequests || current.Quota != 2 || current.Status != AccountActive {
+		t.Fatalf("stale preflight changed the newer quota or submitted a generation: status=%s quota=%d retry=%t err=%v", current.Status, current.Quota, retry, err)
+	}
+}
+
+func TestImageAccountPreflightParallelChecks(t *testing.T) {
+	for _, tc := range []struct {
+		name, rejectedPath string
+	}{
+		{"success", ""},
+		{"profile refuses", "/backend-api/me"},
+		{"account check refuses", "/backend-api/accounts/check/v4-2023-04-27"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			var mu sync.Mutex
+			started := map[string]bool{}
+			allStarted := make(chan struct{})
+			client := &UpstreamClient{token: "fixture", client: upstreamDoerFunc(func(req *fhttp.Request) (*fhttp.Response, error) {
+				mu.Lock()
+				started[req.URL.Path] = true
+				if len(started) == 3 {
+					close(allStarted)
+				}
+				mu.Unlock()
+				// No response can complete until all three requests are in flight.
+				select {
+				case <-allStarted:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+				if tc.rejectedPath == "" {
+					return upstreamTestResponse(200, `{}`), nil
+				}
+				if req.URL.Path == tc.rejectedPath {
+					return upstreamTestResponse(401, `{"error":{"code":"invalid_client"}}`), nil
+				}
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			})}
+			err := client.checkImageAccount(ctx)
+			if ctx.Err() != nil || len(started) != 3 {
+				t.Fatalf("expected concurrent probes and early cancellation, calls=%v err=%v", started, err)
+			}
+			if tc.rejectedPath == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if accountErrorReason(err) != reasonOAuthClient || !shouldRetryImageAccount(err) {
+				t.Fatalf("lost rejection when canceling other checks: %v", err)
+			}
+		})
+	}
+}
 
 func TestImageRefusalReturnsBadRequestWithGenericMessage(t *testing.T) {
 	const message = "非常抱歉，生成的图片可能违反了关于裸露、色情或情色内容的防护限制。如果你认为此判断有误，请重试或修改提示语。"
@@ -41,6 +270,61 @@ func TestImageRefusalReturnsBadRequestWithGenericMessage(t *testing.T) {
 	if len(body) != 1 || len(apiError) != 4 || apiError["message"] != "非常抱歉，生成的图片可能违反了关于与第三方内容相似性的防护限制。如果你认为此判断有误，请重试或修改提示语。" ||
 		apiError["type"] != "invalid_request_error" || apiError["code"] != "content_policy_violation" || apiError["param"] != nil {
 		t.Fatalf("error response lost its message or classification: %s", response.Body.String())
+	}
+}
+
+func TestImageQueueDeadlineResponseAndLog(t *testing.T) {
+	store := NewStore(t.TempDir())
+	defer store.Close()
+	if err := store.SaveAccounts([]Account{{AccessToken: "test", Quota: 2}}); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{store: store, cfg: Config{ImageAccountConcurrency: 1}, logSvc: &logService{store: store}}
+	held, err := s.waitImageAccount(t.Context(), "gpt-image-2", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.releaseImageAccount(held)
+	ctx, cancel := context.WithTimeout(t.Context(), 80*time.Millisecond)
+	defer cancel()
+	req := httptest.NewRequestWithContext(ctx, "POST", "/v1/images/edits", nil)
+	rec := httptest.NewRecorder()
+	s.imageResult(rec, req, &Identity{Role: "admin"}, "test", "gpt-image-2", "", "", "", "", 1, true, nil)
+	var body struct {
+		Message string
+		Error   imageGenerationAPIError
+	}
+	if json.Unmarshal(rec.Body.Bytes(), &body) != nil || rec.Code != http.StatusBadGateway ||
+		body.Error.Code != "image_account_queue_timeout" || body.Message != body.Error.Message ||
+		body.Message != "网关超时，请稍后重试" || strings.Contains(rec.Body.String(), "context deadline exceeded") {
+		t.Fatalf("queue response = %d %s", rec.Code, rec.Body.String())
+	}
+	rows := s.logSvc.list("call", "", "", 10)
+	if len(rows) != 1 {
+		t.Fatalf("expected one call, got %d", len(rows))
+	}
+	d := rows[0]["detail"].(map[string]any)
+	timing := d["image_timing"].(map[string]any)
+	if timing["account_queue_ms"] == nil || timing["proxy_queue_ms"] != nil || d["message"] != body.Message || !strings.Contains(fmt.Sprint(d["error"]), "等待可用生图账号超时") || d["error_code"] != body.Error.Code || d["image_timing"].(map[string]any)["attempts"] != nil {
+		t.Fatalf("queue log = %v", d)
+	}
+}
+
+func TestImageDeadlineDistinguishesQueueFromUpstream(t *testing.T) {
+	err := imageQueueDeadline(&proxyConnectionError{cause: context.DeadlineExceeded}, "image_proxy_queue_timeout", "等待可用生图代理出口", time.Now().Add(-180*time.Second))
+	d := imageGenerationErrorDetails(err)
+	if !errors.Is(err, context.DeadlineExceeded) || !isProxyConnectionFailure(err) ||
+		d.Code != "image_proxy_queue_timeout" || d.Message != "网关超时，请稍后重试" || !strings.Contains(err.Error(), "代理出口超时（已等待 180 秒）") {
+		t.Fatalf("proxy timeout = %+v", d)
+	}
+	if err := imageQueueDeadline(context.Canceled, "image_proxy_queue_timeout", "等待可用生图代理出口", time.Now()); err != context.Canceled {
+		t.Fatalf("canceled request reported as timeout: %v", err)
+	}
+	wrapped := fmt.Errorf("upload https://private.example: %w", context.DeadlineExceeded)
+	err = imageDeadline(imageDeadline(wrapped, "image_upload_timeout", "上传参考图"), "image_generation_timeout", "等待上游生图结果")
+	d = imageGenerationErrorDetails(err)
+	if d.Code != "image_upload_timeout" || d.Message != "网关超时，请稍后重试" || err.Error() != "上传参考图超时，请稍后重试" || shouldRetryImageAccount(err) {
+		t.Fatalf("upload timeout = %+v", d)
 	}
 }
 
@@ -75,6 +359,26 @@ func TestImageGenerationFailureStatusDistinguishesRefusalFromUpstreamErrors(t *t
 	}
 }
 
+func decodeImageErrorBody(t *testing.T, response *httptest.ResponseRecorder, wantMessage string) map[string]any {
+	t.Helper()
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(wantMessage, "超时") && response.Code == http.StatusBadGateway {
+		var message string
+		if err := json.Unmarshal(body["message"], &message); err != nil || message != wantMessage {
+			t.Fatalf("missing or incorrect top-level timeout message: %s", response.Body.String())
+		}
+		delete(body, "message")
+	}
+	var detail map[string]any
+	if len(body) != 1 || json.Unmarshal(body["error"], &detail) != nil {
+		t.Fatalf("unexpected response: %s", response.Body.String())
+	}
+	return detail
+}
+
 func TestUpstreamErrorUsesReadableMessage(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -106,7 +410,7 @@ func TestUpstreamErrorUsesReadableMessage(t *testing.T) {
 				writeImageGenerationError(w, context.DeadlineExceeded)
 			},
 			wantStatus:  http.StatusBadGateway,
-			wantMessage: "上游图像结果获取超时，请稍后重试",
+			wantMessage: "网关超时，请稍后重试",
 			imageError:  true,
 		},
 		{
@@ -123,7 +427,7 @@ func TestUpstreamErrorUsesReadableMessage(t *testing.T) {
 				writeImageGenerationError(w, fmt.Errorf("请求上游失败: %w", context.DeadlineExceeded))
 			},
 			wantStatus:  http.StatusBadGateway,
-			wantMessage: "上游图像结果获取超时，请稍后重试",
+			wantMessage: "网关超时，请稍后重试",
 			imageError:  true,
 		},
 		{
@@ -132,7 +436,7 @@ func TestUpstreamErrorUsesReadableMessage(t *testing.T) {
 				writeImageGenerationError(w, &upstreamStatusError{StatusCode: http.StatusGatewayTimeout})
 			},
 			wantStatus:  http.StatusBadGateway,
-			wantMessage: "上游图像结果获取超时，请稍后重试",
+			wantMessage: "网关超时，请稍后重试",
 			imageError:  true,
 		},
 	} {
@@ -142,18 +446,15 @@ func TestUpstreamErrorUsesReadableMessage(t *testing.T) {
 			if response.Code != tc.wantStatus {
 				t.Fatalf("status=%d, want %d", response.Code, tc.wantStatus)
 			}
-			var body map[string]map[string]any
-			if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
-				t.Fatal(err)
-			}
+			detail := decodeImageErrorBody(t, response, tc.wantMessage)
 			wantFields := 1
 			if tc.imageError {
 				wantFields = 4
-				if body["error"]["code"] != "upstream_error" || body["error"]["type"] != "server_error" || body["error"]["param"] != nil {
+				if detail["code"] != "upstream_error" || detail["type"] != "server_error" || detail["param"] != nil {
 					t.Fatalf("upstream image error classification = %s", response.Body.String())
 				}
 			}
-			if len(body) != 1 || len(body["error"]) != wantFields || body["error"]["message"] != tc.wantMessage {
+			if len(detail) != wantFields || detail["message"] != tc.wantMessage {
 				t.Fatalf("upstream error response = %s", response.Body.String())
 			}
 		})
@@ -239,7 +540,7 @@ func TestImageGenerationErrorCodesAndMessageRedaction(t *testing.T) {
 			wantStatus:  http.StatusBadGateway,
 			wantType:    "server_error",
 			wantCode:    "upstream_error",
-			wantMessage: "上游图像结果获取超时，请稍后重试",
+			wantMessage: "网关超时，请稍后重试",
 		},
 		{
 			name:        "serialized deadline uses readable message",
@@ -247,7 +548,7 @@ func TestImageGenerationErrorCodesAndMessageRedaction(t *testing.T) {
 			wantStatus:  http.StatusBadGateway,
 			wantType:    "server_error",
 			wantCode:    "upstream_error",
-			wantMessage: "上游图像结果获取超时，请稍后重试",
+			wantMessage: "网关超时，请稍后重试",
 		},
 		{
 			name:        "network timeout uses readable message",
@@ -255,7 +556,7 @@ func TestImageGenerationErrorCodesAndMessageRedaction(t *testing.T) {
 			wantStatus:  http.StatusBadGateway,
 			wantType:    "server_error",
 			wantCode:    "upstream_error",
-			wantMessage: "上游图像结果获取超时，请稍后重试",
+			wantMessage: "网关超时，请稍后重试",
 		},
 		{
 			name:        "SSE timeout uses readable message",
@@ -263,7 +564,7 @@ func TestImageGenerationErrorCodesAndMessageRedaction(t *testing.T) {
 			wantStatus:  http.StatusBadGateway,
 			wantType:    "server_error",
 			wantCode:    "upstream_error",
-			wantMessage: "上游图像结果获取超时，请稍后重试",
+			wantMessage: "网关超时，请稍后重试",
 		},
 		{
 			name:        "text mentioning a deadline remains a text reply",
@@ -285,12 +586,8 @@ func TestImageGenerationErrorCodesAndMessageRedaction(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			response := httptest.NewRecorder()
 			writeImageGenerationError(response, tc.err)
-			var body map[string]map[string]any
-			if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
-				t.Fatal(err)
-			}
-			detail := body["error"]
-			if response.Code != tc.wantStatus || len(body) != 1 || len(detail) != 4 ||
+			detail := decodeImageErrorBody(t, response, tc.wantMessage)
+			if response.Code != tc.wantStatus || len(detail) != 4 ||
 				detail["type"] != tc.wantType || detail["code"] != tc.wantCode ||
 				detail["message"] != tc.wantMessage || detail["param"] != nil {
 				t.Fatalf("image error response = %d %s", response.Code, response.Body.String())

@@ -34,6 +34,8 @@ type imageStorageSettings struct {
 	R2SecretKey   string `json:"r2_secret_access_key"`
 	R2Prefix      string `json:"r2_prefix"`
 	R2PublicURL   string `json:"r2_public_url"`
+
+	CompressReferenceBeforeUpload bool `json:"compress_reference_before_upload"`
 }
 
 type imageStorageEntry struct {
@@ -54,6 +56,8 @@ func parseImageStorageSettings(raw any) (imageStorageSettings, error) {
 	if !ok {
 		return imageStorageSettings{}, errors.New("image_storage must be an object")
 	}
+	// Older configs used one switch for both uploads. Explicit per-stage values take precedence.
+	legacyCompression := boolAny(m["compress_before_upload"], true)
 	settings := imageStorageSettings{
 		Enabled:       boolAny(m["enabled"], false),
 		Mode:          strings.ToLower(strings.TrimSpace(strAny(m["mode"], "local"))),
@@ -68,6 +72,8 @@ func parseImageStorageSettings(raw any) (imageStorageSettings, error) {
 		R2SecretKey:   strAny(m["r2_secret_access_key"], ""),
 		R2Prefix:      strings.Trim(strings.TrimSpace(strAny(m["r2_prefix"], "images")), "/"),
 		R2PublicURL:   strings.TrimRight(strings.TrimSpace(strAny(m["r2_public_url"], "")), "/"),
+
+		CompressReferenceBeforeUpload: boolAny(m["compress_reference_before_upload"], legacyCompression),
 	}
 	if settings.Mode == "" {
 		settings.Mode = "local"
@@ -126,7 +132,10 @@ func (s *Server) imageStorageSettings() imageStorageSettings {
 	if settings, err := parseImageStorageSettings(s.cfg.Extra["image_storage"]); err == nil {
 		return settings
 	}
-	return imageStorageSettings{Mode: "local", RootPath: "chatgpt2api/images"}
+	return imageStorageSettings{
+		Mode: "local", RootPath: "chatgpt2api/images",
+		CompressReferenceBeforeUpload: true,
+	}
 }
 
 func (s *Server) imageURL(baseURL, rel string) string {

@@ -69,7 +69,7 @@ func checkPoolQueries(t *testing.T, store *Store) {
 
 func TestRefreshFailureBackoff(t *testing.T) {
 	now := time.Now()
-	a := Account{AccessToken: "a", Status: "active", LastRefreshAt: now.UTC().Format(time.RFC3339Nano), LastRefreshError: "请求超时", RefreshFailures: 3}
+	a := Account{AccessToken: "a", Status: "limited", LastRefreshAt: now.UTC().Format(time.RFC3339Nano), LastRefreshError: "请求超时", RefreshFailures: 3}
 	if accountQuotaRefreshDue(a, now.Add(19*time.Minute)) || !accountQuotaRefreshDue(a, now.Add(20*time.Minute)) {
 		t.Fatal("expected 20 minute delay")
 	}
@@ -108,14 +108,14 @@ func checkAccountHealth(t *testing.T, store *Store) {
 		}
 	}
 	stats, err := store.accountHealth(ctx, 1, now)
-	if err != nil || stats != (accountHealthStats{Total: 4, Remaining: 8, Uncounted: 1, Available: 1, InUse: 1, FreeSlots: 1, Unknown: 1, RefreshFailed: 1, Success: 2, Completed: 3}) {
+	if err != nil || stats != (accountHealthStats{Total: 4, Active: 3, Remaining: 3, Uncounted: 1, Available: 1, InUse: 1, UsedSlots: 1, FreeSlots: 1, Unknown: 1, RefreshFailed: 1, Success: 2, Completed: 3}) {
 		t.Fatal(stats, err)
 	}
 	if err := s.applyAccountInfoRefresh(got, Account{Quota: 3, Status: "active"}); err != nil {
 		t.Fatal(err)
 	}
 	stats, err = store.accountHealth(ctx, 1, now.Add(2*time.Minute))
-	if err != nil || stats.FreeSlots != 2 || stats.InUse != 0 || stats.RefreshFailed != 0 {
+	if err != nil || stats.FreeSlots != 2 || stats.InUse != 0 || stats.UsedSlots != 0 || stats.RefreshFailed != 0 {
 		t.Fatal(stats, err)
 	}
 	if _, err := store.db.Exec("UPDATE app_image_account_leases SET expires_at=0"); err != nil {

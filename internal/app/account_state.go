@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net"
 	"regexp"
 	"strconv"
@@ -43,11 +44,14 @@ func accountErrorReason(err error) AccountStatusReason {
 	if err == nil || errors.Is(err, errImageStoragePUT) || isImageDeliveryFailure(err) || errors.Is(err, context.Canceled) {
 		return ""
 	}
+	var preflight *imagePreflightError
 	var upstream *upstreamStatusError
 	var oauth *oauthRefreshError
 	var mfa *registerMFAHTTPError
 	var registration *registrationHTTPFailure
 	switch {
+	case errors.As(err, &preflight):
+		return preflight.reason
 	case errors.As(err, &upstream):
 		code, message := accountResponseFields(upstream.Body)
 		return httpAccountReason(upstream.StatusCode, code, message)
@@ -100,7 +104,7 @@ func accountResponseFields(body string) (string, string) {
 func httpAccountReason(status int, code, message string) AccountStatusReason {
 	switch {
 	case status == 429:
-		return reasonRate
+		return limitReason(message)
 	case status == 408 || status >= 500:
 		return ""
 	}
@@ -116,15 +120,22 @@ func httpAccountReason(status int, code, message string) AccountStatusReason {
 	case "token_invalidated", "token_revoked", "invalid_token", "token_expired", "invalid_grant", "invalid_refresh_token", "refresh_token_invalidated":
 		return reasonAuth
 	case "rate_limit_exceeded", "usage_limit_reached":
-		return reasonRate
+		return limitReason(message)
 	}
 	if status == 401 {
 		return reasonAuth
 	}
 	if isImageQuotaMessage(message) {
-		return reasonQuota
+		return limitReason(message)
 	}
 	return ""
+}
+
+func limitReason(message string) AccountStatusReason {
+	if hasImageContext(strings.ToLower(message)) && isImageQuotaMessage(message) {
+		return reasonQuota
+	}
+	return reasonRate
 }
 
 var (
@@ -144,6 +155,9 @@ func legacyAccountReason(message string) AccountStatusReason {
 		code = m[1]
 	}
 	if reason := httpAccountReason(status, code, ""); reason != "" || status >= 500 || status == 408 {
+		if reason == reasonRate {
+			return limitReason(text)
+		}
 		return reason
 	}
 	switch {
@@ -155,7 +169,7 @@ func legacyAccountReason(message string) AccountStatusReason {
 		strings.Contains(text, "invalidated oauth token"), strings.Contains(text, "authentication token has been invalidated"):
 		return reasonAuth
 	case isImageQuotaMessage(text):
-		return reasonQuota
+		return limitReason(text)
 	case strings.Contains(text, "too many requests"), strings.Contains(text, "rate_limit_exceeded"), strings.Contains(text, "usage_limit_reached"):
 		return reasonRate
 	}
@@ -213,7 +227,17 @@ func isTemporaryUpstreamErrorText(err error) bool {
 	return false
 }
 
+var (
+	quotaResetClock   = regexp.MustCompile(`(?i)(今天|今日|明天|明日|today|tomorrow)\s*(?:at\s+)?([0-9]{1,2})[:：]([0-9]{2})(?:\s*(am|pm))?\b`)
+	quotaResetHours   = regexp.MustCompile(`(\d+)\s*(?:hours?|小时|小時)`)
+	quotaResetMinutes = regexp.MustCompile(`(\d+)\s*(?:minutes?|分钟|分鐘)`)
+)
+
 func rateLimitRestoreDelay(err error) time.Duration {
+	return rateLimitRestoreDelayAt(err, time.Now(), nil)
+}
+
+func rateLimitRestoreDelayAt(err error, now time.Time, location *time.Location) time.Duration {
 	var upstream *upstreamStatusError
 	if errors.As(err, &upstream) && upstream.RetryAfter > 0 {
 		return upstream.RetryAfter
@@ -222,18 +246,39 @@ func rateLimitRestoreDelay(err error) time.Duration {
 		return 5 * time.Minute
 	}
 	text := strings.ToLower(err.Error())
+	if upstream != nil {
+		_, text = accountResponseFields(upstream.Body)
+		text = strings.ToLower(text)
+	}
+	if m := quotaResetClock.FindStringSubmatch(text); m != nil {
+		if location == nil {
+			_, _, location = (&UpstreamClient{}).timezoneInfo()
+		}
+		date := now.In(location)
+		if m[1] == "明天" || m[1] == "明日" || m[1] == "tomorrow" {
+			date = date.AddDate(0, 0, 1)
+		}
+		hour, _ := strconv.Atoi(m[2])
+		minute, _ := strconv.Atoi(m[3])
+		if hour < 24 && minute < 60 && (m[4] == "" || hour >= 1 && hour <= 12) {
+			if m[4] != "" {
+				hour %= 12
+				if m[4] == "pm" {
+					hour += 12
+				}
+			}
+			reset := time.Date(date.Year(), date.Month(), date.Day(), hour, minute, 0, 0, location)
+			if reset.After(now) {
+				return reset.Sub(now)
+			}
+		}
+	}
 	hours := 0
 	minutes := 0
-	if m := regexp.MustCompile(`(\d+)\s*hours?`).FindStringSubmatch(text); len(m) > 1 {
+	if m := quotaResetHours.FindStringSubmatch(text); len(m) > 1 {
 		hours, _ = strconv.Atoi(m[1])
 	}
-	if m := regexp.MustCompile(`(\d+)\s*minutes?`).FindStringSubmatch(text); len(m) > 1 {
-		minutes, _ = strconv.Atoi(m[1])
-	}
-	if m := regexp.MustCompile(`(\d+)\s*小时`).FindStringSubmatch(text); len(m) > 1 {
-		hours, _ = strconv.Atoi(m[1])
-	}
-	if m := regexp.MustCompile(`(\d+)\s*分钟`).FindStringSubmatch(text); len(m) > 1 {
+	if m := quotaResetMinutes.FindStringSubmatch(text); len(m) > 1 {
 		minutes, _ = strconv.Atoi(m[1])
 	}
 	if hours > 0 || minutes > 0 {
@@ -246,37 +291,39 @@ func (s *Server) markAccountSuccessFor(account Account, image bool) {
 	if account.AccessToken == "" {
 		return
 	}
-	now := nowISO()
 	_ = s.updateAccountState(account, func(accounts []Account) []Account {
 		for i := range accounts {
-			a := &accounts[i]
-			if !sameAccountSession(*a, account) || a.Status.protected() {
-				continue
-			}
-			advanceAccountWindowStats(a, time.Now())
-			a.Success++
-			a.LastSuccessAt = now
-			a.ConsecutiveFailures = 0
-			a.WindowSuccess++
-			a.LastUsedAt = &now
-			if !image || !a.Status.available() || a.ImportPendingStatus != "" {
-				return accounts
-			}
-			if !a.ImageQuotaUnknown && a.Quota > 0 {
-				a.Quota--
-				if a.Quota == 0 {
-					markImageQuotaExhausted(a, now)
-				}
-			}
-			if a.Status == AccountLimited && account.Status == AccountLimited && ptrString(a.RateLimitedAt) == ptrString(account.RateLimitedAt) &&
-				(a.ImageQuotaUnknown || a.Quota > 0) {
-				a.Status, a.StatusReason = AccountActive, ""
-				a.RestoreAt, a.RateLimitedAt, a.RateLimitResetAt = nil, nil, nil
-			}
-			return accounts
+			applyAccountSuccess(&accounts[i], account, image)
 		}
 		return accounts
 	})
+}
+
+func applyAccountSuccess(a *Account, account Account, image bool) {
+	if !sameAccountSession(*a, account) || a.Status.protected() {
+		return
+	}
+	now := nowISO()
+	advanceAccountWindowStats(a, time.Now())
+	a.Success++
+	a.LastSuccessAt = now
+	a.ConsecutiveFailures = 0
+	a.WindowSuccess++
+	a.LastUsedAt = &now
+	if !image || !a.Status.available() || a.ImportPendingStatus != "" {
+		return
+	}
+	if !a.ImageQuotaUnknown && a.Quota > 0 {
+		a.Quota--
+		if a.Quota == 0 {
+			markImageQuotaExhausted(a, now)
+		}
+	}
+	if a.Status == AccountLimited && account.Status == AccountLimited && ptrString(a.RateLimitedAt) == ptrString(account.RateLimitedAt) &&
+		(a.ImageQuotaUnknown || a.Quota > 0) {
+		a.Status, a.StatusReason = AccountActive, ""
+		a.RestoreAt, a.RateLimitedAt, a.RateLimitResetAt = nil, nil, nil
+	}
 }
 
 func markImageQuotaExhausted(a *Account, now string) {
@@ -308,6 +355,8 @@ func accountFailureReason(err error) string {
 		return "代理连接失败"
 	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &network) && network.Timeout()):
 		return "请求超时"
+	case errors.Is(err, errImageToolNotInvoked):
+		return "未调用生图工具"
 	case isImageTextReplyFailure(err):
 		return "仅返回文本"
 	case errors.Is(err, errNoImageGenerated):
@@ -321,45 +370,73 @@ func accountFailureReason(err error) string {
 }
 
 func (s *Server) markAccountFailureFor(account Account, err error, image bool, model string) {
+	s.markAccountFailureInZone(account, err, image, model, nil)
+}
+
+func (s *Server) markAccountFailureInZone(account Account, err error, image bool, model string, location *time.Location) {
 	if account.AccessToken == "" || err == nil || errors.Is(err, context.Canceled) {
 		return
 	}
-	diagnosticOnly := errors.Is(err, errImageStoragePUT) || isProxyConnectionFailure(err) || isImageDeliveryFailure(err) || isImageTextReplyFailure(err) || errors.Is(err, errNoImageGenerated) || errors.Is(err, context.DeadlineExceeded) || (image && isImagePrepareRejection(err))
+	var timeout *imageTimeoutError
+	diagnosticOnly := errors.Is(err, errImageStoragePUT) || isProxyConnectionFailure(err) || isImageDeliveryFailure(err) || isImageTextReplyFailure(err) || errors.Is(err, errNoImageGenerated) || errors.Is(err, context.DeadlineExceeded) || errors.As(err, &timeout) || (image && isImagePrepareRejection(err))
 	now := nowISO()
 	reason := accountErrorReason(err)
+	var preflight *imagePreflightError
+	isPreflight := image && errors.As(err, &preflight)
 	if !image && isAutoConversationModelNotFound(err, model) {
 		reason = reasonModel
 	}
-	_ = s.updateAccountState(account, func(accounts []Account) []Account {
+	var probeID int64
+	updateErr := s.updateAccountState(account, func(accounts []Account) []Account {
 		for i := range accounts {
 			a := &accounts[i]
 			if !sameAccountSession(*a, account) || a.Status.protected() || a.ImportPendingStatus != account.ImportPendingStatus {
 				continue
+			}
+			if isPreflight && preflight.exhausted != nil {
+				// This was a successful quota check, not a rejected generation.
+				// A newer refresh or concurrent account change takes precedence.
+				if a.Status.available() && a.Status == account.Status && a.StatusReason == account.StatusReason &&
+					a.QuotaCheckedAt == account.QuotaCheckedAt && a.Quota == account.Quota &&
+					a.ImageQuotaUnknown == account.ImageQuotaUnknown && ptrString(a.RateLimitedAt) == ptrString(account.RateLimitedAt) {
+					mergeRefreshedAccount(a, *preflight.exhausted)
+				}
+				return accounts
 			}
 			if diagnosticOnly {
 				a.LastError, a.LastErrorAt = accountFailureReason(err), now
 				return accounts
 			}
 			a.ConsecutiveFailures++
-			changed := applyAccountFailure(a, err, reason, now)
+			changed := applyAccountFailure(a, err, reason, now, location)
 			if changed && ((a.Status == AccountLimited && s.cfg.AutoRemoveRateLimitedAccounts) ||
-				(reason == reasonAuth && s.cfg.AutoRemoveInvalidAccounts)) {
+				(reason == reasonAuth && s.cfg.AutoRemoveInvalidAccounts && !isPreflight)) {
 				return append(accounts[:i], accounts[i+1:]...)
+			}
+			if changed && reason == reasonQuota && a.ImportPendingStatus == "" {
+				probeID = a.ID
 			}
 			return accounts
 		}
 		return accounts
 	})
+	if updateErr != nil {
+		log.Printf("[account-pool] account_id=%d 保存账号状态失败: %v", account.ID, updateErr)
+		return
+	}
+	if probeID > 0 {
+		s.enqueueQuotaProbe(quotaProbe{id: probeID})
+	}
 }
 
 func applyAccountFailureState(account *Account, err error, now string) {
-	applyAccountFailure(account, err, accountErrorReason(err), now)
+	applyAccountFailure(account, err, accountErrorReason(err), now, nil)
 }
 
 // Both call outcomes and management actions use this transition. A temporary
 // limit cannot clear an authorization hold, and only explicit deactivation
 // supersedes a pending identity check.
-func applyAccountFailure(account *Account, err error, reason AccountStatusReason, now string) bool {
+func applyAccountFailure(account *Account, err error, reason AccountStatusReason, now string, location *time.Location) bool {
 	if err == nil || errors.Is(err, context.Canceled) || account.Status.protected() {
 		return false
 	}
@@ -385,7 +462,10 @@ func applyAccountFailure(account *Account, err error, reason AccountStatusReason
 	case reasonDeactivated, reasonAuth, reasonOAuthClient:
 		account.Quota = 0
 	case reasonRate, reasonQuota:
-		reset := statsAt.UTC().Add(rateLimitRestoreDelay(err)).Format(time.RFC3339)
+		if reason == reasonQuota {
+			account.Quota, account.ImageQuotaUnknown = 0, false
+		}
+		reset := statsAt.UTC().Add(rateLimitRestoreDelayAt(err, statsAt, location)).Format(time.RFC3339)
 		account.RestoreAt = &reset
 		account.RateLimitResetAt = &reset
 		account.RateLimitedAt = &now

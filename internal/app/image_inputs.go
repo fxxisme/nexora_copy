@@ -16,7 +16,10 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
+
+	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -139,20 +142,10 @@ func parseJSONImageEditBody(ctx context.Context, body map[string]any) (imageEdit
 	if len(sources) == 0 {
 		return imageEditRequest{}, errors.New("image file or image_url is required")
 	}
-	remaining := maxImageInputs
-	totalBytes := 0
 	var reader imageSourceReader
-	for _, source := range sources {
-		inputs, err := reader.readImageSource(ctx, source, &remaining, &totalBytes)
-		if err != nil {
-			return imageEditRequest{Model: request.Model}, err
-		}
-		request.Inputs = append(request.Inputs, inputs...)
-		if len(request.Inputs) > 0 {
-			if err := validateImageInputSet(request.Inputs); err != nil {
-				return imageEditRequest{}, err
-			}
-		}
+	request.Inputs, err = reader.readImageSources(ctx, sources, maxImageInputs)
+	if err != nil {
+		return imageEditRequest{Model: request.Model}, err
 	}
 	if err := validateImageInputSet(request.Inputs); err != nil {
 		return imageEditRequest{}, err
@@ -259,8 +252,7 @@ func parseMultipartImageEditRequest(r *http.Request) (imageEditRequest, error) {
 }
 
 func (reader *imageSourceReader) readMarkupSource(ctx context.Context, source any) ([]byte, error) {
-	remaining, total := 1, 0
-	images, err := reader.readImageSource(ctx, source, &remaining, &total)
+	images, err := reader.readImageSources(ctx, []any{source}, 1)
 	if err != nil {
 		var urlErr *imageURLInputError
 		if errors.As(err, &urlErr) {
@@ -311,63 +303,104 @@ func parseImageCount(raw any) (int, error) {
 	return count, nil
 }
 
-func (reader *imageSourceReader) readImageSource(ctx context.Context, value any, remaining, totalBytes *int) ([][]byte, error) {
+// Keep association and ordering independent of network completion order.
+func parallelImageWork(ctx context.Context, n, limit int, work func(context.Context, int) error) error {
+	if n == 1 {
+		return work(ctx, 0)
+	}
+	g, groupCtx := errgroup.WithContext(ctx)
+	g.SetLimit(limit)
+	for i := range n {
+		if groupCtx.Err() != nil {
+			break
+		}
+		g.Go(func() error {
+			if err := groupCtx.Err(); err != nil {
+				return err
+			}
+			return work(groupCtx, i)
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
+func (reader *imageSourceReader) readImageSources(ctx context.Context, sources []any, limit int) ([][]byte, error) {
+	var refs []string
+	for _, src := range sources {
+		if err := appendImageSource(&refs, src, limit); err != nil {
+			return nil, err
+		}
+	}
+	inputs := make([][]byte, len(refs))
+	var total atomic.Int64
+	err := parallelImageWork(ctx, len(refs), 3, func(ctx context.Context, i int) error {
+		text := refs[i]
+		var data []byte
+		var err error
+		prefix := strings.ToLower(text[:min(len(text), 8)])
+		if strings.HasPrefix(prefix, "http://") || prefix == "https://" {
+			data, err = reader.fetchPublicImageURL(ctx, text, &total)
+			if errors.Is(err, errImageSetTooLarge) {
+				return err
+			}
+			if err != nil {
+				return &imageURLInputError{index: i + 1, err: err}
+			}
+		} else {
+			data, err = decodeImageData(text)
+			if err != nil {
+				return err
+			}
+			if total.Add(int64(len(data))) > maxImageInputBytes {
+				return errImageSetTooLarge
+			}
+		}
+		inputs[i] = data
+		return nil
+	})
+	return inputs, err
+}
+
+func appendImageSource(out *[]string, value any, limit int) error {
 	if text, ok := value.(string); ok {
 		text = strings.TrimSpace(text)
 		if text == "" {
-			return nil, nil
+			return nil
 		}
-		if *remaining == 0 {
-			return nil, fmt.Errorf("at most %d image inputs are supported", maxImageInputs)
+		if len(*out) >= limit {
+			return fmt.Errorf("at most %d image inputs are supported", limit)
 		}
-		*remaining--
-		if strings.HasPrefix(strings.ToLower(text), "http://") || strings.HasPrefix(strings.ToLower(text), "https://") {
-			data, err := reader.fetchPublicImageURL(ctx, text)
-			if err != nil {
-				return nil, &imageURLInputError{index: maxImageInputs - *remaining, err: err}
-			}
-			if err := addImageInputBytes(data, totalBytes); err != nil {
-				return nil, err
-			}
-			return [][]byte{data}, nil
-		}
-		data, err := decodeImageData(text)
-		if err != nil {
-			return nil, err
-		}
-		if err := addImageInputBytes(data, totalBytes); err != nil {
-			return nil, err
-		}
-		return [][]byte{data}, nil
+		*out = append(*out, text)
+		return nil
 	}
 	if list, ok := value.([]any); ok {
-		if len(list) > *remaining {
-			return nil, fmt.Errorf("at most %d image inputs are supported", maxImageInputs)
+		if len(list) > limit-len(*out) {
+			return fmt.Errorf("at most %d image inputs are supported", limit)
 		}
-		out := make([][]byte, 0, len(list))
 		for _, item := range list {
-			inputs, err := reader.readImageSource(ctx, item, remaining, totalBytes)
-			if err != nil {
-				return nil, err
+			if err := appendImageSource(out, item, limit); err != nil {
+				return err
 			}
-			out = append(out, inputs...)
 		}
-		return out, nil
+		return nil
 	}
 	object, ok := value.(map[string]any)
 	if !ok {
-		return nil, errors.New("invalid image reference")
+		return errors.New("invalid image reference")
 	}
 	if strings.TrimSpace(strAny(object["file_id"], "")) != "" {
-		return nil, errors.New("file_id image references are not supported; use image_url instead")
+		return errors.New("file_id image references are not supported; use image_url instead")
 	}
 	inline := firstNonEmpty(strings.TrimSpace(strAny(object["b64_json"], "")), strings.TrimSpace(strAny(object["base64"], "")))
 	if inline != "" {
 		mediaType := firstNonEmpty(strings.TrimSpace(strAny(object["mime_type"], "")), strings.TrimSpace(strAny(object["mimeType"], "")))
 		if mediaType != "" && !strings.HasPrefix(strings.ToLower(mediaType), "image/") {
-			return nil, errors.New("image_url must point to an image")
+			return errors.New("image_url must point to an image")
 		}
-		return reader.readImageSource(ctx, inline, remaining, totalBytes)
+		return appendImageSource(out, inline, limit)
 	}
 	imageURL := object["image_url"]
 	if imageURL == nil {
@@ -377,23 +410,9 @@ func (reader *imageSourceReader) readImageSource(ctx context.Context, value any,
 		imageURL = nested["url"]
 	}
 	if imageURL == nil {
-		return nil, errors.New("image reference must include image_url")
+		return errors.New("image reference must include image_url")
 	}
-	return reader.readImageSource(ctx, imageURL, remaining, totalBytes)
-}
-
-func addImageInputBytes(data []byte, totalBytes *int) error {
-	if len(data) == 0 {
-		return errors.New("image file is empty")
-	}
-	if len(data) > maxImageReferenceBytes {
-		return errors.New("image input exceeds 50MB limit")
-	}
-	*totalBytes += len(data)
-	if *totalBytes > maxImageInputBytes {
-		return errors.New("combined image inputs exceed 100MB limit")
-	}
-	return nil
+	return appendImageSource(out, imageURL, limit)
 }
 
 func decodeImageData(raw string) ([]byte, error) {
@@ -527,7 +546,23 @@ var publicImageClient = &http.Client{
 	},
 }
 
-func (reader *imageSourceReader) fetchPublicImageURL(ctx context.Context, raw string) ([]byte, error) {
+var errImageSetTooLarge = errors.New("combined image inputs exceed 100MB limit")
+
+// Charge concurrent reads as the bytes arrive, before retaining full images.
+type imageBudgetReader struct {
+	io.Reader
+	total *atomic.Int64
+}
+
+func (r imageBudgetReader) Read(buf []byte) (int, error) {
+	n, err := r.Reader.Read(buf)
+	if r.total.Add(int64(n)) > maxImageInputBytes {
+		return n, errImageSetTooLarge
+	}
+	return n, err
+}
+
+func (reader *imageSourceReader) fetchPublicImageURL(ctx context.Context, raw string, total *atomic.Int64) ([]byte, error) {
 	select {
 	case imageFetchSlots <- struct{}{}:
 		defer func() { <-imageFetchSlots }()
@@ -574,11 +609,13 @@ func (reader *imageSourceReader) fetchPublicImageURL(ctx context.Context, raw st
 			response.Body.Close()
 			return nil, errors.New("image URL exceeds 50MB limit")
 		}
-		data, err := readLimitedImage(response.Body)
+		data, err := readLimitedImage(imageBudgetReader{response.Body, total})
 		contentType := strings.ToLower(strings.TrimSpace(strings.Split(response.Header.Get("Content-Type"), ";")[0]))
 		response.Body.Close()
 		if err != nil {
 			switch {
+			case errors.Is(err, errImageSetTooLarge):
+				return nil, errImageSetTooLarge
 			case errors.Is(err, errImageFileTooLarge):
 				return nil, err
 			case errors.Is(err, errEmptyImageFile):

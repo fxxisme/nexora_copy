@@ -1,9 +1,10 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { Activity, AlertCircle, CheckCircle2, Coins, Layers, LoaderCircle, Users } from "lucide-react";
+import { Activity, AlertCircle, CheckCircle2, Coins, Layers, ListOrdered, LoaderCircle, Gauge, Users } from "lucide-react";
 
-import { fetchAccountHealth, fetchDashboard, type AccountHealthStats, type DashboardRange, type DashboardResponse } from "@/lib/api";
+import { fetchDashboard, type DashboardRange, type DashboardResponse } from "@/lib/api";
+import { useAccountHealth, queueBreakdown, quotaDisplay } from "@/lib/use-account-health";
 import { useAuthGuard } from "@/lib/use-auth-guard";
 
 const ranges: DashboardRange[] = ["24h", "7d", "30d"];
@@ -119,40 +120,19 @@ function CallsChart({ data }: { data: DashboardResponse }) {
 }
 
 function PoolHealth({ accounts }: { accounts?: DashboardResponse["accounts"] }) {
-  const [stats, setStats] = useState<AccountHealthStats>();
-  const [failed, setFailed] = useState(false);
-  useEffect(() => {
-    let stopped = false;
-    let busy = false;
-    const update = async () => {
-      if (document.hidden || busy) return;
-      busy = true;
-      try {
-        const data = await fetchAccountHealth();
-        if (!stopped) { setStats(data); setFailed(false); }
-      } catch {
-        if (!stopped) { setStats(undefined); setFailed(true); }
-      } finally {
-        busy = false;
-      }
-    };
-    void update();
-    const timer = window.setInterval(update, 15000);
-    document.addEventListener("visibilitychange", update);
-    return () => {
-      stopped = true;
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", update);
-    };
-  }, []);
+  const { stats, failed } = useAccountHealth();
   const total = stats?.total ?? accounts?.total;
-  const uncounted = stats?.uncounted_quota ?? accounts?.unknown_quota;
+  const unknown = stats?.unknown ?? accounts?.unknown_quota ?? 0;
+  const unlimited = stats?.unlimited ?? accounts?.unlimited ?? 0;
+  const active = stats?.active ?? accounts?.statuses.active;
   const remaining = stats?.remaining_quota ?? accounts?.remaining_quota;
   const metrics = [
     ["可用账号 / 总数", stats ? `${stats.available.toLocaleString()} / ${total?.toLocaleString() ?? "—"}` : "—", "符合普通生图条件且仍有空闲槽位的账号 / 全部账号", Users, "bg-sky-100 text-sky-700"],
-    [uncounted ? "已知剩余额度" : "剩余图片额度", uncounted && uncounted === total ? "—" : remaining, "全池已知图片额度，不含额度未知及不限额账号", Coins, "bg-cyan-100 text-cyan-700"],
+    [unknown && !unlimited ? "已知剩余额度" : "剩余图片额度", quotaDisplay(remaining, active, unknown, unlimited), `只统计正常账号，其中 ${unknown} 个额度未知，${unlimited} 个不限额`, Coins, "bg-cyan-100 text-cyan-700"],
     ["使用中账号", stats?.in_use, "正在占用生图槽位的账号", Activity, "bg-indigo-100 text-indigo-700"],
-    ["空闲并发槽位", stats?.free_slots, "普通生图当前可用的并发数", Layers, "bg-teal-100 text-teal-700"],
+    ["实时排队数", stats?.queued, queueBreakdown(stats), ListOrdered, "bg-amber-100 text-amber-700"],
+    ["已占用并发数", stats?.used_slots, "当前有效账号租约数，含等待代理出口的任务", Gauge, "bg-violet-100 text-violet-700"],
+    ["可用并发数", stats?.free_slots, "普通生图当前可用的并发数", Layers, "bg-teal-100 text-teal-700"],
     ["今日生图成功率", stats?.completed ? `${(stats.success * 100 / stats.completed).toFixed(1)}%` : "—",
       `今日生图和编辑请求：${stats?.success ?? 0} / ${stats?.completed ?? 0}，部分成功计为成功`, CheckCircle2, "bg-emerald-100 text-emerald-700"],
     ["刷新失败", stats?.refresh_failed, "最近一次刷新失败的账号", AlertCircle, "bg-rose-100 text-rose-700"],
@@ -160,7 +140,7 @@ function PoolHealth({ accounts }: { accounts?: DashboardResponse["accounts"] }) 
   return (
     <section aria-label="号池实时状态">
       {failed && <p role="status" className="mb-2 text-xs text-amber-600">统计暂不可用</p>}
-      <dl className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
+      <dl className="grid grid-cols-2 gap-3 md:grid-cols-4 2xl:grid-cols-8">
         {metrics.map(([label, value, title, Icon, tone]) => (
           <div key={label} title={title} className="min-h-[110px] min-w-0 rounded-md border border-border bg-card p-3 sm:p-4">
             <dt className="flex min-h-9 items-start justify-between gap-1 text-xs text-muted-foreground">

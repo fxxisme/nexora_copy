@@ -56,6 +56,7 @@ func (c *curlImpersonateClient) Do(req *http.Request) (*http.Response, error) {
 		"--silent",
 		"--show-error",
 		"--no-progress-meter",
+		"--max-time", strconv.Itoa(upstreamRequestSeconds),
 		"--compressed",
 		"--http2",
 		"--suppress-connect-headers",

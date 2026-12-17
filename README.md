@@ -54,8 +54,8 @@ Nexora 的目标是把 ChatGPT 网页端能力封装成可自托管的 API 服�
 - ChatGPT 网页端图片编辑。
 - 普通 1K 图片生成路线。
 - Codex 高清图片生成路线，支持 2K 和 4K 规格。
-- ChatGPT Web 图生图：服务端下载 `image_url` 或读取上传的参考图，先上传文件，再用 `sediment://<file_id>` 在对话中引用。静态 JPEG、PNG 会尝试以质量 85 转为 WebP，保持原始分辨率，仅在文件变小时使用。此质量值与生图请求的 `quality` 参数无关。
-- 参考图转码使用内置的纯 Go 编码器 `github.com/kolesa-team/go-webp/v2`，独立部署和 Docker 均无需安装 `cwebp` 或 `libwebp`。每进程最多同时转码 2 张，单张排队和转码共用 10 秒超时。超过 1600 万像素、任一边超过 16383 像素、带 EXIF 或 ICC 配置、动画图、已有 WebP 以及转码失败的图片均按原图上传。跟踪日志中可搜索 `reference webp` 查看压缩结果。普通聊天和 Codex 生图不执行此转码。
+- ChatGPT Web 图生图会下载 `image_url` 或读取上传的参考图。每次编辑最多并行下载 3 张，Web 路径最多并行处理 2 张参考图的转码和上传，按输入顺序用 `file-service://<file_id>` 在对话中引用。开启压缩时，静态 JPEG、PNG 会尝试以质量 85 转为 WebP，保持原始分辨率，仅在文件变小时使用。此质量值与生图请求的 `quality` 参数无关。
+- 参考图转码使用内置的纯 Go 编码器 `github.com/kolesa-team/go-webp/v2`，独立部署和 Docker 均无需安装 `cwebp` 或 `libwebp`。每进程最多同时转码 2 张，编码器内部可并行计算。字节完全相同且同时处理的参考图共用一次转码，完成即移除，每次上传独立进行。单张排队、等待复用和转码共用 10 秒超时。超过 1600 万像素、任一边超过 16383 像素、带 EXIF 或 ICC 配置、动画图、已有 WebP 以及转码失败的图片均按原图上传。跟踪日志中可搜索 `reference webp` 查看压缩结果。普通聊天和 Codex 生图不执行此转码。
 - 对话触发图片工具后解析并下载最终图片。
 - Sentinel proof token、Turnstile token、SO token、Conduit token 和 trace id 请求头处理。
 - 账号指纹复用，包括 `user-agent`、`oai-device-id`、`oai-session-id`、`sec-ch-ua` 等字段。
@@ -498,7 +498,9 @@ release/nexora-v1.3.3-linux-amd64.tar.gz
   "base_url": "",
   "refresh_account_interval_minute": 5,
   "image_retention_days": 15,
-  "image_poll_timeout_secs": 120,
+  "image_account_retries": 2,
+  "image_upload_timeout_secs": 300,
+  "image_poll_timeout_secs": 300,
   "image_poll_interval_secs": 4,
   "image_poll_initial_wait_secs": 0,
   "image_account_concurrency": 3,
@@ -512,15 +514,15 @@ release/nexora-v1.3.3-linux-amd64.tar.gz
 
 ### 账号额度自动刷新
 
-`refresh_account_interval_minute` 控制后台扫描间隔，默认 5 分钟。可在设置页修改，保存后动态调整下一次扫描，无需重启。启动服务时会立即检查一次，后续每轮处理完成后等待配置的间隔再扫描。
+`refresh_account_interval_minute` 控制后台扫描间隔，默认 5 分钟。启动时立即扫描，每批最多读取 100 个账号。间隔从本轮开始时计算，若本轮用时超过间隔，结束后立即开始下一轮。设置页修改间隔后动态生效。
 
 | 账号情况 | 检查时机 |
 | --- | --- |
-| 限流，或正常但本地已知额度为 0 | 每轮扫描 |
-| 正常且到达上游返回的额度重置时间 | 下一轮扫描 |
-| 其他正常账号，包括额度未知的账号 | 距上次成功检查满 24 小时后的下一轮扫描 |
-| 尚无 `quota_checked_at` 的旧账号 | 升级启动后的首次扫描 |
-| 异常、封号、禁用或没有 access token | 不参与额度自动刷新 |
+| 正常，包括额度未知或刚刷新过的账号 | 每轮检查全部 |
+| 限流 | 到达重置时间后检查，缺少重置时间时每轮检查。上游拒绝后待核对的图片额度优先检查，失败后退避重试 |
+| 异常、封号、禁用、待核验导入或没有 access token | 不参与额度自动刷新 |
+
+有 RT 的正常和限流账号还会独立检查令牌。距上次成功换发满 72 小时，或 AT 距到期不足 24 小时（含）时，在巡检中换发一次。AT 到期时间优先读取 JWT `exp`，其次读取 `expires_at`，支持秒、毫秒时间戳及 RFC3339。若能从 `iat` 或上次成功换发时间确定 AT 总有效期不超过 24 小时，改在最后 20% 的有效期内刷新，提前量至少 5 分钟且不超过总有效期的一半。普通额度检查不会推迟 RT 保活。
 
 额度以真实上游响应为准，不在零点直接补满。后台刷新最多并发 8 个账号，与手动刷新共用并发限制。手动和后台刷新只查询账号信息、额度，并在需要时使用 `refresh_token` 续期；不会在令牌失效后自动使用密码、2FA 或邮箱验证码重新登录。普通网络错误或临时续期故障保留当前额度，后续扫描重试；确认令牌失效且无法续期时记录异常，需在注册页手动执行账号修复。刷新期间账号已被使用、状态变更或凭据更新时，会放弃过时的结果。
 
@@ -530,7 +532,9 @@ release/nexora-v1.3.3-linux-amd64.tar.gz
 
 号池卡片、列表的成功/失败次数，以及健康状态条，统一使用当前额度窗口内的调用统计。窗口边界采用上游额度重置时间，新窗口重新计数；临时限流产生的本地恢复时间不替代已记录的窗口边界。API 的 `window_success`、`window_fail` 是窗口统计，`window_started_at`、`window_reset_at` 标记统计范围；原 `success`、`fail` 保留历史累计语义。旧账号从升级后首次统计开始计数，历史累计次数不会直接计入当前窗口；没有上游重置时间时保留本轮统计，取得窗口边界后再按实际时间切换。
 
-账号额度刷新与 Python `chatgpt2api` 一样，读取 `/backend-api/conversation/init` 的 `limits_progress`，使用 `image_gen.remaining` 更新剩余次数，使用 `reset_after` 更新重置时间；顶部剩余额度根据刷新后的正常账号重新汇总。卡片按剩余比例显示，例如 `100% · 5/5`。上游未返回单个账号的总额度，分母 `image_quota_baseline` 是同一重置窗口内读取到的最高剩余次数，悬停说明此参考口径；首次检查或重置窗口变化时重新建立基准，额度未知时清除基准，刷新失败时保留原值。旧账号尚未建立基准时暂用当前剩余次数，不再使用历史字段 `initial_quota` 或按套餐固定的 25/50。该百分比不代表上游实际已用比例，重置时间也不代表确认恢复到历史最高额度。
+定时任务按需核对图片额度，常规检查只请求一次额度接口。手动刷新和导入核验还会检查用户资料与套餐。账号修复恢复正常后，如果尚未更新额度，会在报告完成前核对一次余额，临时失败时由后续巡检补查。单次生图出现多张候选时，按一张结算后异步核对上游余额。
+
+额度刷新读取 `/backend-api/conversation/init` 的 `limits_progress`，使用 `image_gen.remaining` 更新剩余次数，使用 `reset_after` 更新重置时间。顶部剩余额度根据刷新后的正常账号重新汇总。卡片按剩余比例显示，例如 `100% · 5/5`。上游未返回单个账号的总额度，分母 `image_quota_baseline` 是同一重置窗口内读取到的最高剩余次数，悬停说明此参考口径。首次检查或重置窗口变化时重新建立基准，额度未知时清除基准，刷新失败时保留原值。旧账号尚未建立基准时暂用当前剩余次数，不再使用历史字段 `initial_quota` 或按套餐固定的 25/50。该百分比不代表上游实际已用比例，重置时间也不代表确认恢复到历史最高额度。
 
 升级时需重建并重启后端，使新逻辑生效；首次扫描会为旧账号补充额度检查时间，不需要手工修改数据库。已有配置值会继续保留，例如原来设为 `60`，仍按 60 分钟扫描；要使用更短间隔，请改为 `5`。
 
@@ -571,15 +575,20 @@ curl 使用 SOCKS5 代理时自动按 `socks5h://` 连接，由代理解析目�
 
 后台图片任务按进程限制并发，默认同时执行 8 个、最多再排队 256 个，分别通过 `CHATGPT2API_IMAGE_TASK_MAX_RUNNING` 和 `CHATGPT2API_IMAGE_TASK_MAX_QUEUED` 调整。队列满时新任务返回 HTTP 503 和 `Retry-After: 3`，不扣额度；同一用户重复提交 `client_task_id` 仍返回已有任务。实际生图还受 `image_account_concurrency` 和代理并发限制。取消、失败、部分成功和服务重启按已保存的扣费记录结算，取消后迟到的结果不会重复结算。
 
-账号的身份、凭据、状态、额度、窗口计数和生图并发槽使用结构化数据库列；令牌刷新保留稳定账号 ID，单账号更新只修改对应行。生图槽通过数据库租约跨连接协调，释放幂等，异常中断后按请求超时自动回收，不会因另一个实例启动而清空正在使用的槽。Web 生图尺寸通过用户消息中的 `image_generation_settings.aspect_ratio` 传递，像素尺寸匹配最接近的 `1:1`、`4:3`、`3:4`、`16:9` 或 `9:16`；实际像素由上游决定。
+账号的身份、凭据、状态、额度、窗口计数和生图并发槽使用结构化数据库列；令牌刷新保留稳定账号 ID，单账号更新只修改对应行。生图从有空位的账号中优先选择已确认有余额的账号，额度未知的账号作为候补。生图槽通过数据库租约跨连接协调，成功扣额和释放并发槽在同一事务提交，同一租约只结算一次。运行期间每分钟续租，异常中断后租约最多保留 3 分钟，不会因另一个实例启动而清空正在使用的槽。Web 生图尺寸通过用户消息中的 `image_generation_settings.aspect_ratio` 传递，像素尺寸匹配最接近的 `1:1`、`4:3`、`3:4`、`16:9` 或 `9:16`；实际像素由上游决定。
 
 迁移步骤和并发、结算规则见 [账号与后台图片任务存储](docs/account-image-storage.md)。
 
 图片相关超时说明：
 
-- `image_poll_timeout_secs`：图片 SSE 等待和最终图片记录轮询的总超时，设置为 `600` 即最多等待 10 分钟。
-- `image_poll_interval_secs`：查询最终图片记录的间隔。
-- `image_poll_initial_wait_secs`：SSE 结束后首次查询前的等待时间，网络慢或容易 429 时可设为 `5` 到 `10`。
+- 账号和代理出口分别按先进先出排队。生图请求没有独立排队时限或统一总时限，客户端断开或取消任务会停止等待。无符合条件的账号时直接返回错误。
+- `image_account_retries` 控制每张图片遇到可重试错误后最多更换多少次账号，默认 `2`，即含首次在内最多尝试 3 个不同账号。设置为 `0` 关闭换号。
+- 生图前并行核对身份、额度和套餐。身份和额度共用 10 秒预检时限，预检超时可在换号预算内重试。套餐查询最多等待 3 秒，临时不可用时由前两项决定能否继续。Web 生图同时加载公开首页，并按设置在本机转换参考图。身份、额度通过且首页就绪后，即可并行校验会话和申请上传地址。预检放行后才发送图片；会话校验和全部上传确认都成功才提交生图。日志管理的「Web 准备耗时」已扣除这些步骤之间的重叠。
+- `image_upload_timeout_secs` 控制每张参考图的上传总时限，默认 `300` 秒，涵盖申请地址、上传、重试等待和确认，等待套餐放行不占用该时限。文件 PUT 最多尝试 3 次，连续无进展的阈值依次为 5、10、20 秒。传输持续推进时不会因超过该阈值而重传。日志管理可查看 DNS、TCP、TLS、连接复用、文件发送、等待响应头及停滞次数。
+- Web SSE 单次 HTTP 请求限时 300 秒。`image_poll_timeout_secs` 单独控制流结束后查询成图的时间，默认 `300` 秒，包含首次等待。
+- `image_poll_interval_secs`：流结束后，首次查询未拿到可用图片时，继续查询原会话的间隔，默认 `4` 秒。
+- Web 生图收到会话 ID 和有效的结构化成图指针后，立即并行解析地址、下载并校验第一张候选图。SSE 期间不查询会话。正常收到 `[DONE]` 后核对会话、最终图片和工具状态，匹配时复用已完成或仍在进行的下载。日志管理展示与 SSE 重叠的时间和流结束后的等待时间。
+- `image_poll_initial_wait_secs`：首次查询原会话前的等待时间，默认 `0` 秒（立即查询）。缺少有效 ID、流中断需要核实结果，或地址仍未就绪时，才按此设置等待。流结束后的地址解析和轮询共用 `image_poll_timeout_secs`，回退不重置计时。
 
 ### 环境变量
 
@@ -783,13 +792,16 @@ DNS 失败时调用日志另有 `dns_reason`、`dns_attempts`、`dns_duration_ms
 | 400 | `invalid_request_error` | `content_policy_violation` | 内容拒绝或只返回普通文字；上游仅返回对话文字时统一提示“非常抱歉，生成的图片可能违反了关于与第三方内容相似性的防护限制。如果你认为此判断有误，请重试或修改提示语。” |
 | 422 | `invalid_request_error` | `upstream_prepare_rejected` | 上游会话准备请求返回 400/422；提示减少参考图或稍后重试，不换号重试 |
 | 429 | `insufficient_quota` | `insufficient_quota` | 号池没有可用图片额度，或换号后仍然额度不足；提示 `no available image quota` |
+| 502 | `server_error` | `image_tool_not_invoked` | 上游明确未调用生图工具，补试一次后仍为空结果或只返回生图参数。提示“上游未调用生图工具，请稍后重试” |
 | 502 | `server_error` | `upstream_error` | 其他上游错误及超时；默认保留原始错误，包含上游接口路径或响应正文时统一提示 `The image generation request failed. Please try again later.` |
 
-`error.param` 默认为 `null`。生图超时返回 502 `upstream_error`，消息统一为“上游图像结果获取超时，请稍后重试”；`context deadline exceeded`、网络超时等底层错误仅保留在日志中。其他错误消息中包含 `backend-api/`、`status=`、`body=`、`chatgpt.com` 或 `upstreamhttperror` 时采用通用英文提示；422 始终提示 `The upstream rejected the conversation preparation request. Try again with fewer reference images, or retry later.`。
+`error.param` 默认为 `null`。生图超时返回 HTTP 502，`error.code` 标明超时阶段，例如 `image_generation_timeout`、`image_poll_timeout`，阶段未知时为 `upstream_error`。顶层 `message` 和 `error.message` 均为“网关超时，请稍后重试”；`context deadline exceeded`、网络超时等底层错误仅保留在日志中。其他错误消息中包含 `backend-api/`、`status=`、`body=`、`chatgpt.com` 或 `upstreamhttperror` 时采用通用英文提示；422 始终提示 `The upstream rejected the conversation preparation request. Try again with fewer reference images, or retry later.`。
 
 流式 `image.generation.message` 事件携带同样的 `error` 对象，并保留原有顶层 `message`；流已开始后通过事件传递错误，HTTP 状态不再变更。文生图入口参数校验、本地敏感词检查、鉴权和本系统用户额度不足仍使用 `detail.error`（分别为 400、400、401、402）；单个上游账号额度不足仍先尝试其他账号。
 
 只有对话文字、没有图片的失败不向用户返回上游对话正文；调用失败日志的 `upstream_message` 字段保留原文供排查。此类失败不换号重试、不影响账号状态，并退还失败张数对应的本系统预扣额度。
+
+Web 文生图和图生图会在每张图的请求中明确要求调用生图工具并直接返回一张成图。内部指令不写入 `revised_prompt`，也不计入本地用量估算。当 SSE 正常结束、明确未调用工具且没有生图任务迹象时，后端跳过结果轮询。仅在回复为空或只含生图参数 JSON 时，使用同一账号和已上传的参考图补试一次。普通对话、内容拒绝和额度提示不触发这次补试。日志的 `image_timing.no_tool_turns` 记录未调用工具的次数，`no_tool_retries` 记录补试次数。
 
 图片模型支持 `gpt-image-2.6-sunburst` 和 `gpt-image-2.6-flare`。走 ChatGPT Web 时，`gpt-image-2` 和各版本模型名均原样发送。指定版本模型时，`2k` / `4k` 作为提示词中的尺寸要求发送，不会切换到 Codex，实际尺寸由上游决定；`gpt-image-2` 的高分辨率请求仍使用原有 Codex 路径。
 

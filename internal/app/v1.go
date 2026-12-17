@@ -40,6 +40,7 @@ func (s *Server) imageResult(w http.ResponseWriter, r *http.Request, id *Identit
 		action = "图生图"
 		endpoint = "/v1/images/edits"
 	}
+	r = timedImageRequest(r)
 	callID := s.logCallStart(r.Context(), id, endpoint, model, action, prompt)
 	defer s.finishPendingCall(callID)
 	if n < 1 {
@@ -60,8 +61,7 @@ func (s *Server) imageResult(w http.ResponseWriter, r *http.Request, id *Identit
 		return
 	}
 	refs := inputs
-	ctx, cancel := context.WithTimeout(r.Context(), s.imageRequestTimeout())
-	defer cancel()
+	ctx := r.Context()
 	prompt = appendImageQualityPrompt(prompt, quality)
 	items, err := s.generateImagesWithPool(ctx, prompt, model, size, resolution, refs, n)
 	if err != nil {
@@ -229,8 +229,10 @@ func (s *Server) handleV1ImagesEdits(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	started := time.Now()
+	r = timedImageRequest(r)
+	finishInput := imageStage(r.Context(), "input_ms")
 	parsed, err := parseImageEditRequest(r)
+	finishInput()
 	if err != nil {
 		detail := imageEditInputErrorDetails(err)
 		var inputErr *imageURLInputError
@@ -238,8 +240,9 @@ func (s *Server) handleV1ImagesEdits(w http.ResponseWriter, r *http.Request) {
 			// Reference fetching precedes imageResult and its normal call log.
 			callID := randID(8)
 			fields := callLogDetail(r.Context(), id, callID, "/v1/images/edits", parsed.Model, "图生图")
-			fields["status"], fields["duration_ms"] = "failed", time.Since(started).Milliseconds()
+			fields["status"] = "failed"
 			fields["error"], fields["error_code"] = inputErr.Error(), detail.Code
+			fields["duration_ms"] = imageTimingFrom(r.Context()).write(fields)
 			var fetchErr *imageURLFetchError
 			if errors.As(inputErr, &fetchErr) && fetchErr.dns != nil {
 				fields["dns_reason"] = fetchErr.dns.reason
@@ -395,6 +398,7 @@ func (s *Server) handleV1ChatImageCompletion(w http.ResponseWriter, r *http.Requ
 		writeErr(w, 400, "prompt is required")
 		return
 	}
+	r = timedImageRequest(r)
 	callID := s.logCallStart(r.Context(), id, endpoint, model, action, prompt)
 	defer s.finishPendingCall(callID)
 	if err := s.checkContent(prompt); err != nil {
@@ -418,8 +422,7 @@ func (s *Server) handleV1ChatImageCompletion(w http.ResponseWriter, r *http.Requ
 	size := strAny(b["size"], "")
 	resolution := strAny(b["resolution"], "")
 	quality := strAny(b["quality"], "")
-	ctx, cancel := context.WithTimeout(r.Context(), s.imageRequestTimeout())
-	defer cancel()
+	ctx := r.Context()
 	refs := extractChatImages(b)
 	prompt = appendImageQualityPrompt(prompt, quality)
 	items, err := s.generateImagesWithPool(ctx, prompt, model, size, resolution, refs, n)
@@ -480,6 +483,9 @@ func (s *Server) handleV1Responses(w http.ResponseWriter, r *http.Request) {
 	}
 	model := strAny(b["model"], "auto")
 	requestText := extractPrompt(b)
+	if hasResponseImageGenerationTool(b) {
+		r = timedImageRequest(r)
+	}
 	callID := s.logCallStart(r.Context(), id, "/v1/responses", model, "Responses", requestText)
 	defer s.finishPendingCall(callID)
 	if hasResponseImageGenerationTool(b) {
@@ -620,8 +626,7 @@ func (s *Server) handleV1ResponseImage(w http.ResponseWriter, r *http.Request, i
 	if len(refs) == 0 {
 		size = "1:1"
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), s.imageRequestTimeout())
-	defer cancel()
+	ctx := r.Context()
 	items, err := s.generateImageWithPool(ctx, prompt, model, size, "", refs)
 	if err != nil {
 		s.refundImage(id, 1)
@@ -844,6 +849,7 @@ func (s *Server) imageResultStream(w http.ResponseWriter, r *http.Request, id *I
 	if n > 4 {
 		n = 4
 	}
+	r = timedImageRequest(r)
 	callID := s.logCallStart(r.Context(), id, "/v1/images/generations", model, "文生图", prompt)
 	defer s.finishPendingCall(callID)
 	if err := s.checkContent(prompt); err != nil {
@@ -857,8 +863,7 @@ func (s *Server) imageResultStream(w http.ResponseWriter, r *http.Request, id *I
 		return
 	}
 	prompt = appendImageQualityPrompt(prompt, quality)
-	ctx, cancel := context.WithTimeout(r.Context(), s.imageRequestTimeout())
-	defer cancel()
+	ctx := r.Context()
 	refs := inputs
 	w.Header().Set("Content-Type", "text/event-stream")
 	created := time.Now().Unix()

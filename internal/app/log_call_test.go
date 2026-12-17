@@ -4,10 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http/httptest"
 	"path/filepath"
 	"sync"
 	"testing"
-	"time"
 )
 
 func TestConcurrentCallCompletionAndDeletion(t *testing.T) {
@@ -36,7 +36,7 @@ func TestCallLogUpdatesSingleRow(t *testing.T) {
 	root := t.TempDir()
 	store := NewStore(filepath.Join(root, "data"))
 	defer store.Close()
-	s := &Server{logSvc: newLogService(filepath.Join(root, "data")), callStarts: map[string]time.Time{}}
+	s := &Server{logSvc: newLogService(filepath.Join(root, "data")), callStarts: map[string]callStart{}}
 	s.logSvc.store = store
 	callID := s.logCallStart(context.Background(), nil, "/v1/images/edits", "image", "图生图", "original prompt")
 	s.logCallSuccess(callID, "/v1/images/edits", "image", "图生图", map[string]any{"image_count": 1})
@@ -99,5 +99,26 @@ func TestMergeLegacyCallLogs(t *testing.T) {
 	detail := items[0]["detail"].(map[string]any)
 	if detail["status"] != "success" || detail["request_text"] != "prompt" || detail["duration_ms"] != float64(1234) {
 		t.Fatalf("legacy detail = %+v", detail)
+	}
+}
+
+func TestImageTimingSavedForFailedCall(t *testing.T) {
+	store := NewStore(t.TempDir())
+	defer store.Close()
+	s := &Server{logSvc: &logService{store: store}}
+	ctx := timedImageRequest(httptest.NewRequest("POST", "/v1/images/edits", nil)).Context()
+	imageTimingFrom(ctx).add("input_ms", 12)
+	id := s.logCallStart(ctx, nil, "/v1/images/edits", "image", "图生图", "")
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() { imageTimingFrom(ctx).add("upload_ms", 10) })
+	}
+	wg.Wait()
+	s.logCallFailure(id, "/v1/images/edits", "image", "图生图", errors.New("timeout"), nil)
+	s.finishPendingCall(id)
+	rows := s.logSvc.list("call", "", "", 10)
+	timing := rows[0]["detail"].(map[string]any)["image_timing"].(map[string]any)
+	if timing["input_ms"] != float64(12) || timing["upload_ms"] != float64(40) || len(s.callStarts) != 0 {
+		t.Fatalf("timing=%v pending=%d", timing, len(s.callStarts))
 	}
 }

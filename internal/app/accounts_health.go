@@ -9,11 +9,18 @@ import (
 
 type accountHealthStats struct {
 	Total         int `json:"total"`
+	Active        int `json:"active"`
+	Unlimited     int `json:"unlimited"`
 	Remaining     int `json:"remaining_quota"`
 	Uncounted     int `json:"uncounted_quota"`
 	Available     int `json:"available"`
 	InUse         int `json:"in_use"`
 	FreeSlots     int `json:"free_slots"`
+	UsedSlots     int `json:"used_slots"`
+	Queued        int `json:"queued"`
+	AccountQueued int `json:"account_queued"`
+	ProxyQueued   int `json:"proxy_queued"`
+	TaskQueued    int `json:"task_queued"`
 	Unknown       int `json:"unknown"`
 	RefreshFailed int `json:"refresh_failed"`
 	Success       int `json:"success"`
@@ -65,12 +72,19 @@ func (s *Server) handleAccountHealth(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 405, "method not allowed")
 		return
 	}
-	stats, err := s.store.accountHealth(r.Context(), imageAccountConcurrency(s.cfg.ImageAccountConcurrency), time.Now())
+	stats, err := s.store.accountHealth(r.Context(), s.imageConcurrency(), time.Now())
 	if err != nil {
 		writeErr(w, 500, "号池统计暂不可用")
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
+	stats.AccountQueued = s.store.imageQueue.count()
+	stats.ProxyQueued = s.imageEgressQueue.count()
+	runner := s.taskRunner()
+	runner.mu.Lock()
+	stats.TaskQueued = len(runner.queue)
+	runner.mu.Unlock()
+	stats.Queued = stats.AccountQueued + stats.ProxyQueued + stats.TaskQueued
 	writeJSON(w, 200, stats)
 }
 
@@ -81,18 +95,18 @@ func (s *Store) accountHealth(ctx context.Context, limit int, now time.Time) (ac
 		SELECT account_id, COUNT(*) AS used FROM app_image_account_leases
 		WHERE expires_at > ` + s.bind(1) + ` GROUP BY account_id
 	), pool AS (
-		SELECT image_quota_unknown,last_refresh_error,COALESCE(used,0) AS occupied,
-		CASE WHEN image_quota_unknown OR type IN ('pro','prolite') THEN NULL WHEN quota>0 THEN quota ELSE 0 END AS known_quota,
+		SELECT status,type,quota,image_quota_unknown,last_refresh_error,COALESCE(used,0) AS occupied,
 		CASE WHEN ` + imageEligibleSQL(s.bind(2)) + ` THEN CAST(` + s.bind(3) + ` AS BIGINT)-COALESCE(used,0) ELSE 0 END AS free
 		FROM app_account_records a LEFT JOIN busy ON busy.account_id=a.id
 	)
 	SELECT COUNT(CASE WHEN free>0 THEN 1 END), COUNT(CASE WHEN occupied>0 THEN 1 END),
-	COALESCE(SUM(CASE WHEN free>0 THEN free ELSE 0 END),0),
-	COUNT(CASE WHEN image_quota_unknown THEN 1 END), COUNT(CASE WHEN last_refresh_error<>'' THEN 1 END),
-	COUNT(*),COALESCE(SUM(known_quota),0),COUNT(*)-COUNT(known_quota)
+	COALESCE(SUM(CASE WHEN free>0 THEN free ELSE 0 END),0), COALESCE(SUM(occupied),0),
+	COUNT(CASE WHEN last_refresh_error<>'' THEN 1 END), COUNT(*), COUNT(CASE WHEN status='active' THEN 1 END),
+	` + accountQuotaStatsSQL + `
 	FROM pool`
 	err := s.db.QueryRowContext(ctx, query, now.UnixMilli(), now.UTC().Format(time.RFC3339Nano), limit).
-		Scan(&stats.Available, &stats.InUse, &stats.FreeSlots, &stats.Unknown, &stats.RefreshFailed, &stats.Total, &stats.Remaining, &stats.Uncounted)
+		Scan(&stats.Available, &stats.InUse, &stats.FreeSlots, &stats.UsedSlots, &stats.RefreshFailed, &stats.Total, &stats.Active, &stats.Unknown, &stats.Remaining, &stats.Unlimited)
+	stats.Uncounted = stats.Unknown + stats.Unlimited
 	if err != nil {
 		return stats, err
 	}

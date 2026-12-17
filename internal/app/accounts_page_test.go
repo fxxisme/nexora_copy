@@ -132,3 +132,27 @@ func checkCleanupAndLogCursor(t *testing.T, s *Store) {
 		t.Fatalf("prev: %+v %v", prev, err)
 	}
 }
+
+func TestAccountPageActiveUnknownMatchesHealth(t *testing.T) {
+	store := NewStore(t.TempDir())
+	defer store.Close()
+	if err := store.SaveAccounts([]Account{
+		{AccessToken: "known", Quota: 25}, {AccessToken: "missing", ImageQuotaUnknown: true, Quota: 4},
+		{AccessToken: "limited", Status: AccountLimited, ImageQuotaUnknown: true}, {AccessToken: "disabled", Status: AccountDisabled, Quota: 10},
+		{AccessToken: "unlimited", Type: "pro", ImageQuotaUnknown: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	page, err := store.accountPage(t.Context(), accountPageQuery{Status: "active", Health: "unknown"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stats := page["summary"].(map[string]int)
+	health, err := store.accountHealth(t.Context(), 1, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page["total"] != 1 || page["items"].([]Account)[0].AccessToken != "missing" || stats["pendingQuota"] != 1 || stats["quota"] != 25 || stats["unlimited"] != 1 || health.Unknown != 1 || health.Remaining != 25 || health.Unlimited != 1 || health.Active != 3 {
+		t.Fatalf("counts page=%v health=%+v", stats, health)
+	}
+}

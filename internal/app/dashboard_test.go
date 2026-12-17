@@ -17,7 +17,7 @@ func TestDashboardExcludesPendingRegistrationsFromAccountStatuses(t *testing.T) 
 	normal, abnormal, banned := "normal@example.com", "abnormal@example.com", "banned@example.com"
 	if err := s.store.SaveAccounts([]Account{
 		{AccessToken: "normal", Email: &normal, Status: "active", Quota: 5},
-		{AccessToken: "abnormal", Email: &abnormal, Status: "abnormal"},
+		{AccessToken: "abnormal", Email: &abnormal, Status: "abnormal", Quota: 12},
 		{AccessToken: "banned", Email: &banned, Status: "banned"},
 	}); err != nil {
 		t.Fatal(err)

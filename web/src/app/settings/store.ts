@@ -37,6 +37,7 @@ export const PAGE_SIZE_OPTIONS = ["50", "100", "200"] as const;
 export type PageSizeOption = (typeof PAGE_SIZE_OPTIONS)[number];
 
 function normalizeConfig(config: SettingsConfig): SettingsConfig {
+  const legacyCompression = config.image_storage?.compress_before_upload ?? true;
   const backup = typeof config.backup === "object" && config.backup
     ? config.backup as BackupSettings
     : {
@@ -71,13 +72,15 @@ function normalizeConfig(config: SettingsConfig): SettingsConfig {
     image_retention_days: Number(config.image_retention_days || 30),
     cleanup_protect_gallery: Boolean(config.cleanup_protect_gallery ?? true),
     cleanup_protect_user_images: Boolean(config.cleanup_protect_user_images ?? true),
-    image_poll_timeout_secs: Number(config.image_poll_timeout_secs || 120),
-    image_upload_timeout_secs: Number(config.image_upload_timeout_secs || 120),
+    image_account_retries: Number(config.image_account_retries ?? 2),
+    image_poll_timeout_secs: Number(config.image_poll_timeout_secs || 300),
+    image_upload_timeout_secs: Number(config.image_upload_timeout_secs || 300),
     image_poll_interval_secs: Number(config.image_poll_interval_secs || 4),
     image_poll_initial_wait_secs: Number(config.image_poll_initial_wait_secs || 0),
     image_account_concurrency: Number(config.image_account_concurrency || 3),
     image_storage: {
       enabled: Boolean(config.image_storage?.enabled),
+      compress_reference_before_upload: config.image_storage?.compress_reference_before_upload ?? legacyCompression,
       mode: config.image_storage?.mode || "local",
       webdav_url: String(config.image_storage?.webdav_url || ""),
       webdav_username: String(config.image_storage?.webdav_username || ""),
@@ -229,6 +232,7 @@ type SettingsStore = {
   setImageRetentionDays: (value: string) => void;
   setCleanupProtectGallery: (value: boolean) => void;
   setCleanupProtectUserImages: (value: boolean) => void;
+  setImageAccountRetries: (value: string) => void;
   setImagePollTimeoutSecs: (value: string) => void;
   setImageUploadTimeoutSecs: (value: string) => void;
   setImagePollIntervalSecs: (value: string) => void;
@@ -406,13 +410,15 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
         image_retention_days: Math.max(1, Number(config.image_retention_days) || 30),
         cleanup_protect_gallery: Boolean(config.cleanup_protect_gallery ?? true),
         cleanup_protect_user_images: Boolean(config.cleanup_protect_user_images ?? true),
-        image_poll_timeout_secs: Math.max(1, Number(config.image_poll_timeout_secs) || 120),
-        image_upload_timeout_secs: Math.min(3600, Math.max(1, Math.trunc(Number(config.image_upload_timeout_secs) || 120))),
+        image_account_retries: Math.max(0, Math.trunc(Number(config.image_account_retries ?? 2))),
+        image_poll_timeout_secs: Math.max(1, Number(config.image_poll_timeout_secs) || 300),
+        image_upload_timeout_secs: Math.min(3600, Math.max(1, Math.trunc(Number(config.image_upload_timeout_secs) || 300))),
         image_poll_interval_secs: Math.max(1, Number(config.image_poll_interval_secs) || 4),
         image_poll_initial_wait_secs: Math.max(0, Number(config.image_poll_initial_wait_secs) || 0),
         image_account_concurrency: Math.max(1, Number(config.image_account_concurrency) || 3),
         image_storage: {
           enabled: Boolean(config.image_storage?.enabled),
+          compress_reference_before_upload: config.image_storage?.compress_reference_before_upload ?? true,
           mode: config.image_storage?.enabled ? config.image_storage.mode : "local",
           webdav_url: String(config.image_storage?.webdav_url || "").trim(),
           webdav_username: String(config.image_storage?.webdav_username || "").trim(),
@@ -498,6 +504,9 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
 
   setImageUploadTimeoutSecs: (value) => {
     set((state) => state.config ? { config: { ...state.config, image_upload_timeout_secs: value }, isDirty: true } : {});
+  },
+  setImageAccountRetries: (value) => {
+    set((state) => state.config ? { config: { ...state.config, image_account_retries: value }, isDirty: true } : {});
   },
   setImagePollTimeoutSecs: (value) => {
     set((state) => state.config ? { config: { ...state.config, image_poll_timeout_secs: value }, isDirty: true } : {});

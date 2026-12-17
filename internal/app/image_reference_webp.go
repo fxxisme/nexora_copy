@@ -3,15 +3,27 @@ package app
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"image"
 	"io"
+	"sync"
 	"time"
 
 	"github.com/kolesa-team/go-webp/v2/encoder"
 )
 
 var webReferenceSlots = make(chan struct{}, 2)
+
+// Only immutable encoded bytes are shared, and only while the work is in
+// progress. No upload IDs, accounts, URLs or completed entries are cached.
+var webReferenceFlights sync.Map // [sha256.Size]byte -> *webReferenceFlight
+
+type webReferenceFlight struct {
+	done    chan struct{}
+	encoded []byte
+	retry   bool
+}
 
 type webReferenceReader struct {
 	ctx context.Context
@@ -105,24 +117,72 @@ func prepareWebImageReference(ctx context.Context, data []byte) []byte {
 		return data
 	}
 
+	key := sha256.Sum256(data)
+	for encodeCtx.Err() == nil {
+		flight := &webReferenceFlight{done: make(chan struct{})}
+		actual, loaded := webReferenceFlights.LoadOrStore(key, flight)
+		if !loaded {
+			defer close(flight.done)
+			defer webReferenceFlights.Delete(key)
+			result := encodeWebImageReference(encodeCtx, data, cfg, format)
+			if len(result) < len(data) {
+				flight.encoded = result
+			} else if encodeCtx.Err() != nil {
+				// Another caller may still have time left in its own budget.
+				flight.retry = true
+			}
+			return result
+		}
+		other := actual.(*webReferenceFlight)
+		end := imageBreakdown(ctx, "webp_shared_wait_ms")
+		select {
+		case <-other.done:
+			end()
+			if other.retry {
+				continue
+			}
+			if other.encoded != nil && encodeCtx.Err() == nil {
+				imageTimingFrom(ctx).add("webp_reused", 1)
+				return other.encoded
+			}
+			return data
+		case <-encodeCtx.Done():
+			end()
+			return data
+		}
+	}
+	return data
+}
+
+func encodeWebImageReference(ctx context.Context, data []byte, cfg image.Config, format string) []byte {
+	endQueue := imageBreakdown(ctx, "webp_queue_ms")
 	select {
 	case webReferenceSlots <- struct{}{}:
+		endQueue()
 		defer func() { <-webReferenceSlots }()
-	case <-encodeCtx.Done():
-		traceLogf(ctx, "reference webp skipped: %v", encodeCtx.Err())
+	case <-ctx.Done():
+		endQueue()
+		traceLogf(ctx, "reference webp skipped: %v", ctx.Err())
 		return data
 	}
 
 	started := time.Now()
-	src, _, err := image.Decode(webReferenceReader{encodeCtx, bytes.NewReader(data)})
-	if err != nil || encodeCtx.Err() != nil {
+	endDecode := imageBreakdown(ctx, "webp_decode_ms")
+	src, _, err := image.Decode(webReferenceReader{ctx, bytes.NewReader(data)})
+	endDecode()
+	if err != nil || ctx.Err() != nil {
 		return data
 	}
+	defer imageBreakdown(ctx, "webp_encode_ms")()
+	imageTimingFrom(ctx).add("webp_encodes", 1)
 	opts, err := encoder.NewLossyEncoderOptions(encoder.PresetDefault, 85)
 	if err != nil {
 		traceLogf(ctx, "reference webp skipped: %v", err)
 		return data
 	}
+	// Use the encoder's process-wide helper budget without admitting more
+	// decoded images into memory or changing the quality/method.
+	opts.ThreadLevel = true
 	enc, err := encoder.NewEncoder(src, opts)
 	if err != nil {
 		traceLogf(ctx, "reference webp skipped: %v", err)
@@ -130,7 +190,7 @@ func prepareWebImageReference(ctx context.Context, data []byte) []byte {
 	}
 	defer enc.Release()
 	out := webReferenceOutput{limit: len(data)}
-	if err := enc.EncodeContext(encodeCtx, &out); err != nil {
+	if err := enc.EncodeContext(ctx, &out); err != nil {
 		if err == io.ErrShortWrite {
 			traceLogf(ctx, "reference webp skipped: not smaller")
 			return data

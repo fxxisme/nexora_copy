@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -16,7 +17,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	fhttp "github.com/bogdanfinn/fhttp"
@@ -152,6 +155,17 @@ func TestWebReferenceRealEncoder(t *testing.T) {
 }
 
 func TestWebReferenceUploadAndConversation(t *testing.T) {
+	t.Run("default", func(t *testing.T) { checkReferenceUpload(t, true) })
+	t.Run("original", func(t *testing.T) { checkReferenceUpload(t, false) })
+}
+
+func checkReferenceUpload(t *testing.T, compress bool) {
+	s := &Server{cfg: Config{Extra: map[string]any{}}}
+	if !compress {
+		s.cfg.Extra["image_storage"] = map[string]any{
+			"enabled": false, "compress_reference_before_upload": false, "compress_generated_before_upload": true,
+		}
+	}
 	source := markupTestPNG(t, 1, 1, color.NRGBA{A: 255})
 	webp := prepareWebImageReference(t.Context(), source)
 	if http.DetectContentType(webp) != "image/webp" || len(webp) >= len(source) {
@@ -166,6 +180,9 @@ func TestWebReferenceUploadAndConversation(t *testing.T) {
 		{"image_1.webp", "image/webp", 1, webp},
 		{"image_2.jpg", "image/jpeg", 2, jpg},
 	}
+	if !compress {
+		want[0].name, want[0].mime, want[0].data = "image_1.png", "image/png", source
+	}
 	storage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		i := map[string]int{"/file-1": 0, "/file-2": 1}[r.URL.Path]
 		data, err := io.ReadAll(r.Body)
@@ -175,7 +192,9 @@ func TestWebReferenceUploadAndConversation(t *testing.T) {
 		w.WriteHeader(http.StatusCreated)
 	}))
 	defer storage.Close()
-	var registered, completed, polls int
+	var completed atomic.Int32
+	var polls int
+	secondUploaded := make(chan struct{})
 	var sent bool
 	client := &UpstreamClient{token: "test-token", userAgent: "test-browser", client: upstreamDoerFunc(func(req *fhttp.Request) (*fhttp.Response, error) {
 		switch req.URL.Path {
@@ -188,24 +207,37 @@ func TestWebReferenceUploadAndConversation(t *testing.T) {
 		case "/backend-api/files":
 			var meta map[string]any
 			if err := json.NewDecoder(req.Body).Decode(&meta); err != nil {
-				t.Fatal(err)
+				return nil, err
 			}
-			expected := want[registered]
+			i := slices.Index([]string{want[0].name, want[1].name}, strAny(meta["file_name"], ""))
+			if i < 0 {
+				return nil, fmt.Errorf("unexpected file name: %v", meta["file_name"])
+			}
+			if i == 0 {
+				select {
+				case <-secondUploaded:
+				case <-time.After(2 * time.Second):
+					return nil, fmt.Errorf("uploads did not overlap")
+				}
+			}
+			expected := want[i]
 			if meta["file_name"] != expected.name || meta["file_size"] != float64(len(expected.data)) || meta["width"] != float64(expected.width) || meta["height"] != 1.0 {
-				t.Fatalf("upload metadata=%v", meta)
+				return nil, fmt.Errorf("upload metadata=%v", meta)
 			}
-			registered++
-			id := fmt.Sprintf("file-%d", registered)
+			id := fmt.Sprintf("file-%d", i+1)
 			return upstreamTestResponse(200, fmt.Sprintf(`{"file_id":%q,"upload_url":%q,"library_file_id":%q}`, id, storage.URL+"/"+id, "lib-"+id)), nil
 		case "/backend-api/files/file-1/uploaded", "/backend-api/files/file-2/uploaded":
-			completed++
+			completed.Add(1)
+			if req.URL.Path == "/backend-api/files/file-2/uploaded" {
+				close(secondUploaded)
+			}
 			return upstreamTestResponse(200, `{}`), nil
 		case "/backend-api/f/conversation/prepare":
 			var body struct {
 				MIME []string `json:"attachment_mime_types"`
 				IDs  []string `json:"prepare_image_upload_ids"`
 			}
-			if err := json.NewDecoder(req.Body).Decode(&body); err != nil || !slices.Equal(body.MIME, []string{"image/jpeg", "image/webp"}) || !slices.Equal(body.IDs, []string{"file-1", "file-2"}) {
+			if err := json.NewDecoder(req.Body).Decode(&body); err != nil || !slices.Equal(body.MIME, []string{"image/jpeg", want[0].mime}) || !slices.Equal(body.IDs, []string{"file-1", "file-2"}) {
 				t.Fatalf("prepare attachments=%+v err=%v", body, err)
 			}
 			return upstreamTestResponse(200, `{"status":"ok"}`), nil
@@ -220,8 +252,8 @@ func TestWebReferenceUploadAndConversation(t *testing.T) {
 				t.Fatal(err)
 			}
 			msg := body.Messages[0]
-			if completed != len(want) || len(msg.Metadata.Attachments) != len(want) || len(msg.Content.Parts) != len(want)+1 {
-				t.Fatalf("incomplete uploads: %d, message=%v", completed, msg)
+			if int(completed.Load()) != len(want) || len(msg.Metadata.Attachments) != len(want) || len(msg.Content.Parts) != len(want)+1 {
+				t.Fatalf("incomplete uploads: %d, message=%v", completed.Load(), msg)
 			}
 			for i, expected := range want {
 				id := fmt.Sprintf("file-%d", i+1)
@@ -229,7 +261,7 @@ func TestWebReferenceUploadAndConversation(t *testing.T) {
 				p := msg.Content.Parts[i].(map[string]any)
 				if a["id"] != id || a["name"] != expected.name || a["mime_type"] != expected.mime || a["size"] != float64(len(expected.data)) ||
 					a["source"] != "local" || a["library_file_id"] != "lib-"+id ||
-					a["width"] != float64(expected.width) || a["height"] != 1.0 || p["asset_pointer"] != "sediment://"+id ||
+					a["width"] != float64(expected.width) || a["height"] != 1.0 || p["asset_pointer"] != "file-service://"+id ||
 					p["size_bytes"] != a["size"] || p["width"] != a["width"] || p["height"] != a["height"] {
 					t.Errorf("attachment=%v pointer=%v", a, p)
 				}
@@ -249,11 +281,12 @@ func TestWebReferenceUploadAndConversation(t *testing.T) {
 		case "/result":
 			return upstreamTestResponse(200, "generated"), nil
 		default:
-			t.Fatalf("unexpected request %s", req.URL.Path)
-			return nil, nil
+			return nil, fmt.Errorf("unexpected request %s", req.URL.Path)
 		}
 	})}
-	results, err := client.GenerateImage(t.Context(), "edit", "gpt-image-2", "", "", [][]byte{source, jpg}, imageGenerationOptions{Timeout: time.Second, PollInterval: time.Millisecond})
+	opts := s.imageGenerationOptions()
+	opts.Timeout, opts.PollInterval = time.Second, time.Millisecond
+	results, err := client.GenerateImage(t.Context(), "edit", "gpt-image-2", "", "", [][]byte{source, jpg}, opts)
 	if !sent || polls != 2 || err != nil || len(results) != 1 || string(results[0].Bytes) != "generated" {
 		t.Fatalf("sent=%t polls=%d results=%d err=%v", sent, polls, len(results), err)
 	}
@@ -321,5 +354,76 @@ func TestWebReferenceStopsOnCancellation(t *testing.T) {
 	got := prepareWebImageReference(ctx, source)
 	if ctx.Err() == nil || time.Since(start) > 3*time.Second || !bytes.Equal(got, source) {
 		t.Fatalf("cancellation: ctx=%v elapsed=%s", ctx.Err(), time.Since(start))
+	}
+}
+
+func TestWebReferenceConcurrentConversions(t *testing.T) {
+	source := markupTestPNG(t, 1, 1, color.NRGBA{A: 255})
+	for _, scenario := range []string{"shared", "first canceled", "waiter canceled"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				// Hold the encoder until all ten requests overlap. Give the
+				// leader and each follower independent cancellation and metrics.
+				old := webReferenceSlots
+				webReferenceSlots = make(chan struct{}, 1)
+				defer func() { webReferenceSlots = old }()
+				webReferenceSlots <- struct{}{}
+				var metrics [10]*imageTimings
+				var cancel [10]context.CancelFunc
+				var out [10][]byte
+				for i := range out {
+					metrics[i] = &imageTimings{started: time.Now(), values: map[string]int64{}}
+					ctx, stop := context.WithCancel(context.WithValue(t.Context(), imageTimingKey{}, metrics[i]))
+					cancel[i] = stop
+					defer stop()
+					go func() {
+						defer imageStage(ctx, "webp_ms")()
+						out[i] = prepareWebImageReference(ctx, bytes.Clone(source))
+					}()
+					synctest.Wait()
+				}
+				canceled := -1
+				switch scenario {
+				case "first canceled":
+					canceled = 0
+				case "waiter canceled":
+					canceled = 3
+				}
+				if canceled >= 0 {
+					cancel[canceled]()
+					synctest.Wait()
+					if !bytes.Equal(source, out[canceled]) {
+						t.Fatal("canceled caller did not promptly retain its original")
+					}
+				}
+				time.Sleep(100 * time.Millisecond)
+				<-webReferenceSlots
+				synctest.Wait()
+				var encoded, reused int64
+				for i, result := range out {
+					if i == canceled {
+						continue
+					}
+					if http.DetectContentType(result) != "image/webp" || !bytes.Equal(result, out[9]) {
+						t.Fatalf("request %d: different or missing WebP", i)
+					}
+					detail := map[string]any{}
+					metrics[i].write(detail)
+					m := detail["image_timing"].(map[string]int64)
+					if m["webp_ms"] != 100 || m["overlap_ms"] != 0 || m["webp_shared_wait_ms"]+m["webp_queue_ms"] != 100 {
+						t.Fatalf("request %d: incorrect stage breakdown %v", i, m)
+					}
+					encoded += m["webp_encodes"]
+					reused += m["webp_reused"]
+				}
+				wantReused := int64(9)
+				if canceled >= 0 {
+					wantReused--
+				}
+				if _, ok := webReferenceFlights.Load(sha256.Sum256(source)); ok || encoded != 1 || reused != wantReused {
+					t.Fatalf("retained=%v encoded=%d reused=%d", ok, encoded, reused)
+				}
+			})
+		})
 	}
 }

@@ -311,12 +311,30 @@ func (s *Server) saveImageTaskResults(ctx context.Context, baseURL, prompt strin
 	return data, rels, nil
 }
 
+// A task deadline is a failure. Keep the original stage when the pool
+// already identified it, even if the parent deadline has also elapsed.
+func imageTaskInterruption(ctx context.Context, cause error, saving bool) (string, error) {
+	switch ctx.Err() {
+	case context.Canceled:
+		return "canceled", errors.New("canceled")
+	case context.DeadlineExceeded:
+		if !errors.Is(cause, context.DeadlineExceeded) {
+			cause = ctx.Err()
+		}
+		if saving {
+			return "error", imageDeadline(cause, "image_storage_timeout", "保存生成图片")
+		}
+		return "error", imageDeadline(cause, "image_generation_timeout", "生图任务执行")
+	}
+	return "", nil
+}
+
 func collectImageTaskGenerations(ctx context.Context, count int, generate func(context.Context) ([]upstreamImageResult, error)) ([]upstreamImageResult, error) {
 	results := make([]upstreamImageResult, 0, count)
 	var firstErr error
 	for range count {
 		if err := ctx.Err(); err != nil {
-			return results, err
+			return results, imageDeadline(err, "image_generation_timeout", "批量生图")
 		}
 		items, err := generate(ctx)
 		if err == nil && len(items) == 0 {
@@ -324,7 +342,10 @@ func collectImageTaskGenerations(ctx context.Context, count int, generate func(c
 		}
 		if err != nil {
 			if ctx.Err() != nil {
-				return results, ctx.Err()
+				if errors.Is(err, ctx.Err()) {
+					return results, imageDeadline(err, "image_generation_timeout", "批量生图")
+				}
+				return results, imageDeadline(ctx.Err(), "image_generation_timeout", "批量生图")
 			}
 			if firstErr == nil {
 				firstErr = err
@@ -378,6 +399,7 @@ func (s *Server) handleImageTaskGeneration(w http.ResponseWriter, r *http.Reques
 			runner.release()
 		}
 	}()
+	r = timedImageRequest(r)
 	callID := s.logCallStart(r.Context(), id, "/api/image-tasks/generations", b.Model, "文生图任务", b.Prompt, t.ID)
 	defer func() {
 		if reserved {
@@ -484,14 +506,13 @@ func (s *Server) handleImageTaskGeneration(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		_, _ = s.updateTaskProgress(task.OwnerID, task.ID, "generating", "上游生成中")
-		runCtx, stop := context.WithTimeout(ctx, s.imageRequestTimeout())
-		defer stop()
+		runCtx := ctx
 		generated, generationErr := collectImageTaskGenerations(runCtx, b.N, func(ctx context.Context) ([]upstreamImageResult, error) {
 			return s.generateImageWithPool(ctx, appendImageQualityPrompt(b.Prompt, b.Quality), b.Model, b.Size, b.Resolution, nil)
 		})
-		if runCtx.Err() != nil {
-			settle("canceled", "canceled", nil)
-			s.logCallFailure(callID, "/api/image-tasks/generations", b.Model, "文生图任务", errors.New("canceled"), map[string]any{"task_id": task.ID})
+		if status, err := imageTaskInterruption(runCtx, generationErr, false); err != nil {
+			settle(status, err.Error(), nil)
+			s.logCallFailure(callID, "/api/image-tasks/generations", b.Model, "文生图任务", err, map[string]any{"task_id": task.ID})
 			return
 		}
 		if len(generated) == 0 {
@@ -504,9 +525,9 @@ func (s *Server) handleImageTaskGeneration(w http.ResponseWriter, r *http.Reques
 		}
 		_, _ = s.updateTaskProgress(task.OwnerID, task.ID, "saving", "保存图片")
 		data, rels, saveErr := s.saveImageTaskResults(runCtx, baseURL, b.Prompt, generated)
-		if runCtx.Err() != nil {
-			settle("canceled", "canceled", nil)
-			s.logCallFailure(callID, "/api/image-tasks/generations", b.Model, "文生图任务", errors.New("canceled"), map[string]any{"task_id": task.ID})
+		if status, err := imageTaskInterruption(runCtx, saveErr, true); err != nil {
+			settle(status, err.Error(), nil)
+			s.logCallFailure(callID, "/api/image-tasks/generations", b.Model, "文生图任务", err, map[string]any{"task_id": task.ID})
 			return
 		}
 		resultErr := errors.Join(generationErr, saveErr)
@@ -591,6 +612,7 @@ func (s *Server) handleImageTaskEdit(w http.ResponseWriter, r *http.Request) {
 			runner.release()
 		}
 	}()
+	r = timedImageRequest(r)
 	callID := s.logCallStart(r.Context(), id, "/api/image-tasks/edits", model, "图生图任务", prompt, t.ID)
 	defer func() {
 		if reserved {
@@ -727,29 +749,23 @@ func (s *Server) handleImageTaskEdit(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_, _ = s.updateTaskProgress(task.OwnerID, task.ID, "generating", "上游生成中")
-		runCtx, stop := context.WithTimeout(ctx, s.imageRequestTimeout())
-		defer stop()
+		runCtx := ctx
 		generationStart := time.Now()
 		items, err := s.generateImageWithInputLoader(runCtx, appendImageQualityPrompt(prompt, task.Quality), model, task.Size, task.Resolution, func() ([][]byte, error) {
 			return loadImageTaskInputs(spoolDir, inputCount)
 		})
 		generationMS := time.Since(generationStart).Milliseconds()
+		if status, interrupted := imageTaskInterruption(runCtx, err, false); interrupted != nil {
+			settle(status, interrupted.Error(), nil)
+			s.logCallFailure(callID, "/api/image-tasks/edits", model, "图生图任务", interrupted, map[string]any{"task_id": task.ID})
+			return
+		}
 		if err == nil && len(items) == 0 {
 			err = errors.New("image generation returned no images")
 		}
 		if err != nil {
-			if runCtx.Err() != nil {
-				settle("canceled", "canceled", nil)
-				s.logCallFailure(callID, "/api/image-tasks/edits", model, "图生图任务", errors.New("canceled"), map[string]any{"task_id": task.ID})
-			} else {
-				settle("error", err.Error(), nil)
-				s.logCallFailure(callID, "/api/image-tasks/edits", model, "图生图任务", err, map[string]any{"task_id": task.ID})
-			}
-			return
-		}
-		if runCtx.Err() != nil {
-			settle("canceled", "canceled", nil)
-			s.logCallFailure(callID, "/api/image-tasks/edits", model, "图生图任务", errors.New("canceled"), map[string]any{"task_id": task.ID})
+			settle("error", err.Error(), nil)
+			s.logCallFailure(callID, "/api/image-tasks/edits", model, "图生图任务", err, map[string]any{"task_id": task.ID})
 			return
 		}
 		_, _ = s.updateTaskProgress(task.OwnerID, task.ID, "saving", "保存图片")
@@ -757,14 +773,14 @@ func (s *Server) handleImageTaskEdit(w http.ResponseWriter, r *http.Request) {
 		saveStart := time.Now()
 		rel, _, err := s.saveImageWithBaseURL(runCtx, baseURL, res.Bytes)
 		saveMS := time.Since(saveStart).Milliseconds()
+		if status, interrupted := imageTaskInterruption(runCtx, err, true); interrupted != nil {
+			settle(status, interrupted.Error(), nil)
+			s.logCallFailure(callID, "/api/image-tasks/edits", model, "图生图任务", interrupted, map[string]any{"task_id": task.ID})
+			return
+		}
 		if err != nil {
 			settle("error", err.Error(), nil)
 			s.logCallFailure(callID, "/api/image-tasks/edits", model, "图生图任务", err, map[string]any{"task_id": task.ID})
-			return
-		}
-		if runCtx.Err() != nil {
-			settle("canceled", "canceled", nil)
-			s.logCallFailure(callID, "/api/image-tasks/edits", model, "图生图任务", errors.New("canceled"), map[string]any{"task_id": task.ID})
 			return
 		}
 		data := []map[string]any{{"image_rel": rel, "url": "/images/" + rel, "revised_prompt": firstNonEmpty(res.RevisedPrompt, prompt)}}
@@ -832,6 +848,9 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewDecoder(r.Body).Decode(&b)
 	model := strAny(b["model"], "auto")
 	requestText := extractPrompt(b)
+	if isImageChatRequest(b) {
+		r = timedImageRequest(r)
+	}
 	callID := s.logCallStart(r.Context(), id, "/api/chat/stream", model, "聊天", requestText)
 	defer s.finishPendingCall(callID)
 	if isImageChatRequest(b) {
@@ -848,10 +867,8 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 402, "对话额度不足")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), s.imageRequestTimeout())
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
 	defer cancel()
-	requestedUpstreamCID := strings.TrimSpace(strAny(b["upstream_conversation_id"], strAny(b["conversation_id"], "")))
-	_ = requestedUpstreamCID
 	upstreamCID := ""
 	messages, err := s.messagesFromBodyWithFiles(b)
 	if err != nil {
@@ -983,8 +1000,7 @@ func (s *Server) handleChatStreamImage(w http.ResponseWriter, r *http.Request, i
 		writeErr(w, 402, "画图额度不足")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), s.imageRequestTimeout())
-	defer cancel()
+	ctx := r.Context()
 	w.Header().Set("Content-Type", "text/event-stream")
 	items, err := streamImageChatWithKeepalive(ctx, w, 15*time.Second, func() ([]upstreamImageResult, error) {
 		return s.generateImageWithPool(ctx, prompt, model, strAny(b["size"], ""), strAny(b["resolution"], ""), extractChatImages(b))

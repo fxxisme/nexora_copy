@@ -292,7 +292,7 @@ func testAccountQuotaColumnUpgrade(t *testing.T, backend, dsn string) {
 	if err := s.SaveAccounts([]Account{{AccessToken: "upgrade-fixture", Email: emailIdentityTestPtr("upgrade-fixture@example.com"), Quota: 4}}); err != nil {
 		t.Fatal(err)
 	}
-	for _, column := range []string{"quota_confirmed_at", "last_confirmed_quota", "quota_unknown_checks"} {
+	for _, column := range []string{"quota_confirmed_at", "last_confirmed_quota", "quota_unknown_checks", "last_oauth_refresh_at", "oauth_refresh_retry_at"} {
 		if _, err := s.db.Exec("ALTER TABLE app_account_records DROP COLUMN " + column); err != nil {
 			t.Fatal(err)
 		}
@@ -303,7 +303,8 @@ func testAccountQuotaColumnUpgrade(t *testing.T, backend, dsn string) {
 	for range 2 {
 		s = open()
 		a, ok, err := s.AccountByEmail("upgrade-fixture@example.com")
-		if err != nil || !ok || a.Quota != 4 || a.QuotaConfirmedAt != "" || a.LastConfirmedQuota != nil || a.QuotaUnknownChecks != 0 {
+		if err != nil || !ok || a.Quota != 4 || a.QuotaConfirmedAt != "" || a.LastConfirmedQuota != nil || a.QuotaUnknownChecks != 0 ||
+			a.LastOAuthRefreshAt != "" || a.OAuthRefreshRetryAt != "" {
 			t.Fatalf("invalid upgraded account: found=%v quota=%d err=%v", ok, a.Quota, err)
 		}
 		if err := s.Close(); err != nil {

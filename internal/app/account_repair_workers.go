@@ -263,6 +263,21 @@ func (s *Server) finishAccountRepair(ctx context.Context, target accountRepairTa
 		if err != nil {
 			return err
 		}
+	} else if current.Status == AccountActive && current.ImportPendingStatus == "" &&
+		(current.QuotaCheckedAt == "" || current.QuotaCheckedAt == observed.QuotaCheckedAt) {
+		// A full import check already fetched quota. Other repairs only restore
+		// authorization, so refresh the balance before publishing completion.
+		reportAccountRepairProgress(ctx, "同步修复后的图片额度")
+		if err := s.runQuotaProbe(ctx, quotaProbe{id: current.ID, kind: quotaAfterRepair}); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			reportAccountRepairProgress(ctx, "额度核对未完成，等待定时巡检："+accountFailureReason(err))
+		}
+		current, err = load()
+		if err != nil {
+			return err
+		}
 	}
 	if current.ImportPendingStatus != "" {
 		return errors.New("导入邮箱尚未核验通过")

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,6 +18,11 @@ import (
 const codexOAuthClientID = "app_EMoamEEZ73f0CkXaXp7hrann"
 const webOAuthClientID = "app_2SKx67EdpoN0G6j64rFvigXD"
 const codexOAuthTokenURL = "https://auth.openai.com/oauth/token"
+
+const (
+	accessTokenRefreshLead = 24 * time.Hour
+	refreshTokenKeepalive  = 72 * time.Hour
+)
 
 type oauthRefreshError struct {
 	StatusCode int
@@ -42,19 +48,111 @@ func isOAuthClientRejection(err error) bool {
 		(refreshErr.StatusCode == http.StatusBadRequest || refreshErr.StatusCode == http.StatusUnauthorized)
 }
 
-func accessTokenNeedsRefresh(token string) bool {
+type oauthTokenTimes struct {
+	ExpiresAt int64 `json:"exp"`
+	IssuedAt  int64 `json:"iat"`
+}
+
+func readOAuthTokenTimes(token string) oauthTokenTimes {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
-		return false
+		return oauthTokenTimes{}
 	}
 	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
+		return oauthTokenTimes{}
+	}
+	var claims oauthTokenTimes
+	if json.Unmarshal(payload, &claims) != nil {
+		return oauthTokenTimes{}
+	}
+	return claims
+}
+
+func accountTokenTimes(a Account) oauthTokenTimes {
+	claims := readOAuthTokenTimes(a.AccessToken)
+	if claims.ExpiresAt <= 0 {
+		// The SQL JSON codec reads numeric expires_at values back as float64.
+		// ParseFloat also accepts their scientific notation and decimal strings.
+		text := strings.TrimSpace(strAny(a.ExpiresAt, ""))
+		if ts, err := strconv.ParseFloat(text, 64); err == nil && ts > 0 && ts < 1e15 {
+			if ts >= 1e12 {
+				ts /= 1000
+			}
+			claims.ExpiresAt = int64(ts)
+		} else if t, err := parseAccountTime(text); err == nil {
+			claims.ExpiresAt = t.Unix()
+		}
+	}
+	if claims.IssuedAt <= 0 {
+		if last, err := parseAccountTime(a.LastOAuthRefreshAt); err == nil {
+			claims.IssuedAt = last.Unix()
+		}
+	}
+	return claims
+}
+
+func (claims oauthTokenTimes) needsRefresh(now time.Time) bool {
+	if claims.ExpiresAt <= 0 {
 		return false
 	}
-	var claims struct {
-		ExpiresAt int64 `json:"exp"`
+	lead := accessTokenRefreshLead
+	// For short-lived tokens a fixed 24h lead would rotate a brand new
+	// credential every scan. Reserve the last fifth of its lifetime instead.
+	lifetime := claims.ExpiresAt - claims.IssuedAt
+	if claims.IssuedAt > 0 && lifetime > 0 && lifetime <= int64(lead/time.Second) {
+		ttl := time.Duration(lifetime) * time.Second
+		lead = min(ttl/2, max(defaultAccountRefreshInterval, ttl/5))
 	}
-	return json.Unmarshal(payload, &claims) == nil && claims.ExpiresAt > 0 && claims.ExpiresAt <= time.Now().Add(24*time.Hour).Unix()
+	return claims.ExpiresAt <= now.Add(lead).Unix()
+}
+
+func accountOAuthMaintenanceDue(a Account, now time.Time) bool {
+	if !a.Status.available() || a.AccessToken == "" || a.ImportPendingStatus != "" || ptrString(a.RefreshToken) == "" {
+		return false
+	}
+	if oauthMaintenanceDeferred(a, now) {
+		return false
+	}
+	claims := accountTokenTimes(a)
+	if claims.needsRefresh(now) {
+		return true
+	}
+	anchor, err := parseAccountTime(a.LastOAuthRefreshAt)
+	if err != nil {
+		if claims.IssuedAt > 0 {
+			anchor = time.Unix(claims.IssuedAt, 0)
+		} else {
+			anchor, _ = parseAccountTime(ptrString(a.CreatedAt))
+		}
+	}
+	return anchor.IsZero() || !now.Before(anchor.Add(refreshTokenKeepalive))
+}
+
+func oauthMaintenanceDeferred(a Account, now time.Time) bool {
+	retry, err := parseAccountTime(a.OAuthRefreshRetryAt)
+	return err == nil && now.Before(retry)
+}
+
+func (s *Server) deferScheduledOAuthRefresh(observed Account, failure error) {
+	delay := defaultAccountRefreshInterval
+	if terminalOAuthRefreshError(failure) || isOAuthClientRejection(failure) {
+		delay = 6 * time.Hour
+	}
+	now := time.Now()
+	if err := s.updateAccountState(observed, func(rows []Account) []Account {
+		for i := range rows {
+			a := &rows[i]
+			if sameAccountSession(*a, observed) && a.Status.available() &&
+				ptrString(a.RefreshToken) == ptrString(observed.RefreshToken) &&
+				a.LastOAuthRefreshAt == observed.LastOAuthRefreshAt && a.OAuthRefreshRetryAt == observed.OAuthRefreshRetryAt {
+				a.OAuthRefreshRetryAt = now.Add(delay).UTC().Format(time.RFC3339Nano)
+			}
+		}
+		return rows
+	}); err != nil {
+		traceLogf(context.Background(), "scheduled OAuth retry state write failed")
+	}
 }
 
 func (s *Server) refreshObservedOAuth(ctx context.Context, observed Account, tokenURL string) (Account, error) {
@@ -62,13 +160,30 @@ func (s *Server) refreshObservedOAuth(ctx context.Context, observed Account, tok
 }
 
 func (s *Server) refreshObservedOAuthForJob(ctx context.Context, observed Account, tokenURL, importID string) (Account, error) {
+	key := accountImageKey(observed)
+	if observed.ID == 0 {
+		key = accountOperationKey(ptrString(observed.Email), observed.AccessToken)
+	}
+	unlock, err := s.accountOAuthLocks.acquire(ctx, key)
+	if err != nil {
+		return Account{}, err
+	}
+	defer unlock()
 	oldToken := observed.AccessToken
 	account, found, err := s.store.resolveAccount(observed)
 	if err != nil {
 		return Account{}, err
 	}
-	if !found || account.AccessToken != oldToken || account.RefreshToken == nil || strings.TrimSpace(*account.RefreshToken) == "" {
+	if !found || account.Status.protected() || ptrString(account.RefreshToken) == "" {
 		return Account{}, fmt.Errorf("refresh_token not found")
+	}
+	if account.AccessToken != oldToken || account.LastOAuthRefreshAt != observed.LastOAuthRefreshAt {
+		// A refresh that held this lock may already have rotated the session.
+		// Import jobs must still satisfy their original credential guards.
+		if importID == "" && account.LastOAuthRefreshAt != "" && account.LastOAuthRefreshAt != observed.LastOAuthRefreshAt {
+			return account, nil
+		}
+		return Account{}, errors.New("account credentials changed before OAuth exchange")
 	}
 	client, err := s.newAccountLoginClient(ctx, account)
 	if err != nil {
@@ -141,8 +256,11 @@ func (s *Server) refreshObservedOAuthForJob(ctx context.Context, observed Accoun
 		}
 		account.IsSignupToken = isSignupAccessToken(newToken)
 		account.ClientID = &clientID
+		account.LastOAuthRefreshAt, account.OAuthRefreshRetryAt = nowISO(), ""
 		if expiresIn > 0 {
 			account.ExpiresAt = time.Now().Unix() + int64(expiresIn)
+		} else if newToken != oldToken {
+			account.ExpiresAt = nil
 		}
 		if account.AccountID == nil || *account.AccountID == "" {
 			if accountID := chatGPTAccountID(newToken); accountID != "" {

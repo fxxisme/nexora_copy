@@ -93,7 +93,7 @@ func (p *accountPool) pickTextTokenExcluding(accounts []Account, planType string
 }
 
 func (s *Server) pickAccountExcluding(model, resolution string, excluded map[string]bool) (Account, error) {
-	return s.store.acquireImageAccount(context.Background(), isCodexImageRequest(model, resolution), codexPlanTypeFromModel(model), excluded, imageAccountConcurrency(s.cfg.ImageAccountConcurrency), s.imageRequestTimeout()+time.Minute)
+	return s.store.acquireImageAccount(context.Background(), isCodexImageRequest(model, resolution), codexPlanTypeFromModel(model), excluded, s.imageConcurrency(), imageLeaseTTL)
 }
 
 func (s *Server) pickTextToken() (string, error) {
@@ -121,7 +121,7 @@ func (s *Server) pickTextAccountExcluding(excluded map[int64]bool, planType stri
 	for _, signup := range []string{"FALSE", "TRUE"} {
 		base := where + " AND is_signup_token=" + signup
 		for _, cursor := range []int64{p.lastTextID, 0} {
-			items, err := readAccountRecords(s.store.db, base+" AND id>"+s.store.bind(len(args)+1)+" ORDER BY id LIMIT 1", append(args, cursor)...)
+			items, err := readAccountColumns(s.store.db, dispatchAccountCodec, base+" AND id>"+s.store.bind(len(args)+1)+" ORDER BY id LIMIT 1", append(args, cursor)...)
 			if err != nil {
 				return Account{}, err
 			}

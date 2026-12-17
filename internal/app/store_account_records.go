@@ -15,6 +15,32 @@ var accountCodec = newStructSQLCodec[Account]("id", "image_inflight")
 
 const servingAccountSQL = "access_token<>'' AND status IN ('active','limited')"
 
+// Projections are read-only. Mutations always start from the locked current row.
+func accountProjection(names ...string) structSQLCodec[Account] {
+	var codec structSQLCodec[Account]
+	for _, field := range accountCodec.fields {
+		if slices.Contains(names, field.name) {
+			codec.fields = append(codec.fields, field)
+		}
+	}
+	if len(codec.fields) != len(names) {
+		panic("unknown or duplicate account projection column")
+	}
+	return codec
+}
+
+var dispatchAccountCodec = accountProjection(
+	"access_token", "email", "type", "source_type", "group_id", "proxy", "fp", "default_model_slug",
+	"status", "status_reason", "import_pending_status", "quota", "image_quota_unknown", "quota_checked_at", "rate_limited_at", "is_signup_token",
+)
+
+var quotaWatchCodec = accountProjection(
+	"access_token", "email", "type", "source_type", "group_id", "proxy", "fp", "refresh_token", "default_model_slug",
+	"status", "status_reason", "import_pending_status", "quota", "image_quota_unknown", "quota_checked_at", "quota_confirmed_at", "quota_unknown_checks",
+	"rate_limited_at", "restore_at", "rate_limit_reset_at", "last_error_at", "last_refresh_at", "last_refresh_error", "refresh_failures", "success", "fail",
+	"last_oauth_refresh_at", "oauth_refresh_retry_at", "expires_at", "created_at",
+)
+
 var accountListCodec = func() structSQLCodec[Account] {
 	var codec structSQLCodec[Account]
 	for _, field := range accountCodec.fields {
@@ -62,6 +88,9 @@ func (s *Store) prepareAccountWriteTx(tx *sql.Tx, before, a Account) (Account, e
 		return Account{}, errors.New("invalid account status")
 	}
 	a = normalizeStoredAccount(a)
+	if ptrString(before.RefreshToken) != ptrString(a.RefreshToken) && before.LastOAuthRefreshAt == a.LastOAuthRefreshAt {
+		a.LastOAuthRefreshAt, a.OAuthRefreshRetryAt = "", ""
+	}
 	if storedAccountKey(a) == "" {
 		return Account{}, errors.New("account access_token is required")
 	}
@@ -134,6 +163,7 @@ func (s *Store) migrateStructuredAccounts() error {
 		"CREATE INDEX IF NOT EXISTS app_account_token_idx ON app_account_records (token_hash)",
 		"CREATE INDEX IF NOT EXISTS app_account_receipt_idx ON app_account_records (import_receipt) WHERE import_receipt<>'' AND email IS NULL",
 		"CREATE INDEX IF NOT EXISTS app_account_image_idx ON app_account_records (status, source_type, is_signup_token, last_used_at, id)",
+		"CREATE INDEX IF NOT EXISTS app_account_dispatch_idx ON app_account_records (" + imageDispatchOrder + ") WHERE " + imageServingSQL,
 		"CREATE INDEX IF NOT EXISTS app_account_group_idx ON app_account_records (group_id)",
 		"CREATE TABLE IF NOT EXISTS app_image_account_leases (id TEXT PRIMARY KEY, account_id BIGINT NOT NULL REFERENCES app_account_records(id) ON DELETE CASCADE, expires_at BIGINT NOT NULL)",
 		"CREATE INDEX IF NOT EXISTS app_image_lease_expiry_idx ON app_image_account_leases (expires_at)",

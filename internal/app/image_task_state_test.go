@@ -244,7 +244,7 @@ func TestImageTaskGenerationEarlyFailureReturnsTerminalProjection(t *testing.T) 
 	defer store.Close()
 	s := &Server{
 		store: store, cfg: Config{AuthKey: "admin-key", SensitiveWords: []string{"blocked"}},
-		logSvc: newLogService(filepath.Join(t.TempDir(), "logs")), callStarts: map[string]time.Time{},
+		logSvc: newLogService(filepath.Join(t.TempDir(), "logs")), callStarts: map[string]callStart{},
 		taskCancels: map[imageTaskKey]context.CancelFunc{},
 	}
 	req := httptest.NewRequest(http.MethodPost, "/api/image-tasks/generations", strings.NewReader(`{"client_task_id":"early-error","prompt":"blocked prompt"}`))
@@ -272,7 +272,7 @@ func TestImageTaskEditMissingInputReturnsTerminalProjection(t *testing.T) {
 	defer store.Close()
 	s := &Server{
 		store: store, cfg: Config{AuthKey: "admin-key"},
-		logSvc: newLogService(filepath.Join(t.TempDir(), "logs")), callStarts: map[string]time.Time{},
+		logSvc: newLogService(filepath.Join(t.TempDir(), "logs")), callStarts: map[string]callStart{},
 		taskCancels: map[imageTaskKey]context.CancelFunc{},
 	}
 	var body bytes.Buffer

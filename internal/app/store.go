@@ -19,10 +19,11 @@ import (
 )
 
 type Store struct {
-	dir     string
-	db      *sql.DB
-	backend string
-	dsn     string
+	imageQueue imageFIFO
+	dir        string
+	db         *sql.DB
+	backend    string
+	dsn        string
 }
 
 func NewStore(dir string) *Store {

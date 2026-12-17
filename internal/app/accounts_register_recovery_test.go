@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	fhttp "github.com/bogdanfinn/fhttp"
 )
 
 func pendingRecoveryTestServer(t *testing.T) *Server {
@@ -20,6 +22,23 @@ func pendingRecoveryTestServer(t *testing.T) *Server {
 	t.Cleanup(func() { _ = store.Close() })
 	svc := newRegisterService(t.TempDir(), store)
 	s := &Server{store: store, register: svc, cfg: Config{AuthKey: "admin-key"}}
+	// Some repair paths do a full refresh, others only fetch quota.
+	s.accountLoginClientFactory = func(_ context.Context, a Account) (*UpstreamClient, error) {
+		return &UpstreamClient{token: a.AccessToken, client: upstreamDoerFunc(func(req *fhttp.Request) (*fhttp.Response, error) {
+			switch req.Method + " " + req.URL.Path {
+			case "GET " + accountMePath:
+				body, _ := json.Marshal(map[string]string{"email": ptrString(a.Email)})
+				return upstreamTestResponse(200, string(body)), nil
+			case "GET " + accountCheckPath:
+				return upstreamTestResponse(200, `{}`), nil
+			case "POST /backend-api/conversation/init":
+				return upstreamTestResponse(200, `{"limits_progress":[{"feature_name":"image_gen","remaining":8}]}`), nil
+			default:
+				t.Errorf("unexpected account request: %s %s", req.Method, req.URL.Path)
+				return upstreamTestResponse(400, `{}`), nil
+			}
+		})}, nil
+	}
 	svc.server = s
 	return s
 }

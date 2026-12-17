@@ -8,8 +8,8 @@ import (
 
 func TestNormalizeImageGenerationOptionsDefaults(t *testing.T) {
 	opts := normalizeImageGenerationOptions(imageGenerationOptions{})
-	if opts.Timeout != 120*time.Second {
-		t.Fatalf("Timeout = %s, want 120s", opts.Timeout)
+	if opts.Timeout != 300*time.Second {
+		t.Fatalf("Timeout = %s, want 300s", opts.Timeout)
 	}
 	if opts.PollInterval != 4*time.Second {
 		t.Fatalf("PollInterval = %s, want 4s", opts.PollInterval)
@@ -17,8 +17,8 @@ func TestNormalizeImageGenerationOptionsDefaults(t *testing.T) {
 	if opts.PollInitialWait != 0 {
 		t.Fatalf("PollInitialWait = %s, want 0", opts.PollInitialWait)
 	}
-	if opts.UploadTimeout != 120*time.Second {
-		t.Fatalf("UploadTimeout = %s, want 120s", opts.UploadTimeout)
+	if opts.UploadTimeout != 300*time.Second {
+		t.Fatalf("UploadTimeout = %s, want 300s", opts.UploadTimeout)
 	}
 }
 

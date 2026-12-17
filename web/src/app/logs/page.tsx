@@ -38,6 +38,169 @@ function formatDuration(item: SystemLog) {
   return typeof value === "number" ? `${(value / 1000).toFixed(2)} s` : "-";
 }
 
+const imageStages = [
+  ["input_ms", "读取参考图"], ["account_queue_ms", "等待账号"], ["proxy_queue_ms", "等待代理出口"], ["queue_ms", "等待账号及出口"],
+  ["account_preflight_ms", "账号预检"], ["bootstrap_ms", "初始化"],
+  ["requirements_ms", "会话校验"], ["webp_ms", "参考图转 WebP"], ["upload_ms", "上传参考图"],
+  ["prepare_ms", "准备会话"], ["submit_ms", "提交请求"], ["sse_ms", "等待 SSE"],
+  ["poll_ms", "流结束后查询"], ["prefetch_wait_ms", "等待在途预取"], ["resolve_ms", "解析下载地址"], ["download_ms", "下载成图"],
+  ["validate_ms", "校验候选图"], ["store_ms", "保存成图"], ["metadata_ms", "归属与提示词"], ["result_ms", "编码及用量估算"],
+  ["codex_ms", "Codex 生图"], ["other_ms", "其他处理"],
+] as const;
+
+type ImageStageDetail = { label: string; fields: [string, string][] };
+const putDetails: ImageStageDetail = {
+  label: "PUT 明细",
+  fields: [
+    ["upload_put_acquire_ms", "其他连接等待"], ["upload_put_dns_ms", "DNS"], ["upload_put_tcp_ms", "TCP"],
+    ["upload_put_tls_ms", "TLS"], ["upload_put_write_ms", "发送文件"], ["upload_put_response_ms", "等待响应头"],
+    ["upload_put_drain_ms", "读取响应体"], ["upload_put_backoff_ms", "重试等待"],
+  ],
+};
+const sseIntervals: ImageStageDetail = {
+  label: "流内等待",
+  fields: [["sse_after_image_ms", "指针出现至流结束"], ["sse_max_gap_ms", "最长无事件间隔"]],
+};
+const sseDownloads: ImageStageDetail = {
+  label: "并行取图",
+  fields: [["sse_prefetch_overlap_ms", "与 SSE 重叠"], ["sse_prefetch_wait_ms", "流结束后等待"]],
+};
+
+const imageStageDetails: Record<string, ImageStageDetail> = {
+  account_preflight_ms: {
+    label: "并行明细",
+    fields: [
+      ["preflight_me_ms", "/me"], ["preflight_init_ms", "/conversation/init"], ["preflight_check_ms", "/accounts/check"],
+      ["preflight_plan_tail_ms", "身份和额度检查后等待套餐"],
+    ],
+  },
+  webp_ms: {
+    label: "转码明细",
+    fields: [
+      ["webp_queue_ms", "等待转码"], ["webp_decode_ms", "解码"], ["webp_encode_ms", "编码"],
+      ["webp_shared_wait_ms", "等待相同参考图"],
+    ],
+  },
+  upload_ms: {
+    label: "上传明细",
+    fields: [
+      ["upload_allocate_ms", "申请地址"], ["upload_allocate_overlap_ms", "其中与预检重叠"],
+      ["upload_plan_wait_ms", "等待套餐放行"], ["upload_put_ms", "PUT 合计"], ["upload_confirm_ms", "确认上传"],
+    ],
+  },
+  submit_ms: {
+    label: "提交明细",
+    fields: [["submit_connect_ms", "准备及获取连接"], ["submit_write_ms", "发送请求"], ["submit_response_ms", "等待响应头"]],
+  },
+  sse_ms: {
+    label: "从收到响应头起",
+    fields: [
+      ["sse_first_event_ms", "首条事件"], ["sse_first_tool_ms", "首次工具信号"], ["sse_first_image_ms", "首个图片指针"],
+    ],
+  },
+  download_ms: {
+    label: "下载明细",
+    fields: [["download_headers_ms", "等待响应头"], ["download_body_ms", "接收图片"]],
+  },
+  store_ms: {
+    label: "保存明细",
+    fields: [
+      ["store_compress_queue_ms", "等待压缩"], ["store_compress_ms", "PNG 压缩"],
+      ["store_write_ms", "本机写盘"], ["store_remote_ms", "远端上传"],
+      ["store_index_ms", "数据库索引"], ["store_cleanup_ms", "过期清理"],
+    ],
+  },
+};
+
+const imageCounters = [
+  ["attempts", "上游尝试"], ["account_switches", "换号"], ["preflight_retries", "重复预检"],
+  ["account_preflight_auth_failures", "预检授权失败"], ["preflight_timeouts", "必要预检超时"], ["preflight_check_skipped", "套餐查询降级"],
+  ["quota_rechecks_queued", "额度核对已排队"], ["quota_rechecks_deferred", "额度核对转巡检"],
+  ["webp_encodes", "WebP 编码"], ["webp_reused", "复用 WebP"],
+  ["upload_put_retries", "PUT 重试"], ["upload_put_conn_reused", "PUT 复用连接"], ["upload_put_tls_resumed", "PUT 恢复 TLS 会话"],
+  ["upload_put_stalls", "PUT 停滞"], ["upload_put_stall_acquire", "获取连接停滞"], ["upload_put_stall_dns", "DNS 停滞"],
+  ["upload_put_stall_tcp", "TCP 停滞"], ["upload_put_stall_tls", "TLS 停滞"], ["upload_put_stall_write", "发送停滞"],
+  ["upload_put_stall_response", "等待响应停滞"], ["submit_conn_reused", "提交复用连接"], ["sse_events", "SSE 事件"],
+  ["sse_direct_hits", "SSE 直取成功"], ["sse_resolve_fallbacks", "地址未就绪转轮询"],
+  ["sse_prefetch_starts", "SSE 并行取图"], ["sse_prefetch_hits", "复用并行下载"],
+  ["sse_prefetch_errors", "并行取图失败"], ["sse_prefetch_discarded", "丢弃未确认候选"],
+  ["poll_requests", "流结束后查询次数"], ["candidates", "候选图片"],
+  ["no_tool_turns", "未调用生图工具"], ["no_tool_retries", "未调用后补试"], ["metadata_errors", "元数据写入失败"],
+  // Older records may contain counters from the retired in-stream probes.
+  ["probes", "后台查询"],
+  ["probe_not_found", "会话暂不可见"], ["probe_no_result", "无标准成图"], ["probe_multiple", "查到多个候选"],
+  ["probe_in_progress", "仍在生成"], ["probe_no_output", "未出现结果"], ["probe_filtered", "非标准候选"],
+  ["probe_filter_status", "缺少成功状态"], ["probe_filter_task", "生图标记缺失或不符"], ["probe_filter_format", "输出格式不符"],
+  ["probe_filter_end_turn", "助手轮次未结束"], ["probe_filter_unstructured", "无结构化图片指针"],
+  ["probe_filtered_match", "过滤候选出现在最终结果"], ["probe_filtered_changed", "过滤候选未出现在最终结果"],
+  ["probe_unconfirmed", "轮次未确认"], ["probe_no_anchor", "未定位当前分支"], ["probe_errors", "后台查询失败"],
+  ["prefetch_unmarked", "无标记预取"], ["prefetch_unmarked_hits", "无标记预取复用"],
+  ["prefetch_joins", "等待同图下载"], ["prefetch_join_timeouts", "等待预取超时"],
+  ["prefetch_download_errors", "预取下载失败"], ["prefetch_conflicts", "预取与流不符"],
+  ["early_returns", "提前返回"], ["prefetch_hits", "复用预取"],
+] as const;
+
+function ImageTiming({ item }: { item: SystemLog | null }) {
+  const raw = item?.detail?.image_timing;
+  if (!raw || typeof raw !== "object") return null;
+  const timing = raw as Record<string, unknown>;
+  const stages = imageStages.flatMap(([key, label]) => {
+    if (key === "queue_ms" && ("account_queue_ms" in timing || "proxy_queue_ms" in timing)) return [];
+    const ms = timing[key];
+    const details = [imageStageDetails[key]];
+    if (key === "upload_ms") details.push(putDetails);
+    if (key === "sse_ms") details.push(sseIntervals, sseDownloads);
+    return typeof ms === "number" && Number.isFinite(ms) && ms >= 0 ? [{ key, label, ms, details }] : [];
+  });
+  if (!stages.length) return null;
+  const longest = Math.max(1, ...stages.map(({ ms }) => ms));
+  const total = item?.detail?.duration_ms;
+  const sum = stages.reduce((elapsed, stage) => elapsed + stage.ms, 0);
+  const overlap = timing.overlap_ms;
+  const seconds = (ms: number) => `${(ms / 1000).toFixed(3)} s`;
+  return (
+    <section className="rounded-xl border border-stone-200 bg-white p-4 text-sm">
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+        <h3 className="font-semibold text-stone-800">生图耗时</h3>
+        {typeof timing.web_setup_ms === "number" && (
+          <span className="text-xs text-stone-500" title="从启动预检到会话校验、参考图上传完成，按每次尝试累计，已扣除内部重叠">
+            Web 准备耗时 {seconds(timing.web_setup_ms)}
+          </span>
+        )}
+        <span className="text-stone-500">总耗时 {typeof total === "number" ? seconds(total) : "-"}</span>
+      </div>
+      <div className="space-y-2.5">
+        {stages.map(({ key, label, ms, details }) => (
+          <div key={key} className="grid grid-cols-[7rem_1fr_5rem] items-center gap-x-2 gap-y-1 text-xs text-stone-600">
+            <span>{label}</span>
+            <div className="h-1.5 overflow-hidden rounded-full bg-stone-100" aria-hidden="true">
+              <div className={`h-full rounded-full ${ms === longest ? "bg-amber-500" : "bg-stone-400"}`} style={{ width: `${(ms / longest) * 100}%` }} />
+            </div>
+            <span className="text-right tabular-nums">{ms < 1000 ? `${ms} ms` : seconds(ms)}</span>
+            {details.map((group) => group?.fields.some(([field]) => typeof timing[field] === "number") && (
+              <div key={group.label} className="col-span-3 flex flex-wrap gap-x-4 gap-y-1 rounded-md bg-stone-50 px-2 py-1.5 text-stone-500">
+                <span>{group.label}</span>
+                {group.fields.map(([field, name]) => {
+                  const elapsed = timing[field];
+                  return typeof elapsed === "number" ? <span className="tabular-nums" key={field}>{name} {elapsed < 1000 ? `${elapsed} ms` : seconds(elapsed)}</span> : null;
+                })}
+              </div>
+            ))}
+          </div>
+        ))}
+      </div>
+      <div className="mt-4 flex flex-wrap gap-x-4 gap-y-1 border-t border-stone-100 pt-3 text-xs text-stone-600">
+        {imageCounters.map(([key, label]) => typeof timing[key] === "number" ? <span key={key}>{label} {String(timing[key])}</span> : null)}
+      </div>
+      <p className="mt-2 text-xs text-stone-500">
+        {typeof overlap === "number"
+          ? `阶段合计 ${seconds(sum)}，扣除并发重叠 ${seconds(overlap)} 后为 ${seconds(sum - overlap)}。`
+          : `旧日志阶段合计 ${seconds(sum)}${typeof total === "number" && total > sum ? `，比总耗时少 ${seconds(total - sum)}` : ""}。旧日志未区分并发重叠和未计时的处理。`}
+      </p>
+    </section>
+  );
+}
+
 function getUrls(item: SystemLog | null) {
   const urls = item?.detail?.urls;
   return Array.isArray(urls) ? urls.filter((url): url is string => typeof url === "string") : [];
@@ -403,6 +566,7 @@ function LogsContent() {
           </DialogHeader>
           <div className="flex-1 overflow-y-auto px-6 py-5">
             <div className="space-y-4">
+              <ImageTiming item={detailLog} />
               <div className="grid gap-3 rounded-xl border border-stone-200 bg-white p-4 text-sm text-stone-600 md:grid-cols-2">
                 {Object.entries(detailLog?.detail || {})
                   .filter(([key, value]) => key !== "urls" && typeof value !== "object")

@@ -1,0 +1,136 @@
+package app
+
+import (
+	"context"
+	"encoding/json"
+	"regexp"
+	"strings"
+)
+
+const (
+	webImageInstruction      = "Use the image generation tool to create exactly one image following the complete request below. Return the finished image directly."
+	webImageRetryInstruction = "Call the image generation tool now using the full request below. Deliver exactly one finished image. Do not print a description or tool arguments."
+)
+
+// Evidence is sticky. A final tool_invoked=false must not erase an earlier
+// image task, a refusal, or an incomplete stream.
+type webImageEvidence struct {
+	toolSeen  bool
+	blocked   bool
+	uncertain bool
+}
+
+func (e *webImageEvidence) observe(raw map[string]any, state *upstreamConversationState) {
+	if raw == nil || raw["error"] != nil || raw["type"] == "error" {
+		e.uncertain = true
+	}
+	if state.ToolInvoked == true || strings.EqualFold(state.TurnUseCase, "image gen") || state.TurnUseCase == "image_gen" {
+		e.toolSeen = true
+	}
+	for _, value := range []any{raw, raw["v"]} {
+		event, _ := value.(map[string]any)
+		if msg, ok := event["message"].(map[string]any); ok {
+			e.observeMessage(msg)
+		}
+	}
+	if ops, ok := raw["v"].([]any); ok && raw["o"] == "patch" {
+		for _, op := range ops {
+			patch, _ := op.(map[string]any)
+			e.observePatch(patch)
+		}
+	} else {
+		e.observePatch(raw)
+	}
+	if e.blocked {
+		state.Blocked = true
+	}
+}
+
+func (e *webImageEvidence) observePatch(op map[string]any) {
+	value, _ := op["v"].(string)
+	switch op["p"] {
+	case "/message/metadata/async_task_type", "/message/recipient":
+		e.toolSeen = e.toolSeen || strings.HasPrefix(value, "image_gen")
+	case "/message/metadata/async_task_id":
+		e.toolSeen = e.toolSeen || value != ""
+	case "/message/metadata/blocked", "/message/metadata/is_blocked":
+		e.blocked = e.blocked || op["v"] == true
+	case "/message/refusal":
+		e.blocked = e.blocked || imageRefusalPresent(op["v"])
+	}
+}
+
+func imageRefusalPresent(value any) bool {
+	return value != nil && value != false && value != ""
+}
+
+func (e *webImageEvidence) observeMessage(msg map[string]any) {
+	if isUserMessage(msg) {
+		return
+	}
+	author, _ := msg["author"].(map[string]any)
+	meta, _ := msg["metadata"].(map[string]any)
+	if author["role"] == "tool" || meta["async_task_type"] == "image_gen" || meta["async_task_id"] != nil ||
+		strings.HasPrefix(strAny(msg["recipient"], ""), "image_gen") {
+		e.toolSeen = true
+	}
+	if imageRefusalPresent(msg["refusal"]) || msg["blocked"] == true || msg["is_blocked"] == true || meta["blocked"] == true || meta["is_blocked"] == true {
+		e.blocked = true
+	}
+}
+
+func (e *webImageEvidence) observeTurn(conv map[string]any, messages []map[string]any) {
+	e.blocked = e.blocked || conv["blocked"] == true || conv["is_blocked"] == true
+	for _, msg := range messages {
+		e.observeMessage(msg)
+	}
+}
+
+// Only a complete stream with no earlier evidence of a tool is eligible.
+func noImageToolResult(ctx context.Context, message string) error {
+	if isImageQuotaMessage(message) {
+		return imageTextReplyFailure(message)
+	}
+	imageTimingFrom(ctx).add("no_tool_turns", 1)
+	if emptyOrImageParameters(message) {
+		return errImageToolNotInvoked
+	}
+	return imageTextReplyFailure(message)
+}
+
+var imageToolSize = regexp.MustCompile(`^[1-9][0-9]{0,4}x[1-9][0-9]{0,4}$`)
+
+// Accept only empty turns or standalone tool arguments. Never treat prose
+// containing an example, a refusal or an error as a request to try again.
+func emptyOrImageParameters(message string) bool {
+	text := strings.TrimSpace(message)
+	if text == "" {
+		return true
+	}
+	if first, rest, ok := strings.Cut(text, "\n"); ok && (first == "```json" || first == "```") && strings.HasSuffix(rest, "```") {
+		text = strings.TrimSpace(strings.TrimSuffix(rest, "```"))
+	}
+	var params struct {
+		References []string `json:"referenced_image_ids"`
+		Size       string   `json:"size"`
+		Count      int      `json:"n"`
+		Prompt     string   `json:"prompt"`
+		Quality    string   `json:"quality"`
+		Background string   `json:"background"`
+		Format     string   `json:"output_format"`
+	}
+	if !json.Valid([]byte(text)) {
+		return false
+	}
+	decoder := json.NewDecoder(strings.NewReader(text))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&params) != nil {
+		return false
+	}
+	for _, id := range params.References {
+		if strings.TrimSpace(id) != "" {
+			return true
+		}
+	}
+	return params.Count > 0 && imageToolSize.MatchString(params.Size)
+}

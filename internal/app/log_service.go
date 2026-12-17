@@ -102,13 +102,19 @@ func (l *logService) addWithID(id, typ, summary string, detail map[string]any) {
 	f.Write([]byte{'\n'})
 }
 
+type callStart struct {
+	started time.Time
+	image   *imageTimings
+}
+
 func (s *Server) logCallStart(ctx context.Context, id *Identity, endpoint, model, action, requestText string, taskID ...string) string {
 	callID := randID(8)
 	s.logMu.Lock()
 	if s.callStarts == nil {
-		s.callStarts = make(map[string]time.Time)
+		s.callStarts = make(map[string]callStart)
 	}
-	s.callStarts[callID] = time.Now()
+	start := callStart{started: time.Now(), image: imageTimingFrom(ctx)}
+	s.callStarts[callID] = start
 	s.logMu.Unlock()
 	detail := callLogDetail(ctx, id, callID, endpoint, model, action)
 	detail["status"] = "started"
@@ -198,7 +204,7 @@ func (l *logService) reconcileImageTaskCalls() {
 
 func (s *Server) logCallSuccess(callID, endpoint, model, action string, extra map[string]any) {
 	detail := map[string]any{"call_id": callID, "endpoint": endpoint, "model": model, "action": action, "status": "success"}
-	if duration := s.callDurationMS(callID); duration >= 0 {
+	if duration := s.callDurationMS(callID, detail); duration >= 0 {
 		detail["duration_ms"] = duration
 	}
 	for k, v := range extra {
@@ -209,11 +215,19 @@ func (s *Server) logCallSuccess(callID, endpoint, model, action string, extra ma
 
 func (s *Server) logCallFailure(callID, endpoint, model, action string, err error, extra map[string]any) {
 	detail := map[string]any{"call_id": callID, "endpoint": endpoint, "model": model, "action": action, "status": "failed"}
-	if duration := s.callDurationMS(callID); duration >= 0 {
+	if duration := s.callDurationMS(callID, detail); duration >= 0 {
 		detail["duration_ms"] = duration
 	}
 	if err != nil {
 		detail["error"] = err.Error()
+		var timeout *imageTimeoutError
+		if errors.As(err, &timeout) {
+			detail["error"], detail["message"], detail["error_code"] = timeout.message, imageGatewayTimeoutMessage, timeout.code
+		} else if detail["image_timing"] != nil || strings.HasPrefix(endpoint, "/api/image-tasks/") || strings.HasPrefix(endpoint, "/v1/images/") {
+			if apiErr := imageGenerationErrorDetails(err); apiErr.Timeout || errors.Is(err, errImageToolNotInvoked) {
+				detail["error"], detail["message"], detail["error_code"] = apiErr.Message, apiErr.Message, apiErr.Code
+			}
+		}
 		var textReply *imageTextReplyError
 		if errors.As(err, &textReply) {
 			detail["upstream_message"] = textReply.message
@@ -274,27 +288,30 @@ func callLogSearch(item map[string]any) string {
 	return strings.ToLower(strings.Join([]string{strAny(item["summary"], ""), strAny(detail["request_text"], ""), strAny(detail["error"], ""), strAny(detail["request_id"], "")}, " "))
 }
 
-func (s *Server) callDurationMS(callID string) int64 {
+func (s *Server) callDurationMS(callID string, detail map[string]any) int64 {
 	if callID == "" {
 		return -1
 	}
 	s.logMu.Lock()
-	defer s.logMu.Unlock()
 	start, ok := s.callStarts[callID]
+	delete(s.callStarts, callID)
+	s.logMu.Unlock()
 	if !ok {
 		return -1
 	}
-	delete(s.callStarts, callID)
-	return time.Since(start).Milliseconds()
+	if start.image != nil {
+		return start.image.write(detail)
+	}
+	return time.Since(start.started).Milliseconds()
 }
 
 // The owner of the call defers this guard. Normal completion already consumed
 // the timer; an early return or panic must not leave a permanent started row.
 func (s *Server) finishPendingCall(callID string) {
-	if ms := s.callDurationMS(callID); ms >= 0 {
-		s.logSvc.finishCall(callID, "请求中断", map[string]any{
-			"status": "failed", "error": "请求未正常结束", "duration_ms": ms,
-		})
+	detail := map[string]any{"status": "failed", "error": "请求未正常结束"}
+	if ms := s.callDurationMS(callID, detail); ms >= 0 {
+		detail["duration_ms"] = ms
+		s.logSvc.finishCall(callID, "请求中断", detail)
 	}
 }
 

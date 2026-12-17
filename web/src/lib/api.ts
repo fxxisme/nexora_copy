@@ -242,6 +242,7 @@ export type SettingsConfig = {
   image_retention_days?: number | string;
   cleanup_protect_gallery?: boolean;
   cleanup_protect_user_images?: boolean;
+  image_account_retries?: number | string;
   image_poll_timeout_secs?: number | string;
   image_upload_timeout_secs?: number | string;
   image_poll_interval_secs?: number | string;
@@ -258,6 +259,9 @@ export type SettingsConfig = {
 
 export type ImageStorageSettings = {
   enabled: boolean;
+  compress_reference_before_upload?: boolean;
+  /** @deprecated Older servers returned a single switch for both uploads. */
+  compress_before_upload?: boolean;
   mode: "local" | "webdav" | "both" | "r2" | "r2_both";
   webdav_url: string;
   webdav_username: string;
@@ -382,6 +386,7 @@ export type DashboardResponse = {
     statuses: Record<AccountStatus, number>;
     remaining_quota: number;
     unknown_quota: number;
+    unlimited: number;
   };
   range: DashboardRange;
   buckets: Array<{ time: string; success: number; failed: number; models: Record<string, number> }>;
@@ -603,8 +608,9 @@ export async function fetchAccounts() {
 }
 
 export type AccountHealthStats = {
-  total: number; remaining_quota: number; uncounted_quota: number;
-  available: number; in_use: number; free_slots: number; unknown: number;
+  total: number; active: number; unlimited: number; remaining_quota: number; uncounted_quota: number;
+  available: number; in_use: number; free_slots: number; used_slots: number; unknown: number;
+  queued: number; account_queued: number; proxy_queued: number; task_queued: number;
   refresh_failed: number; success: number; completed: number;
 };
 
