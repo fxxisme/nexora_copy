@@ -3,15 +3,22 @@ package app
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	fhttp "github.com/bogdanfinn/fhttp"
 )
 
 func generatedPNGCompressionFixture(t *testing.T) (original, compressed []byte) {
@@ -53,7 +60,7 @@ test "$4" = "-" || exit 9
 test "$OMP_NUM_THREADS" = "1" &&
 test "$OMP_THREAD_LIMIT" = "1" &&
 test "$RAYON_NUM_THREADS" = "1" || exit 10
-: > "$PNGQUANT_GENERATED_CALLED"
+echo called >> "$PNGQUANT_GENERATED_CALLED"
 `
 	if fail {
 		script += "exit 1\n"
@@ -71,10 +78,16 @@ test "$RAYON_NUM_THREADS" = "1" || exit 10
 
 func generatedPNGStorageFixture(t *testing.T, mode string) (*Server, map[string][]byte, string) {
 	t.Helper()
+	withCompression := func(s *Server) *Server {
+		cfg := s.imageStorageSettings()
+		cfg.CompressGeneratedBeforeUpload = true
+		s.cfg.Extra["image_storage"] = cfg
+		return s
+	}
 	switch mode {
 	case "webdav", "both":
 		dav, objects := testWebDAV(t)
-		return testImageStorageServer(t, mode, dav.URL), objects, "/images/"
+		return withCompression(testImageStorageServer(t, mode, dav.URL)), objects, "/images/"
 	case "r2", "r2_both":
 		r2, objects := testR2(t)
 		s := testImageStorageServer(t, "local", "")
@@ -87,9 +100,90 @@ func generatedPNGStorageFixture(t *testing.T, mode string) (*Server, map[string]
 		settings.R2Prefix = "images"
 		settings.R2PublicURL = "https://cdn.example.test"
 		s.cfg.Extra["image_storage"] = settings
-		return s, objects, "images/"
+		return withCompression(s), objects, "images/"
 	default:
-		return testImageStorageServer(t, "local", ""), nil, ""
+		return withCompression(testImageStorageServer(t, "local", "")), nil, ""
+	}
+}
+
+func TestUploadCompressionLegacyConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		raw                  map[string]any
+		reference, generated bool
+	}{
+		{"defaults", map[string]any{}, true, true},
+		{"legacy off", map[string]any{"compress_before_upload": false}, false, false},
+		{"legacy on", map[string]any{"compress_before_upload": true}, true, true},
+		{"enable reference only", map[string]any{"compress_before_upload": false, "compress_reference_before_upload": true}, true, false},
+		{"disable reference only", map[string]any{"compress_before_upload": true, "compress_reference_before_upload": false}, false, true},
+		{"enable generated only", map[string]any{"compress_before_upload": false, "compress_generated_before_upload": true}, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &Server{cfg: Config{Extra: map[string]any{"image_storage": tc.raw}}}
+			s.initImageSync()
+			cfg := s.imageStorageSettings()
+			reference := !s.imageGenerationOptions().DisableReferenceCompression
+			if cfg.Mode != "local" || reference != tc.reference || cfg.CompressGeneratedBeforeUpload != tc.generated {
+				t.Fatalf("mode=%s reference=%t generated=%t", cfg.Mode, reference, cfg.CompressGeneratedBeforeUpload)
+			}
+		})
+	}
+}
+
+func TestUploadCompressionSwitch(t *testing.T) {
+	original, compressed := generatedPNGCompressionFixture(t)
+	for _, mode := range []string{"local", "webdav", "r2", "both", "r2_both"} {
+		t.Run(mode, func(t *testing.T) {
+			called := generatedPNGQuantFixture(t, compressed, false)
+			s, remote, prefix := generatedPNGStorageFixture(t, mode)
+			s.initImageSync()
+			cfg := s.imageStorageSettings()
+			if !cfg.CompressReferenceBeforeUpload || !cfg.CompressGeneratedBeforeUpload {
+				t.Fatal("existing storage should default to compression")
+			}
+			cfg.CompressGeneratedBeforeUpload = false
+			if mode == "local" {
+				cfg.Enabled = false
+			}
+			body, err := json.Marshal(map[string]any{"image_storage": cfg})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodPost, "/api/settings", bytes.NewReader(body))
+			req.Header.Set("Authorization", "Bearer admin-key")
+			rec := httptest.NewRecorder()
+			s.handleSettings(rec, req)
+			if rec.Code != http.StatusOK || s.imageGenerationOptions().DisableReferenceCompression {
+				t.Fatalf("switch did not take effect: HTTP %d", rec.Code)
+			}
+			saved := readJSONFile(filepath.Join(s.root, "config.json"), map[string]any{})
+			storage, ok := saved["image_storage"].(map[string]any)
+			if !ok || storage["compress_reference_before_upload"] != true || storage["compress_generated_before_upload"] != false || storage["compress_before_upload"] != nil {
+				t.Fatal("independent compression settings did not persist")
+			}
+			stored, err := s.storeImage(t.Context(), "http://app.test", original)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if target := cfg.syncTarget(); target != "" {
+				if worked, err := s.syncNextImage(t.Context(), s.imageStorageSettings(), target); !worked || err != nil {
+					t.Fatalf("background sync: worked=%v err=%v", worked, err)
+				}
+			}
+			if !bytes.Equal(stored.Data, original) || (remote != nil && !bytes.Equal(remote[prefix+stored.Rel], original)) {
+				t.Fatal("storage did not retain the original PNG")
+			}
+			if mode == "local" {
+				data, err := os.ReadFile(filepath.Join(s.imagesDir, filepath.FromSlash(stored.Rel)))
+				if err != nil || !bytes.Equal(data, original) {
+					t.Fatalf("local file did not retain the original PNG: %v", err)
+				}
+			}
+			if _, err := os.Stat(called); !os.IsNotExist(err) {
+				t.Fatal("pngquant invoked with compression off")
+			}
+		})
 	}
 }
 
@@ -99,21 +193,54 @@ func TestGeneratedPNGCompressionMatchesStoredAndInlineBytes(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			calledFile := generatedPNGQuantFixture(t, compressed, false)
 			s, remote, prefix := generatedPNGStorageFixture(t, mode)
-			stored, err := s.storeImage(context.Background(), "http://app.test", original)
+			s.initImageSync()
+			ctx := timedImageRequest(httptest.NewRequest("POST", "/v1/images/edits", nil)).Context()
+			stored, err := s.storeImage(ctx, "http://app.test", original)
 			if err != nil {
 				t.Fatal(err)
 			}
+			detail := map[string]any{}
+			total := imageTimingFrom(ctx).write(detail)
+			timing := detail["image_timing"].(map[string]int64)
+			dual := mode == "both" || mode == "r2_both"
+			for key, want := range map[string]bool{
+				"store_index_ms": true, "store_write_ms": dual || mode == "local",
+				"store_remote_ms": !dual && mode != "local", "store_compress_ms": !dual && mode != "local", "store_compress_queue_ms": !dual && mode != "local",
+			} {
+				if _, ok := timing[key]; ok != want {
+					t.Errorf("expected %s present=%t in %v", key, want, timing)
+				}
+			}
+			if timing["overlap_ms"] != 0 || timing["store_ms"]+timing["other_ms"] != total {
+				t.Errorf("storage details counted twice: total=%d timing=%v", total, timing)
+			}
 			want := compressed
-			if mode == "local" {
+			if cfg := s.imageStorageSettings(); cfg.syncTarget() != "" {
 				want = original
+				if _, err := os.Stat(calledFile); !os.IsNotExist(err) {
+					t.Fatal("compressed the local copy before background sync")
+				}
+				initial, err := s.readStoredImage(t.Context(), stored.Rel)
+				if err != nil || !bytes.Equal(initial, original) {
+					t.Fatal("original not immediately available")
+				}
+				if worked, err := s.syncNextImage(t.Context(), cfg, cfg.syncTarget()); !worked || err != nil {
+					t.Fatalf("background sync: worked=%v err=%v", worked, err)
+				}
 			}
 			if !bytes.Equal(stored.Data, want) {
 				t.Fatal("inline API bytes differ from stored bytes")
 			}
+			if mode == "local" {
+				want = compressed
+				if entry := s.imageIndex()[stored.Rel]; entry.WebDAV || entry.R2 {
+					t.Fatal("local background compression created a remote reference")
+				}
+			}
 			if entry := s.imageIndex()[stored.Rel]; entry.Size != int64(len(want)) {
 				t.Fatalf("stored size=%d, want=%d", entry.Size, len(want))
 			}
-			if remote != nil && !bytes.Equal(remote[prefix+stored.Rel], want) {
+			if remote != nil && !bytes.Equal(remote[prefix+stored.Rel], compressed) {
 				t.Fatal("remote upload did not use compressed bytes")
 			}
 			if mode == "local" || mode == "both" || mode == "r2_both" {
@@ -122,12 +249,102 @@ func TestGeneratedPNGCompressionMatchesStoredAndInlineBytes(t *testing.T) {
 					t.Fatalf("local bytes do not match API bytes: %v", err)
 				}
 			}
-			_, err = os.Stat(calledFile)
-			if mode == "local" && !os.IsNotExist(err) {
-				t.Fatalf("local-only storage invoked pngquant: %v", err)
+			if _, err := os.Stat(calledFile); err != nil {
+				t.Fatalf("storage did not invoke pngquant: %v", err)
 			}
-			if mode != "local" && err != nil {
-				t.Fatalf("remote storage did not invoke pngquant: %v", err)
+		})
+	}
+}
+
+func TestRemotePNGPreparedDuringSSEAndPublishedOnceConfirmed(t *testing.T) {
+	original, compressed := generatedPNGCompressionFixture(t)
+	for _, tc := range []struct {
+		mode     string
+		replaced bool
+	}{{"r2", false}, {"webdav", false}, {"webdav", true}} {
+		t.Run(fmt.Sprintf("%s/replaced=%t", tc.mode, tc.replaced), func(t *testing.T) {
+			called := generatedPNGQuantFixture(t, compressed, false)
+			s, remote, prefix := generatedPNGStorageFixture(t, tc.mode)
+			replacement := testPNG(t)
+			cfg := s.imageStorageSettings()
+			cfg.PublicBaseURL = "https://cdn.example.test/images"
+			s.cfg.Extra["image_storage"] = cfg
+			s.initImageSync()
+			ctx, cancel := context.WithTimeout(timedImageRequest(httptest.NewRequest("POST", "/v1/images/edits", nil)).Context(), 5*time.Second)
+			defer cancel()
+			ctx, finish := withImageRequestState(ctx)
+			defer finish()
+			lease, release := context.WithCancel(ctx)
+			defer release()
+			metrics := imageTimingFrom(ctx)
+			client := &UpstreamClient{client: upstreamDoerFunc(func(req *fhttp.Request) (*fhttp.Response, error) {
+				switch req.URL.Path {
+				case "/backend-api/files/first/download":
+					return upstreamTestResponse(200, `{"download_url":"https://storage.test/first"}`), nil
+				case "/first":
+					return upstreamTestResponse(200, string(original)), nil
+				case "/backend-api/files/next/download":
+					return upstreamTestResponse(200, `{"download_url":"https://storage.test/next"}`), nil
+				case "/next":
+					return upstreamTestResponse(200, string(replacement)), nil
+				}
+				return nil, fmt.Errorf("unexpected request %s", req.URL.Path)
+			})}
+			r, w := io.Pipe()
+			defer w.Close()
+			result := make(chan []upstreamImageResult, 1)
+			go func() {
+				items, err := client.readImageTurn(lease, r, "edit", nil, s.imageGenerationOptions())
+				if err != nil {
+					t.Errorf("SSE: %v", err)
+				}
+				result <- items
+			}()
+			fmt.Fprintf(w, "data: {\"conversation_id\":\"turn\"}\n\ndata: %s\n\n", sseToolImage)
+			for {
+				metrics.mu.Lock()
+				_, ready := metrics.values["png_precompress_ms"]
+				metrics.mu.Unlock()
+				if ready {
+					break
+				}
+				select {
+				case <-ctx.Done():
+					t.Fatal("PNG preparation did not finish while SSE was open")
+				case <-time.After(5 * time.Millisecond):
+				}
+			}
+			if len(remote) != 0 || len(s.imageIndex()) != 0 {
+				t.Fatal("candidate was published before final confirmation")
+			}
+			if tc.replaced {
+				fmt.Fprintf(w, "data: %s\n\n", strings.Replace(sseToolImage, "://first", "://next", 1))
+			}
+			fmt.Fprint(w, "data: [DONE]\n\n")
+			items := <-result
+			release()
+			if tc.replaced {
+				if len(items) != 1 || items[0].preparedPNG != nil || !bytes.Equal(items[0].Bytes, replacement) ||
+					metrics.values["sse_prefetch_discarded"] != 1 || len(remote) != 0 {
+					t.Fatal("reused or published the obsolete candidate")
+				}
+				return
+			}
+			if len(items) != 1 || !bytes.Equal(items[0].Bytes, original) {
+				t.Fatal("downloaded bytes changed")
+			}
+			stored, err := s.storeImageResult(ctx, "https://app.test", items[0])
+			if err != nil || stored.URL != "https://cdn.example.test/images/"+stored.Rel || !bytes.Equal(stored.Data, compressed) ||
+				len(remote) != 1 || !bytes.Equal(remote[prefix+stored.Rel], compressed) {
+				t.Fatalf("incorrect remote result: %s err=%v", stored.URL, err)
+			}
+			if calls, err := os.ReadFile(called); err != nil || string(calls) != "called\n" {
+				t.Fatalf("pngquant calls: %q, err=%v", calls, err)
+			}
+			p := items[0].preparedPNG
+			if _, ok := metrics.values["store_compress_ms"]; ok || metrics.values["png_after_sse_ms"] != 0 ||
+				p == nil || metrics.values["png_sse_overlap_ms"] != p.finished.Sub(p.started).Milliseconds() {
+				t.Fatalf("incorrect compression overlap: %v", metrics.values)
 			}
 		})
 	}
@@ -135,16 +352,33 @@ func TestGeneratedPNGCompressionMatchesStoredAndInlineBytes(t *testing.T) {
 
 func TestGeneratedPNGCompressionFailureKeepsOriginal(t *testing.T) {
 	original, _ := generatedPNGCompressionFixture(t)
-	for _, mode := range []string{"webdav", "r2_both"} {
+	for _, mode := range []string{"local", "webdav", "r2", "both", "r2_both"} {
 		t.Run(mode, func(t *testing.T) {
 			generatedPNGQuantFixture(t, nil, true)
-			s, remote, prefix := generatedPNGStorageFixture(t, mode)
+			s, remote, _ := generatedPNGStorageFixture(t, mode)
+			s.initImageSync()
 			stored, err := s.storeImage(context.Background(), "http://app.test", original)
+			if mode == "webdav" || mode == "r2" {
+				if !errors.Is(err, errGeneratedPNGCompression) || len(remote) != 0 || stored.URL != "" || len(s.imageIndex()) != 0 {
+					t.Fatalf("compression failure published original: %v", err)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !bytes.Equal(stored.Data, original) || !bytes.Equal(remote[prefix+stored.Rel], original) {
-				t.Fatal("compression failure did not preserve original")
+			cfg := s.imageStorageSettings()
+			target := cfg.syncTarget()
+			cfg.CompressGeneratedBeforeUpload = false
+			if worked, err := s.syncNextImage(t.Context(), cfg, target); !worked || err != nil {
+				t.Fatalf("background processing: worked=%v err=%v", worked, err)
+			}
+			if pending, err := s.store.imageSyncPending(stored.Rel); err != nil || pending != (mode != "local") || len(remote) != 0 {
+				t.Fatalf("wrong retry state: pending=%v err=%v objects=%d", pending, err, len(remote))
+			}
+			data, err := s.readStoredImage(t.Context(), stored.Rel)
+			if err != nil || !bytes.Equal(data, original) || !bytes.Equal(stored.Data, original) {
+				t.Fatalf("local fallback did not preserve original: %v", err)
 			}
 			if s.imageIndex()[stored.Rel].Size != int64(len(original)) {
 				t.Fatal("fallback image size does not match original")
@@ -160,8 +394,10 @@ func TestGeneratedPNGCompressionOnHistoricalSync(t *testing.T) {
 			generatedPNGQuantFixture(t, compressed, false)
 			s, remote, prefix := generatedPNGStorageFixture(t, mode)
 			remoteSettings := s.imageStorageSettings()
+			remoteSettings.CompressReferenceBeforeUpload = false
 			localSettings := remoteSettings
 			localSettings.Mode = "local"
+			localSettings.CompressGeneratedBeforeUpload = false
 			s.cfg.Extra["image_storage"] = localSettings
 			rel, _, err := s.saveImageWithBaseURL(context.Background(), "http://app.test", original)
 			if err != nil {
@@ -187,13 +423,14 @@ func TestGeneratedPNGCompressionOnHistoricalSync(t *testing.T) {
 }
 
 func TestGeneratedPNGCompressionRejectsInvalidOutput(t *testing.T) {
-	original, _ := generatedPNGCompressionFixture(t)
+	original, compressed := generatedPNGCompressionFixture(t)
 	for _, tc := range []struct {
 		name   string
 		output []byte
 	}{
 		{name: "not smaller", output: original},
 		{name: "invalid png", output: []byte("invalid")},
+		{name: "truncated after header", output: compressed[:len(compressed)-12]},
 		{name: "different dimensions", output: testPNG(t)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

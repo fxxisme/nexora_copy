@@ -89,7 +89,7 @@ func (reader *imageSourceReader) lookupPublicAddresses(ctx context.Context, host
 			return ips, nil
 		}
 		reason, retry := imageDNSReason(err)
-		if !retry || attempts >= len(imageDNSAttempts) {
+		if !retry || !imageRetriesEnabled(ctx) || attempts >= len(imageDNSAttempts) {
 			return nil, failure(reason)
 		}
 		traceLogf(ctx, "reference DNS retry reason=%s elapsed_ms=%d", reason, time.Since(started).Milliseconds())

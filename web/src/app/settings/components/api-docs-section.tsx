@@ -311,6 +311,15 @@ export function ApiDocsSection() {
         </div>
       </div>
 
+      <div className="space-y-1 text-xs leading-5 text-stone-600">
+        <h3 className="font-medium text-stone-900">/v1 错误响应</h3>
+        <p>
+          请求失败时，<code>message</code> 与 <code>error.message</code> 内容一致，可直接展示。
+          请根据 HTTP 状态和 <code>error.code</code> 判断错误，使用响应头 <code>X-Request-Id</code> 排查问题。
+          流式请求开始后，请读取错误事件。
+        </p>
+      </div>
+
       <div className="space-y-3">
         {docs.map((item) => {
           const Icon = item.icon;

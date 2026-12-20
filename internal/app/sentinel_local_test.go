@@ -137,7 +137,7 @@ func TestLiveLocalSentinelConversation(t *testing.T) {
 	if os.Getenv("CHATGPT2API_LIVE_ACCOUNT_DIAG") == "1" {
 		diagCtx, diagCancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer diagCancel()
-		payload, err := client.getJSON(diagCtx, "GET", "/backend-api/accounts/check/v4-2023-04-27?timezone_offset_min=-480", nil, nil)
+		payload, err := client.getJSON(diagCtx, "GET", client.accountCheckURL(), nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"time"
 )
 
 var taskCodec = newStructSQLCodec[ImageTask]()
@@ -27,6 +28,8 @@ func (s *Store) migrateImageTaskRows() error {
 	definitions = append(definitions, "PRIMARY KEY (owner_id,id)")
 	for _, stmt := range []string{
 		"CREATE TABLE IF NOT EXISTS app_image_tasks (" + strings.Join(definitions, ",") + ")",
+		taskResultSchema,
+		"CREATE INDEX IF NOT EXISTS app_image_task_ordinal_idx ON app_image_tasks(ordinal,owner_id,id)",
 		"CREATE INDEX IF NOT EXISTS app_image_task_owner_status_idx ON app_image_tasks (owner_id,status)",
 		"CREATE INDEX IF NOT EXISTS app_image_task_active_idx ON app_image_tasks (ordinal,owner_id,id) WHERE status IN ('running','queued','pending')",
 		"CREATE TABLE IF NOT EXISTS app_image_task_owners (owner_id TEXT PRIMARY KEY, version BIGINT NOT NULL DEFAULT 0)",
@@ -65,7 +68,8 @@ func (s *Store) migrateImageTaskRows() error {
 	return tx.Commit()
 }
 func (s *Store) readImageTaskRows(q rowQueryer, suffix string, args ...any) ([]ImageTask, error) {
-	rows, err := q.Query("SELECT "+taskCodec.columns()+" FROM app_image_tasks "+suffix, args...)
+	defer s.monitorDB("tasks.query", time.Now())
+	rows, err := q.Query("SELECT "+s.taskReadColumns()+" FROM app_image_tasks "+suffix, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -98,16 +102,19 @@ func (s *Store) loadImageTaskRowsTx(tx *sql.Tx, owner, id string) ([]ImageTask, 
 	return s.readImageTaskRows(tx, query, owner, id)
 }
 func (s *Store) insertImageTaskTx(tx *sql.Tx, task ImageTask, ordinal int64) error {
-	values, err := taskCodec.values(task)
+	values, err := taskRowValues(task)
 	if err != nil {
 		return err
 	}
 	values = append([]any{ordinal}, values...)
 	_, err = tx.Exec("INSERT INTO app_image_tasks (ordinal,"+taskCodec.columns()+") VALUES ("+s.placeholders(len(values), 1)+")", values...)
-	return err
+	if err != nil || len(task.Data) == 0 {
+		return err
+	}
+	return s.replaceTaskResults(tx, task)
 }
 func (s *Store) saveImageTaskTx(tx *sql.Tx, task ImageTask) error {
-	values, err := taskCodec.values(task)
+	values, err := taskRowValues(task)
 	if err != nil {
 		return err
 	}
@@ -117,7 +124,10 @@ func (s *Store) saveImageTaskTx(tx *sql.Tx, task ImageTask) error {
 	}
 	values = append(values, task.OwnerID, task.ID)
 	_, err = tx.Exec("UPDATE app_image_tasks SET "+strings.Join(sets, ",")+" WHERE owner_id="+s.bind(len(values)-1)+" AND id="+s.bind(len(values)), values...)
-	return err
+	if err != nil {
+		return err
+	}
+	return s.replaceTaskResults(tx, task)
 }
 func (s *Store) updateImageTask(owner, id string, mutate func(*ImageTask) bool) (bool, error) {
 	tx, err := s.db.Begin()

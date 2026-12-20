@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestRecoverUnfinishedTasksRejectsUnreadableTaskData(t *testing.T) {
@@ -92,14 +93,15 @@ func TestRecoverUnfinishedTaskFinishesCallLog(t *testing.T) {
 	if err := store.SaveTasks([]ImageTask{task}); err != nil {
 		t.Fatal(err)
 	}
-	callID := s.logCallStart(context.Background(), &Identity{ID: "admin", Role: "admin"}, "/api/image-tasks/generations", task.Model, "文生图任务", "prompt", task.ID)
+	requestID := s.logCallStart(context.Background(), &Identity{ID: "admin", Role: "admin"}, "/api/image-tasks/generations", task.Model, "文生图任务", "prompt", task.ID)
 	if err := s.recoverUnfinishedTasks(); err != nil {
 		t.Fatal(err)
 	}
 	items := s.logSvc.listFiltered("call", "", "", "failed", "", "", "", 10)
-	if len(items) != 1 || items[0]["id"] != callID {
+	if len(items) != 1 || !expectedImageRequestID.MatchString(requestID) {
 		t.Fatalf("recovered call logs = %+v", items)
 	}
+	assertCallLogRequestID(t, items[0], requestID)
 	detail := items[0]["detail"].(map[string]any)
 	if detail["task_id"] != task.ID || detail["status"] != "failed" || detail["error"] != "server restarted" || detail["request_text"] != "prompt" {
 		t.Fatalf("recovered call detail = %+v", detail)
@@ -116,15 +118,21 @@ func TestRecoverSettledTaskWithUnfinishedLog(t *testing.T) {
 	if _, err := store.db.Exec("INSERT INTO app_image_tasks (owner_id,id,data,status) VALUES ('admin','old','not json','error')"); err != nil {
 		t.Fatal(err)
 	}
-	for range 2 {
-		s.logCallStart(t.Context(), &Identity{ID: "admin"}, "/api/image-tasks/edits", "image", "图生图任务", "prompt", "done")
-	}
+	s.logSvc.addWithID("legacy-row", "call", "图生图任务开始", map[string]any{
+		"endpoint": "/api/image-tasks/edits", "status": "started", "task_id": "done", "subject_id": "admin",
+		"call_id": "legacy-row", "request_id": "original-request",
+	})
+	s.logCallStart(t.Context(), &Identity{ID: "admin"}, "/api/image-tasks/edits", "image", "图生图任务", "prompt", "done")
 	s.logCallStart(t.Context(), &Identity{ID: "other"}, "/api/image-tasks/edits", "image", "图生图任务", "prompt", "done")
 	if err := s.recoverUnfinishedTasks(); err != nil {
 		t.Fatal(err)
 	}
 	if got := s.logSvc.listFiltered("call", "", "", "success", "", "", "", 10); len(got) != 2 {
 		t.Fatalf("expected two completed calls, got %v", got)
+	}
+	page, err := s.logSvc.listPage(logQuery{requestID: "original-request", status: "success"}, 1, 10)
+	if err != nil || len(page.Items) != 1 || page.Items[0]["id"] != "legacy-row" {
+		t.Fatalf("legacy log lost its request ID or row ID: %+v %v", page, err)
 	}
 	if got := s.logSvc.listFiltered("call", "", "", "started", "", "", "", 10); len(got) != 1 {
 		t.Fatalf("unrelated owner changed: %v", got)
@@ -133,11 +141,11 @@ func TestRecoverSettledTaskWithUnfinishedLog(t *testing.T) {
 
 func TestCleanupOldTasksReportsStorageFailure(t *testing.T) {
 	store := NewStore(filepath.Join(t.TempDir(), "data"))
-	s := &Server{store: store, cfg: Config{ImageRetentionDays: 1}}
+	s := &Server{store: store, cfg: Config{LogRetentionDays: 1}}
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.cleanupOldTasks(); err == nil || !strings.Contains(err.Error(), "清理过期图片任务失败") {
+	if err := s.cleanupExpiredData(t.Context(), time.Now()); err == nil || !strings.Contains(err.Error(), "清理过期图片任务失败") {
 		t.Fatalf("cleanup error = %v", err)
 	}
 }

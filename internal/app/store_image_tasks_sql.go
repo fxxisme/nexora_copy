@@ -2,7 +2,6 @@ package app
 
 import (
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -15,45 +14,6 @@ func (s *Store) saveImageTasksTx(tx *sql.Tx, tasks []ImageTask) error {
 		if err := s.saveImageTaskTx(tx, task); err != nil {
 			return err
 		}
-	}
-	return nil
-}
-
-func (s *Store) loadAuthKeyTx(tx *sql.Tx, id string) (UserKey, bool, error) {
-	if err := lockCollectionRows(s, tx, "auth_keys"); err != nil {
-		return UserKey{}, false, err
-	}
-	query := "SELECT payload FROM app_auth_keys WHERE key_id = " + s.bind(1)
-	if s.backend == "postgres" {
-		query += " FOR UPDATE"
-	}
-	var payload string
-	if err := tx.QueryRow(query, id).Scan(&payload); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return UserKey{}, false, nil
-		}
-		return UserKey{}, false, err
-	}
-	var key UserKey
-	if err := json.Unmarshal([]byte(payload), &key); err != nil {
-		return UserKey{}, false, fmt.Errorf("decode auth key %q: %w", id, err)
-	}
-	return normalizeKeys([]UserKey{key})[0], true, nil
-}
-
-func (s *Store) saveAuthKeyTx(tx *sql.Tx, key UserKey) error {
-	data, err := json.Marshal(key)
-	if err != nil {
-		return err
-	}
-	result, err := tx.Exec("UPDATE app_auth_keys SET payload = "+s.bind(1)+" WHERE key_id = "+s.bind(2), string(data), key.ID)
-	if err != nil {
-		return err
-	}
-	if affected, err := result.RowsAffected(); err != nil {
-		return err
-	} else if affected != 1 {
-		return fmt.Errorf("user key %q was not updated", key.ID)
 	}
 	return nil
 }
@@ -73,8 +33,8 @@ func updateImageTaskQuota(key *UserKey, n int, refund bool) {
 	key.ImageTotalUsed += n
 }
 
-func imageTaskQuotaAvailable(key UserKey, n int) bool {
-	resetPeriods(&key)
+func imageTaskQuotaAvailable(key *UserKey, n int) bool {
+	resetPeriods(key)
 	return enough(key.ImageDailyQuota, key.ImageDailyUsed, key.ImageDailyUnlimited, n) &&
 		enough(key.ImageMonthlyQuota, key.ImageMonthlyUsed, key.ImageMonthlyUnlimited, n) &&
 		enough(key.ImageTotalQuota, key.ImageTotalUsed, key.ImageTotalUnlimited, n)
@@ -109,14 +69,14 @@ func (s *Store) chargeImageTask(ownerID, taskID string, n int, unlimited bool) (
 	var key UserKey
 	if !unlimited {
 		var ok bool
-		key, ok, err = s.loadAuthKeyTx(tx, ownerID)
+		key, ok, err = s.loadQuotaTx(tx, ownerID)
 		if err != nil {
 			return false, err
 		}
 		if !ok {
 			return false, errors.New("user key not found")
 		}
-		if !imageTaskQuotaAvailable(key, n) {
+		if !imageTaskQuotaAvailable(&key, n) {
 			return false, nil
 		}
 		updateImageTaskQuota(&key, n, false)
@@ -130,7 +90,7 @@ func (s *Store) chargeImageTask(ownerID, taskID string, n int, unlimited bool) (
 		return false, err
 	}
 	if !unlimited {
-		if err := s.saveAuthKeyTx(tx, key); err != nil {
+		if err := s.saveQuotaTx(tx, key); err != nil {
 			return false, err
 		}
 	}
@@ -168,7 +128,7 @@ func (s *Store) settleImageTaskWithQuota(ownerID, taskID, status, errText string
 		refund = task.ChargedCount
 	}
 	if refund > 0 && ownerID != "admin" {
-		key, ok, err := s.loadAuthKeyTx(tx, ownerID)
+		key, ok, err := s.loadQuotaTx(tx, ownerID)
 		if err != nil {
 			return false, err
 		}
@@ -176,7 +136,7 @@ func (s *Store) settleImageTaskWithQuota(ownerID, taskID, status, errText string
 			return false, errors.New("user key not found")
 		}
 		updateImageTaskQuota(&key, refund, true)
-		if err := s.saveAuthKeyTx(tx, key); err != nil {
+		if err := s.saveQuotaTx(tx, key); err != nil {
 			return false, err
 		}
 	}
@@ -209,6 +169,22 @@ func (s *Store) settleImageTaskWithQuota(ownerID, taskID, status, errText string
 	if err := s.saveImageTasksTx(tx, tasks); err != nil {
 		return false, err
 	}
+	// A canceled task must not publish any staged files into the user's works.
+	if status == "success" || status == "partial_success" {
+		args := []any{ownerID, task.Mode == "edit"}
+		for _, item := range data {
+			if rel, ok := item["image_rel"].(string); ok && rel != "" {
+				args = append(args, rel)
+			}
+		}
+		if len(args) > 2 {
+			_, err := tx.Exec("UPDATE app_image_index SET owner_id="+s.bind(1)+", is_edit="+s.bind(2)+
+				" WHERE owner_id='' AND rel IN ("+s.placeholders(len(args)-2, 3)+")", args...)
+			if err != nil {
+				return false, err
+			}
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return false, err
 	}
@@ -239,7 +215,7 @@ func (s *Store) recoverImageTask(ownerID, taskID string) (string, error) {
 	task.Error = "server restarted"
 	refund := task.ChargedCount
 	if refund > 0 && !task.QuotaSettled && ownerID != "admin" {
-		key, ok, err := s.loadAuthKeyTx(tx, ownerID)
+		key, ok, err := s.loadQuotaTx(tx, ownerID)
 		if err != nil {
 			return "", err
 		}
@@ -247,7 +223,7 @@ func (s *Store) recoverImageTask(ownerID, taskID string) (string, error) {
 			task.Error = fmt.Sprintf("server restarted; user key not found, skipped refund of %d", refund)
 		} else {
 			updateImageTaskQuota(&key, refund, true)
-			if err := s.saveAuthKeyTx(tx, key); err != nil {
+			if err := s.saveQuotaTx(tx, key); err != nil {
 				return "", err
 			}
 		}
@@ -295,7 +271,7 @@ func (s *Store) refundLegacyTerminalTask(owner, id string, charged int) error {
 	if tasks[0].ChargedCount > 0 {
 		charged = min(charged, tasks[0].ChargedCount)
 	}
-	key, ok, err := s.loadAuthKeyTx(tx, owner)
+	key, ok, err := s.loadQuotaTx(tx, owner)
 	if err != nil {
 		return err
 	}
@@ -303,7 +279,7 @@ func (s *Store) refundLegacyTerminalTask(owner, id string, charged int) error {
 		return errors.New("user key not found")
 	}
 	updateImageTaskQuota(&key, charged, true)
-	if err := s.saveAuthKeyTx(tx, key); err != nil {
+	if err := s.saveQuotaTx(tx, key); err != nil {
 		return err
 	}
 	tasks[0].ChargedCount, tasks[0].QuotaSettled = 0, true

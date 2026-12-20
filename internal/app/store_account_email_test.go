@@ -67,7 +67,7 @@ func TestAccountEmailUniqueMigration(t *testing.T) {
 				(11,0,'a','first',' Owner@example.com ','active',2),
 				(12,1,'b','second','owner@example.com','disabled',3)`)
 			exec("INSERT INTO app_account_history(account_id,changed_at,previous_status,next_status,reason) VALUES(11,'now','active','abnormal','test')")
-			exec("INSERT INTO app_image_account_leases VALUES('lease',11,123456)")
+			exec("INSERT INTO app_image_account_leases(id,account_id,expires_at) VALUES('lease',11,123456)")
 			for range 2 {
 				if err := s.migrateStructuredAccounts(); err != nil {
 					t.Fatal(err)

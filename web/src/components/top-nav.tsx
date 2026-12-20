@@ -21,7 +21,6 @@ const adminNavItems = [
   { href: "/accounts", label: "账号管理", icon: UserRound },
   { href: "/register", label: "注册账号", icon: UserRoundPlus },
   { href: "/logs", label: "日志管理", icon: Activity },
-  { href: "/image-manager", label: "图片管理", icon: Images },
   { href: "/gallery", label: "画廊", icon: Images },
   { href: "/keys", label: "用户密钥", icon: KeyRound },
   { href: "/settings", label: "系统设置", icon: Settings2 },

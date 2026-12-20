@@ -95,16 +95,24 @@ func (s *Store) accountHealth(ctx context.Context, limit int, now time.Time) (ac
 		SELECT account_id, COUNT(*) AS used FROM app_image_account_leases
 		WHERE expires_at > ` + s.bind(1) + ` GROUP BY account_id
 	), pool AS (
-		SELECT status,type,quota,image_quota_unknown,last_refresh_error,COALESCE(used,0) AS occupied,
-		CASE WHEN ` + imageEligibleSQL(s.bind(2)) + ` THEN CAST(` + s.bind(3) + ` AS BIGINT)-COALESCE(used,0) ELSE 0 END AS free
+		SELECT status,type,last_refresh_error,` + imageQuotaSummaryColumns + `,
+		SUM(COALESCE(used,0)) OVER (PARTITION BY image_identity) AS occupied,
+		MAX(CASE WHEN ` + imageEligibleSQL(s.bind(2), s.bind(3)) + ` THEN CAST(` + s.bind(4) + ` AS BIGINT) ELSE 0 END)
+			OVER (PARTITION BY image_identity) AS slot_limit,
+		MAX(CASE WHEN ` + imagePeerBlockedSQL(s.bind(5), s.bind(6)) + ` OR image_success_cooldown_until_ms>` + s.bind(7) + ` THEN 1 ELSE 0 END)
+			OVER (PARTITION BY image_identity) AS blocked
 		FROM app_account_records a LEFT JOIN busy ON busy.account_id=a.id
+	), capacity AS (
+		SELECT *, (CASE WHEN blocked=1 OR quota_rank<>1 THEN 0 WHEN shared_quota<slot_limit THEN shared_quota ELSE slot_limit END)-occupied AS free
+		FROM pool
 	)
-	SELECT COUNT(CASE WHEN free>0 THEN 1 END), COUNT(CASE WHEN occupied>0 THEN 1 END),
-	COALESCE(SUM(CASE WHEN free>0 THEN free ELSE 0 END),0), COALESCE(SUM(occupied),0),
+	SELECT COUNT(CASE WHEN free>0 THEN 1 END), COUNT(CASE WHEN quota_rank=1 AND occupied>0 THEN 1 END),
+	COALESCE(SUM(CASE WHEN free>0 THEN free ELSE 0 END),0), COALESCE(SUM(CASE WHEN quota_rank=1 THEN occupied ELSE 0 END),0),
 	COUNT(CASE WHEN last_refresh_error<>'' THEN 1 END), COUNT(*), COUNT(CASE WHEN status='active' THEN 1 END),
 	` + accountQuotaStatsSQL + `
-	FROM pool`
-	err := s.db.QueryRowContext(ctx, query, now.UnixMilli(), now.UTC().Format(time.RFC3339Nano), limit).
+	FROM capacity`
+	utc := now.UTC().Format(time.RFC3339Nano)
+	err := s.db.QueryRowContext(ctx, query, now.UnixMilli(), now.Unix(), utc, limit, now.UnixMilli(), utc, now.UnixMilli()).
 		Scan(&stats.Available, &stats.InUse, &stats.FreeSlots, &stats.UsedSlots, &stats.RefreshFailed, &stats.Total, &stats.Active, &stats.Unknown, &stats.Remaining, &stats.Unlimited)
 	stats.Uncounted = stats.Unknown + stats.Unlimited
 	if err != nil {

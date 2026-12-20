@@ -412,9 +412,11 @@ func TestImagePollRetriesTemporaryStatuses(t *testing.T) {
 			return upstreamTestResponse(200, `{"mapping":{"image":{"message":{"author":{"role":"tool"},"metadata":{"async_task_type":"image_gen"},"content":{"content_type":"multimodal_text","parts":[{"asset_pointer":"file-service://file_generated"}]}}}}}`), nil
 		}
 	})}
-	files, _, err := client.pollImageIDsWithError(context.Background(), "conversation-1", time.Second, time.Millisecond, 0)
-	if requests != 4 || len(files) != 1 || files[0] != "file_generated" || err != nil {
-		t.Fatalf("poll requests=%d files=%v err=%v, want 4 requests and generated file", requests, files, err)
+	metrics := &imageTimings{started: time.Now(), values: map[string]int64{}}
+	ctx := context.WithValue(t.Context(), imageTimingKey{}, metrics)
+	files, _, err := client.pollImageIDsWithError(ctx, "conversation-1", time.Second, time.Millisecond, 0)
+	if requests != 4 || len(files) != 1 || files[0] != "file_generated" || err != nil || metrics.values["poll_errors"] != 3 || metrics.values["poll_found"] != 1 {
+		t.Fatalf("poll requests=%d files=%v err=%v metrics=%v, want 3 errors then generated file", requests, files, err, metrics.values)
 	}
 }
 

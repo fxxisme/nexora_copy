@@ -11,7 +11,7 @@ import (
 	"strings"
 )
 
-var accountCodec = newStructSQLCodec[Account]("id", "image_inflight")
+var accountCodec = newStructSQLCodec[Account]("id", "image_inflight", "has_refresh_token")
 
 const servingAccountSQL = "access_token<>'' AND status IN ('active','limited')"
 
@@ -32,6 +32,7 @@ func accountProjection(names ...string) structSQLCodec[Account] {
 var dispatchAccountCodec = accountProjection(
 	"access_token", "email", "type", "source_type", "group_id", "proxy", "fp", "default_model_slug",
 	"status", "status_reason", "import_pending_status", "quota", "image_quota_unknown", "quota_checked_at", "rate_limited_at", "is_signup_token",
+	"account_id", "user_id", "client_id", "last_success_at", "last_refresh_at", "last_error_at", "quota_confirmed_at", "restore_at", "rate_limit_reset_at",
 )
 
 var quotaWatchCodec = accountProjection(
@@ -43,8 +44,12 @@ var quotaWatchCodec = accountProjection(
 
 var accountListCodec = func() structSQLCodec[Account] {
 	var codec structSQLCodec[Account]
-	for _, field := range accountCodec.fields {
+	for _, field := range newStructSQLCodec[Account]().fields {
 		switch field.name {
+		case "has_refresh_token":
+			// Only fetch the presence flag, never the token itself.
+			field.name = "TRIM(COALESCE(refresh_token, '')) <> '' AS has_refresh_token"
+			codec.fields = append(codec.fields, field)
 		case "status_reason", "last_refresh_at", "last_refresh_error", "last_success_at", "consecutive_failures", "last_error", "last_error_at":
 			codec.fields = append(codec.fields, field)
 		case "group_id", "proxy", "type", "source_type", "is_signup_token", "status", "quota", "image_quota_baseline", "image_quota_unknown", "quota_confirmed_at", "last_confirmed_quota", "trial_state", "trial_promo_label", "trial_checked_at", "email", "mfa_status", "mfa_secret", "password", "limits_progress", "restore_at", "window_success", "window_fail", "window_started_at", "window_reset_at", "created_at", "updated_at":
@@ -151,6 +156,11 @@ func (s *Store) migrateStructuredAccounts() error {
 			return err
 		}
 	}
+	if !existing["access_expires_unix"] || !existing["image_identity"] {
+		if err := s.addAccountDispatchFields(tx, existing); err != nil {
+			return fmt.Errorf("add account dispatch fields: %w", err)
+		}
+	}
 	if err := s.removeTokenUniqueness(tx, columns); err != nil {
 		return err
 	}
@@ -161,16 +171,23 @@ func (s *Store) migrateStructuredAccounts() error {
 		"CREATE INDEX IF NOT EXISTS app_account_created_idx ON app_account_records (created_ms)",
 		"CREATE INDEX IF NOT EXISTS app_account_page_idx ON app_account_records (" + accountPageOrder + ")",
 		"CREATE INDEX IF NOT EXISTS app_account_token_idx ON app_account_records (token_hash)",
+		"CREATE INDEX IF NOT EXISTS app_account_image_identity_idx ON app_account_records (image_identity,id)",
 		"CREATE INDEX IF NOT EXISTS app_account_receipt_idx ON app_account_records (import_receipt) WHERE import_receipt<>'' AND email IS NULL",
 		"CREATE INDEX IF NOT EXISTS app_account_image_idx ON app_account_records (status, source_type, is_signup_token, last_used_at, id)",
-		"CREATE INDEX IF NOT EXISTS app_account_dispatch_idx ON app_account_records (" + imageDispatchOrder + ") WHERE " + imageServingSQL,
+		"CREATE INDEX IF NOT EXISTS app_account_dispatch_identity_idx ON app_account_records (" + imageDispatchOrder + ") WHERE " + imageServingSQL,
 		"CREATE INDEX IF NOT EXISTS app_account_group_idx ON app_account_records (group_id)",
 		"CREATE TABLE IF NOT EXISTS app_image_account_leases (id TEXT PRIMARY KEY, account_id BIGINT NOT NULL REFERENCES app_account_records(id) ON DELETE CASCADE, expires_at BIGINT NOT NULL)",
 		"CREATE INDEX IF NOT EXISTS app_image_lease_expiry_idx ON app_image_account_leases (expires_at)",
+		"CREATE INDEX IF NOT EXISTS app_image_lease_account_idx ON app_image_account_leases (account_id,expires_at)",
 	} {
 		if _, err := tx.Exec(stmt); err != nil {
 			return err
 		}
+	}
+	// Leases held by older workers may already be generating. Count them as
+	// admitted until they are settled or expire.
+	if err := s.addMissingColumns(tx, "app_image_account_leases", "admitted BOOLEAN NOT NULL DEFAULT TRUE"); err != nil {
+		return err
 	}
 	var marker string
 	err = tx.QueryRow("SELECT name FROM app_migrations WHERE name = 'account_columns_v2'").Scan(&marker)
@@ -270,8 +287,11 @@ const (
 // Ordinary inserts and legacy imports share one statement. Migration carries
 // forward existing references and unknown timestamps instead of creating them.
 func (s *Store) insertAccountRowsTx(tx *sql.Tx, inserts []accountInsert, mode accountInsertMode) error {
+	if len(inserts) > 0 {
+		defer s.imageMiss.invalidate()
+	}
 	for batch := range slices.Chunk(inserts, 100) {
-		values := make([]any, 0, len(batch)*(3+len(accountCodec.fields)))
+		values := make([]any, 0, len(batch)*(5+len(accountCodec.fields)))
 		groups := make([]string, 0, len(batch))
 		var byOrdinal map[int64]*Account
 		if mode == insertAccountRowsWithIDs {
@@ -294,14 +314,14 @@ func (s *Store) insertAccountRowsTx(tx *sql.Tx, inserts []accountInsert, mode ac
 			if err != nil {
 				return err
 			}
-			groups = append(groups, "("+s.placeholders(3+len(fields), len(values)+1)+")")
-			values = append(values, insert.ordinal, storedAccountKey(next), accountCreatedMS(next.CreatedAt))
+			groups = append(groups, "("+s.placeholders(5+len(fields), len(values)+1)+")")
+			values = append(values, insert.ordinal, storedAccountKey(next), accountCreatedMS(next.CreatedAt), accountTokenTimes(next).ExpiresAt, imageIdentity(next))
 			values = append(values, fields...)
 			if byOrdinal != nil {
 				byOrdinal[insert.ordinal] = insert.row
 			}
 		}
-		query := "INSERT INTO app_account_records (ordinal,token_hash,created_ms," + accountCodec.columns() + ") VALUES " + strings.Join(groups, ",")
+		query := "INSERT INTO app_account_records (ordinal,token_hash,created_ms,access_expires_unix,image_identity," + accountCodec.columns() + ") VALUES " + strings.Join(groups, ",")
 		if byOrdinal == nil {
 			if _, err := tx.Exec(query, values...); err != nil {
 				return err
@@ -377,10 +397,20 @@ func (s *Store) writeAccountVersionTx(tx *sql.Tx, before Account, row *Account) 
 		args = append(args, storedAccountKey(next))
 		sets = append(sets, "token_hash="+s.bind(len(args)))
 	}
+	if next.AccessToken != before.AccessToken || !reflect.DeepEqual(before.ExpiresAt, next.ExpiresAt) {
+		args = append(args, accountTokenTimes(next).ExpiresAt)
+		sets = append(sets, "access_expires_unix="+s.bind(len(args)))
+	}
+	if next.AccessToken != before.AccessToken || ptrString(next.AccountID) != ptrString(before.AccountID) ||
+		ptrString(next.UserID) != ptrString(before.UserID) || accountEmailKey(next.Email) != accountEmailKey(before.Email) {
+		args = append(args, imageIdentity(next))
+		sets = append(sets, "image_identity="+s.bind(len(args)))
+	}
 	if len(sets) == 0 {
 		*row = next
 		return nil
 	}
+	defer s.imageMiss.invalidate()
 	updatedAt := nowISO()
 	args = append(args, updatedAt)
 	sets = append(sets, "updated_at="+s.bind(len(args)))
@@ -428,6 +458,7 @@ func (s *Store) validateAccountReferencesTx(tx *sql.Tx, before, next Account) er
 	return nil
 }
 func (s *Store) deleteAccountIDTx(tx *sql.Tx, id int64) error {
+	defer s.imageMiss.invalidate()
 	if _, err := tx.Exec("DELETE FROM app_image_account_leases WHERE account_id="+s.bind(1), id); err != nil {
 		return err
 	}
@@ -445,6 +476,7 @@ func (s *Store) UpdateAccountByEmail(email string, mutate func([]Account) []Acco
 	return s.updateAccountRecord("email", normalizeAccountEmail(email), mutate, "")
 }
 func (s *Store) updateAccountRecord(column string, value any, mutate func([]Account) []Account, importID string) error {
+	defer s.imageMiss.invalidate()
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -492,6 +524,7 @@ func (s *Store) updateAccountRecord(column string, value any, mutate func([]Acco
 }
 
 func (s *Store) updateSelectedAccounts(ctx context.Context, emails []string, mutate func([]Account)) (int, error) {
+	defer s.imageMiss.invalidate()
 	if len(emails) == 0 {
 		return 0, nil
 	}
@@ -553,6 +586,7 @@ func (s *Store) mutateIdentities(scope []int64, emails []string, mutate func([]A
 }
 
 func (s *Store) mutateAccountSet(scope []int64, emails, receipts []string, mutate func([]Account) []Account, extra func(*sql.Tx) error, mergedInto map[int64]int64) error {
+	defer s.imageMiss.invalidate()
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err

@@ -54,3 +54,40 @@ func (s *Store) addAccountCreatedMS(tx *sql.Tx) error {
 	}
 	return nil
 }
+
+// Derive the dispatch key and expiry in bounded pages on upgrade. Never
+// persist an upstream identifier or a credential in a new plaintext column.
+func (s *Store) addAccountDispatchFields(tx *sql.Tx, existing map[string]bool) error {
+	if !existing["access_expires_unix"] {
+		if _, err := tx.Exec("ALTER TABLE app_account_records ADD COLUMN access_expires_unix BIGINT NOT NULL DEFAULT 0"); err != nil {
+			return err
+		}
+	}
+	if !existing["image_identity"] {
+		if _, err := tx.Exec("ALTER TABLE app_account_records ADD COLUMN image_identity TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
+	}
+	codec := accountProjection("access_token", "expires_at", "email", "user_id", "account_id")
+	stmt, err := tx.Prepare("UPDATE app_account_records SET access_expires_unix=" + s.bind(1) + ",image_identity=" + s.bind(2) + " WHERE id=" + s.bind(3))
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	var after int64
+	for {
+		page, err := readAccountColumns(tx, codec, "WHERE id>"+s.bind(1)+" ORDER BY id LIMIT 256", after)
+		if err != nil {
+			return err
+		}
+		for _, row := range page {
+			after = row.ID
+			if _, err := stmt.Exec(accountTokenTimes(row).ExpiresAt, imageIdentity(row), row.ID); err != nil {
+				return err
+			}
+		}
+		if len(page) < 256 {
+			return nil
+		}
+	}
+}

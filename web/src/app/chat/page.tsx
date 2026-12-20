@@ -15,6 +15,7 @@ import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import {
   fetchChatAccountTypes,
+  fetchChatConversation,
   fetchModels,
   streamChat,
   type ChatAccountType,
@@ -328,7 +329,7 @@ function fromPersistedMessages(messages: ChatPersistedMessage[]): ChatMessage[] 
   }));
 }
 
-function formatTime(value: number): string {
+function formatTime(value: string | number): string {
   if (!value) return "";
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return "";
@@ -525,7 +526,9 @@ function ChatPageContent() {
     setMessages((prev) => prev.map((m) => (m.status === "streaming" ? { ...m, status: "idle" } : m)));
   }, [stopStreamPlayback]);
 
+  const selection = useRef(0);
   const resetSession = useCallback(() => {
+    selection.current++;
     abortRef.current?.abort();
     abortRef.current = null;
     setIsStreaming(false);
@@ -553,25 +556,28 @@ function ChatPageContent() {
   }, []);
 
   const handleSelect = useCallback(
-    (id: string) => {
+    async (id: string) => {
+      const request = ++selection.current;
       if (id === activeId || isStreaming) return;
-      const target = items.find((item) => item.id === id);
-      if (!target) return;
-      abortRef.current?.abort();
-      abortRef.current = null;
-      setIsStreaming(false);
-      setMessages(fromPersistedMessages(target.messages));
-      setConversationId(target.upstream_conversation_id || "");
-      setActiveId(target.id);
-      setInput("");
-      setForceSwitchAccount(false);
+      try {
+        const { item } = await fetchChatConversation(id);
+        if (request !== selection.current) return;
+        setMessages(fromPersistedMessages(item.messages));
+        setConversationId(item.upstream_conversation_id || "");
+        setActiveId(item.id);
+        setInput("");
+        setForceSwitchAccount(false);
+      } catch (error) {
+        if (request === selection.current) toast.error(error instanceof Error ? error.message : "读取会话失败");
+      }
     },
-    [activeId, isStreaming, items],
+    [activeId, isStreaming],
   );
 
   const handleDelete = useCallback(
     async (id: string) => {
       if (pendingDelete) return;
+      selection.current++;
       setPendingDelete(id);
       try {
         await removeConversation(id);
@@ -621,6 +627,7 @@ function ChatPageContent() {
     shouldStickToBottomRef.current = true;
     setMessages([...baseHistory, userMessage, assistantMessage]);
     setInput("");
+    selection.current++;
     setIsStreaming(true);
 
     const controller = new AbortController();
@@ -679,6 +686,7 @@ function ChatPageContent() {
           size: isImagePrompt ? imageSize || undefined : undefined,
           resolution: isImagePrompt ? imageResolution || undefined : undefined,
           conversation_id: conversationId || undefined,
+          conversation_local_id: savedConversationId || undefined,
           force_switch_account: switchAccount || undefined,
           account_type: requestedAccountType,
         },
@@ -750,7 +758,7 @@ function ChatPageContent() {
     }
     setUploads([]);
 
-    // done 之后一次性整条覆盖保存：包含完整历史 + upstream cid，给后端做 token 回填。
+    // 流结束后保存完整消息，账号关联由服务端维护。
     const persisted: ChatPersistedMessage[] = [
       ...toPersistedMessages(baseHistory),
       { role: "user", content: requestPrompt },

@@ -1117,7 +1117,7 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
   /**
    * 从生成结果 url 抠出 image_rel：
    *   http://host:8000/images/2026/05/21/xxx.png?t=123 → 2026/05/21/xxx.png
-   * 跟后端 image_owners.json / gallery_service 用同一份 rel 主键。
+   * 与图片归属和画廊记录共用 rel。
    */
   const extractImageRel = useCallback((url: string | undefined): string | null => {
     if (!url) return null;

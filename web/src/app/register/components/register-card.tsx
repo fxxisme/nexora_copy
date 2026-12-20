@@ -257,7 +257,8 @@ export function RegisterCard() {
               className="h-10 cursor-pointer rounded-lg border-border bg-background px-3 text-foreground"
               onClick={() => void reset()}
               disabled={isSaving || config.enabled}
-              title="重置"
+              title="重置注册统计，清空注册日志和失败记录"
+              aria-label="重置注册统计，清空注册日志和失败记录"
             >
               <RotateCcw className="size-4" />
             </Button>

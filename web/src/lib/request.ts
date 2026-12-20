@@ -63,7 +63,11 @@ request.interceptors.response.use(
             }
         }
 
-        const payload = error.response?.data;
+        // The fetch adapter also returns a stream for a failed streaming request.
+        const data = error.response?.data;
+        const payload: ErrorPayload | undefined = typeof ReadableStream !== "undefined" && data instanceof ReadableStream
+            ? await new Response(data).json().catch(() => undefined)
+            : data;
         const message =
             errorMessageFromValue(payload?.detail) ||
             errorMessageFromValue(payload?.error) ||

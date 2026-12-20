@@ -37,9 +37,9 @@ func (s *Store) removeTokenUniqueness(tx *sql.Tx, columns []string) error {
 			children = append(children, table)
 		}
 	}
-	names := "id,ordinal,token_hash,image_inflight,created_ms," + accountCodec.columns()
+	names := "id,ordinal,token_hash,image_inflight,created_ms,access_expires_unix,image_identity," + accountCodec.columns()
 	for _, stmt := range []string{
-		"CREATE TABLE app_account_rebuild (" + strings.Join(columns, ",") + ",created_ms BIGINT)",
+		"CREATE TABLE app_account_rebuild (" + strings.Join(columns, ",") + ",created_ms BIGINT,access_expires_unix BIGINT NOT NULL DEFAULT 0,image_identity TEXT NOT NULL DEFAULT '')",
 		"INSERT INTO app_account_rebuild (" + names + ") SELECT " + names + " FROM app_account_records",
 		"UPDATE sqlite_sequence SET seq=max(seq,coalesce((SELECT seq FROM sqlite_sequence WHERE name='app_account_records'),0)) WHERE name='app_account_rebuild'",
 		"DROP TABLE app_account_records",

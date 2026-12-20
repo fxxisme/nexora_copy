@@ -36,10 +36,15 @@ type imageStorageSettings struct {
 	R2PublicURL   string `json:"r2_public_url"`
 
 	CompressReferenceBeforeUpload bool `json:"compress_reference_before_upload"`
+	CompressGeneratedBeforeUpload bool `json:"compress_generated_before_upload"`
 }
 
 type imageStorageEntry struct {
+	OwnerID        string `json:"-"`
+	IsEdit         bool   `json:"-"`
 	Rel            string `json:"rel"`
+	RequestID      string `json:"request_id,omitempty"`
+	ImageID        string `json:"image_id,omitempty"`
 	Size           int64  `json:"size"`
 	CreatedAt      string `json:"created_at"`
 	WebDAV         bool   `json:"webdav"`
@@ -74,6 +79,7 @@ func parseImageStorageSettings(raw any) (imageStorageSettings, error) {
 		R2PublicURL:   strings.TrimRight(strings.TrimSpace(strAny(m["r2_public_url"], "")), "/"),
 
 		CompressReferenceBeforeUpload: boolAny(m["compress_reference_before_upload"], legacyCompression),
+		CompressGeneratedBeforeUpload: boolAny(m["compress_generated_before_upload"], legacyCompression),
 	}
 	if settings.Mode == "" {
 		settings.Mode = "local"
@@ -129,12 +135,19 @@ func validateStorageURL(value string) error {
 }
 
 func (s *Server) imageStorageSettings() imageStorageSettings {
+	if settings := s.storageSettings.Load(); settings != nil {
+		return *settings
+	}
+	return s.configuredImageStorage()
+}
+
+func (s *Server) configuredImageStorage() imageStorageSettings {
 	if settings, err := parseImageStorageSettings(s.cfg.Extra["image_storage"]); err == nil {
 		return settings
 	}
 	return imageStorageSettings{
 		Mode: "local", RootPath: "chatgpt2api/images",
-		CompressReferenceBeforeUpload: true,
+		CompressReferenceBeforeUpload: true, CompressGeneratedBeforeUpload: true,
 	}
 }
 
@@ -203,8 +216,7 @@ func (s *Server) imageIndex() map[string]imageStorageEntry {
 }
 func (s *Server) updateImageIndex(rel string, entry *imageStorageEntry) error {
 	if entry == nil {
-		_, err := s.store.db.Exec("DELETE FROM app_image_index WHERE rel="+s.store.bind(1), rel)
-		return err
+		return s.store.deleteImageIndex(rel)
 	}
 	return s.store.putImageIndex(s.store.db, *entry)
 }
@@ -323,6 +335,11 @@ func (s *Server) readStoredImage(ctx context.Context, rel string) ([]byte, error
 }
 
 func (s *Server) deleteStoredImage(ctx context.Context, rel string) error {
+	unlock, err := s.imageSyncLocks.acquire(ctx, rel)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	entry, err := s.store.imageEntry(rel)
 	if err != nil {
 		return err
@@ -477,6 +494,11 @@ func (s *Server) handleImageStorageSync(w http.ResponseWriter, r *http.Request) 
 			return nil
 		}
 		rel = filepath.ToSlash(rel)
+		unlock, err := s.imageSyncLocks.acquire(r.Context(), rel)
+		if err != nil {
+			return err
+		}
+		defer unlock()
 		if settings.Mode == "r2" || settings.Mode == "r2_both" {
 			if indexed[rel].R2 {
 				result["skipped"]++
@@ -486,9 +508,23 @@ func (s *Server) handleImageStorageSync(w http.ResponseWriter, r *http.Request) 
 			result["skipped"]++
 			return nil
 		}
+		// The snapshot may predate an enqueue or a completed upload.
+		entry, err := s.store.imageEntry(rel)
+		pending, pendingErr := s.store.imageSyncPending(rel)
+		if err != nil || pendingErr != nil {
+			result["failed"]++
+			return nil
+		}
+		isR2 := settings.Mode == "r2" || settings.Mode == "r2_both"
+		if pending || (isR2 && entry.R2) || (!isR2 && entry.WebDAV) {
+			result["skipped"]++
+			return nil
+		}
 		payload, err := os.ReadFile(path)
 		if err == nil {
-			payload = compressPNGForUpload(r.Context(), payload)
+			payload, err = settings.prepareGeneratedImage(r.Context(), payload, nil)
+		}
+		if err == nil {
 			if settings.Mode == "r2" || settings.Mode == "r2_both" {
 				err = settings.r2Put(r.Context(), rel, payload)
 			} else {
@@ -500,7 +536,6 @@ func (s *Server) handleImageStorageSync(w http.ResponseWriter, r *http.Request) 
 			if infoErr != nil {
 				err = infoErr
 			} else {
-				entry := indexed[rel]
 				entry.Rel = rel
 				entry.Size = int64(len(payload))
 				entry.CreatedAt = info.ModTime().Format(time.RFC3339)

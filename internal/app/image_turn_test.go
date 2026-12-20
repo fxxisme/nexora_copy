@@ -40,7 +40,9 @@ func TestImageTurnWaitsForStreamAndRecordsTiming(t *testing.T) {
 					send(`{"type":"server_ste_metadata","metadata":{"tool_invoked":true,"turn_use_case":"image gen"}}`)
 					time.Sleep(time.Second)
 					send(`{"o":"patch","v":[{"o":"append","p":"/message/content/parts/0","v":{"asset_pointer":"file-service://input"}}]}`)
-					time.Sleep(90 * time.Second)
+					time.Sleep(50 * time.Second)
+					fmt.Fprint(writer, ": keepalive\n\n")
+					time.Sleep(40 * time.Second)
 					if tc.turn == "" {
 						send(`{"o":"patch","v":[{"o":"append","p":"/message/content/parts/1","v":{"asset_pointer":"sediment://final"}}]}`)
 					} else {
@@ -89,6 +91,7 @@ func TestImageTurnWaitsForStreamAndRecordsTiming(t *testing.T) {
 				want := map[string]int64{
 					"sse_first_event_ms": 1000, "sse_first_tool_ms": 2000,
 					"sse_max_gap_ms": 90000, "sse_events": 4, "sse_ms": 95000,
+					"sse_max_gap_start_ms": 3000, "sse_max_read_ms": 50000,
 					"overlap_ms": 0, "other_ms": 0,
 				}
 				if got["probes"] != 0 {
@@ -98,6 +101,7 @@ func TestImageTurnWaitsForStreamAndRecordsTiming(t *testing.T) {
 					want["sse_first_image_ms"], want["sse_after_image_ms"], want["sse_direct_hits"] = 93000, 2000, 1
 					want["sse_prefetch_starts"], want["sse_prefetch_hits"], want["sse_prefetch_wait_ms"] = 1, 1, 0
 					want["overlap_ms"], want["sse_prefetch_overlap_ms"] = 1600, 1600
+					want["sse_after_prefetch_ms"] = 400
 					if time.Since(start) != 95*time.Second {
 						t.Fatalf("expected download to overlap with SSE, elapsed=%v", time.Since(start))
 					}

@@ -20,9 +20,11 @@ type sseImageDownload struct {
 
 	streamEnd         time.Time // reader only
 	discarded         bool      // reader only; a later repeat cannot undo a replacement
+	used              bool      // reader only; only a successful join can transfer prepared bytes
 	started, finished time.Time
 	data              []byte
 	err               error
+	preparedPNG       *imagePNGPreparation
 }
 
 var errSSEImageTooLarge = errors.New("image exceeds speculative download limit")
@@ -124,6 +126,12 @@ func replacesStreamImage(ev map[string]any, cid, messageID string) bool {
 		if (strings.HasSuffix(path, "/is_preview") && op["v"] == true) || (strings.HasSuffix(path, "/generation") && op["v"] == false) {
 			return true
 		}
+		if path == "/message/metadata" && op["o"] != "remove" {
+			meta, _ := op["v"].(map[string]any)
+			if excludedImageAsset(meta) {
+				return true
+			}
+		}
 		if !strings.HasPrefix(path, "/message/content/parts") {
 			continue
 		}
@@ -142,7 +150,7 @@ func (d *sseImageDownload) matches(cid string, files, attachments []string) bool
 func (d *sseImageDownload) discard(metrics *imageTimings) {
 	if d != nil && !d.discarded {
 		d.discarded = true
-		d.cancel()
+		d.stop()
 		metrics.add("sse_prefetch_discarded", 1)
 	}
 }
@@ -151,10 +159,14 @@ func (d *sseImageDownload) stop() {
 	if d != nil {
 		d.cancel()
 		<-d.done
+		if p := d.preparedPNG; p != nil {
+			p.cancel()
+			<-p.done
+		}
 	}
 }
 
-func (c *UpstreamClient) startSSEImageDownload(ctx context.Context, cid string, p imagePointer) *sseImageDownload {
+func (c *UpstreamClient) startSSEImageDownload(ctx context.Context, cid string, p imagePointer, precompress bool) *sseImageDownload {
 	fetch, cancel := context.WithTimeout(ctx, 10*time.Second)
 	d := &sseImageDownload{cid: cid, pointer: p, cancel: cancel, resolved: make(chan struct{}), done: make(chan struct{})}
 	imageTimingFrom(ctx).add("sse_prefetch_starts", 1)
@@ -164,6 +176,9 @@ func (c *UpstreamClient) startSSEImageDownload(ctx context.Context, cid string, 
 		d.started = time.Now()
 		d.data, d.err = d.fetch(fetch, c)
 		d.finished = time.Now()
+		if precompress && d.err == nil && fetch.Err() == nil && generatedPNG(d.data) {
+			d.preparedPNG = startPNGPreparation(ctx, d.data)
+		}
 	}()
 	return d
 }
@@ -224,8 +239,10 @@ func (d *sseImageDownload) join(ctx, resolveCtx context.Context) ([]byte, error)
 	}
 	metrics.add("sse_prefetch_wait_ms", max(0, d.finished.Sub(d.streamEnd).Milliseconds()))
 	if d.err == nil {
+		d.used = true
 		metrics.add("sse_prefetch_hits", 1)
 		metrics.add("sse_prefetch_overlap_ms", max(0, min(d.finished.Sub(d.started), d.streamEnd.Sub(d.started)).Milliseconds()))
+		metrics.add("sse_after_prefetch_ms", max(0, d.streamEnd.Sub(d.finished).Milliseconds()))
 		return d.data, nil
 	}
 	metrics.add("sse_prefetch_errors", 1)
@@ -237,10 +254,6 @@ func (d *sseImageDownload) join(ctx, resolveCtx context.Context) ([]byte, error)
 func (d *sseImageDownload) retryAfterStream() bool {
 	if imageURLNotReady(d.err) {
 		return d.finished.Before(d.streamEnd)
-	}
-	var cdn *imageDownloadStatusError
-	if errors.As(d.err, &cdn) {
-		return cdn.StatusCode == 404 && d.finished.Before(d.streamEnd)
 	}
 	// Transport errors already exhausted the normal retry budget. Only the
 	// speculative timeout and validation limits warrant a fresh attempt.

@@ -4,7 +4,7 @@
   Nexora
 </h1>
 
-<p align="center">Nexora 是一个自托管的 ChatGPT Web API 转发服务。它通过 ChatGPT 网页端账号调用上游能力，并向外提供 OpenAI 兼容接口、Anthropic 兼容接口、在线画图工作台、账号池管理、图片管理、日志审计和 Web 管理面板。</p>
+<p align="center">Nexora 是一个自托管的 ChatGPT Web API 转发服务。它通过 ChatGPT 网页端账号调用上游能力，并向外提供 OpenAI 兼容接口、Anthropic 兼容接口、在线画图工作台、账号池管理、图片浏览、日志审计和 Web 管理面板。</p>
 
 > [!WARNING]
 > 免责声明：
@@ -54,12 +54,13 @@ Nexora 的目标是把 ChatGPT 网页端能力封装成可自托管的 API 服�
 - ChatGPT 网页端图片编辑。
 - 普通 1K 图片生成路线。
 - Codex 高清图片生成路线，支持 2K 和 4K 规格。
-- ChatGPT Web 图生图会下载 `image_url` 或读取上传的参考图。每次编辑最多并行下载 3 张，Web 路径最多并行处理 2 张参考图的转码和上传，按输入顺序用 `file-service://<file_id>` 在对话中引用。开启压缩时，静态 JPEG、PNG 会尝试以质量 85 转为 WebP，保持原始分辨率，仅在文件变小时使用。此质量值与生图请求的 `quality` 参数无关。
-- 参考图转码使用内置的纯 Go 编码器 `github.com/kolesa-team/go-webp/v2`，独立部署和 Docker 均无需安装 `cwebp` 或 `libwebp`。每进程最多同时转码 2 张，编码器内部可并行计算。字节完全相同且同时处理的参考图共用一次转码，完成即移除，每次上传独立进行。单张排队、等待复用和转码共用 10 秒超时。超过 1600 万像素、任一边超过 16383 像素、带 EXIF 或 ICC 配置、动画图、已有 WebP 以及转码失败的图片均按原图上传。跟踪日志中可搜索 `reference webp` 查看压缩结果。普通聊天和 Codex 生图不执行此转码。
+- 「设置 → 生图对象存储」可分别设置「参考图上传前压缩」和「成图保存前压缩」。两项默认开启，升级时各自继承旧开关 `image_storage.compress_before_upload` 的值。仅本机模式下两个开关都可用，关闭成图压缩即可保存原图。
+- ChatGPT Web 图生图会下载 `image_url` 或读取上传的参考图。每次编辑最多并行下载 3 张，Web 路径最多并行处理 2 张参考图的转码和上传，按输入顺序用 `file-service://<file_id>` 在对话中引用。开启压缩时，仅当单张静态 JPEG、PNG 的长边超过 2048 px 或文件超过 3 MiB 时，才尝试以质量 85 转为 WebP，保持原始分辨率，仅在文件变小时使用。此质量值与生图请求的 `quality` 参数无关。
+- 参考图转码使用内置的纯 Go 编码器 `github.com/kolesa-team/go-webp/v2`，独立部署和 Docker 均无需安装 `cwebp` 或 `libwebp`。每进程最多同时转码 2 张，编码器内部可并行计算。同一请求内，字节相同的参考图在换号、多张输出时共用一次转码；请求结束释放结果。不同请求仅共用正在进行的转码，每次上传独立进行。单张排队、等待复用和转码共用 10 秒超时。超过 1600 万像素、任一边超过 16383 像素、带 EXIF 或 ICC 配置、动画图、已有 WebP 以及转码失败的图片均按原图上传。跟踪日志中可搜索 `reference webp` 查看压缩结果。普通聊天和 Codex 生图不执行此转码。
 - 对话触发图片工具后解析并下载最终图片。
 - Sentinel proof token、Turnstile token、SO token、Conduit token 和 trace id 请求头处理。
 - 账号指纹复用，包括 `user-agent`、`oai-device-id`、`oai-session-id`、`sec-ch-ua` 等字段。
-- 403 HTML 拦截识别和未输出前换号重试。
+- Web 生图按请求阶段和响应内容区分 HTTP 403，失败明细展示脱敏原因。
 - 无输出错误时自动换号重试，避免拼接半截响应。
 
 ### 工具调用支持
@@ -141,7 +142,11 @@ Nexora 的目标是把 ChatGPT 网页端能力封装成可自托管的 API 服�
 
 终端会打印同一个 trace id 下的完整处理链路，便于排查请求失败原因。
 
-每次 HTTP 请求都会生成独立的 Nexora 请求 ID，通过响应头 `X-Request-Id` 和 `X-Oneapi-Request-Id` 返回，成功、失败和流式响应均携带。NewAPI 可从 `X-Oneapi-Request-Id` 记录“上游请求 ID”；该 ID 与 Nexora 终端 trace 及调用日志详情中的 `request_id` 对应，可通过日志接口的 `q` 参数查询。客户端传入的请求 ID 单独记录在终端，不替代 Nexora 的请求 ID。
+每次 HTTP 请求都会生成独立的 Nexora 请求 ID，通过响应头 `X-Request-Id` 和 `X-Oneapi-Request-Id` 返回，成功、失败和流式响应均携带。NewAPI 可从 `X-Oneapi-Request-Id` 记录“上游请求 ID”；该 ID 与 Nexora 终端 trace 及调用日志详情中的 `request_id` 对应，可通过 `GET /api/logs?request_id=...` 精确查询。客户端传入的请求 ID 单独记录在终端，不替代 Nexora 的请求 ID。
+
+新调用日志的 `id` 与 `detail.request_id` 相同。请求开始、耗时统计、成功或失败都关联同一条记录，不再生成独立的日志 `call_id`。历史记录保留原 `id`，删除时使用日志接口返回的 `id`。
+
+生图请求的 `request_id` 是 40 位字符串，由服务器本地请求时间（`YYYYMMDDHHmmss`）和 26 位随机小写十六进制字符组成。例如，`202612181423193357cd6f90e667c8f5cdd072ef` 对应的第一张 PNG 在 R2 的默认对象键为 `images/task_202612181423193357cd6f90e667c8f5cdd072ef-1.png`。日志管理可直接搜索请求 ID、图片文件名或对象路径。普通请求仍使用 32 位十六进制 ID。
 
 可看到的步骤包括：
 
@@ -190,17 +195,19 @@ CHATGPT2API_TRACE=0 ./start.sh --port 3000
 CHATGPT2API_NETWORK_TRACE=0 ./start.sh --port 3000
 ```
 
-### 图片管理和画廊
+### 日志管理中的图片视图和画廊
 
 - 服务端缓存生成图片。
 - 可在系统设置中选择仅本机、WebDAV、Cloudflare R2 或本机加远端双份保存生成图片；提供连接测试和历史图片同步。R2 需填写 S3 Endpoint、Bucket、Access Key ID 和 Secret Access Key；公开访问前缀可留空，由服务端读取私有 Bucket。
-- 生成 PNG 上传 WebDAV/R2 前使用 `pngquant --quality=65-85 --speed=6 --skip-if-larger` 压缩，历史图片同步也执行此步骤。每个服务进程最多同时运行 2 个 `pngquant` 子进程，子进程设置 `OMP_NUM_THREADS=1`、`OMP_THREAD_LIMIT=1` 和 `RAYON_NUM_THREADS=1` 限制量化线程数；输出写入临时文件，结束后自动清理。等待和压缩合计最多 30 秒。URL、Base64 与新保存的图片使用同一份数据。服务运行环境需在 `PATH` 中提供 `pngquant`（可用 `pngquant --version` 检查）；不可用、压缩失败或文件未变小时保留原图，并在跟踪日志中记录跳过原因。发布包不内置 `pngquant`。
-- 支持图片浏览和下载。
-- 支持图片归属记录。
-- 支持提示词记录。
-- 支持标签管理。
-- 支持按日期清理旧图片的本地副本；已同步到 WebDAV 的图片仍可由 `/images/` 回读。
-- 支持保护画廊图片和用户图片，避免被自动清理。
+- 新生成的图片按 `task_<request_id>-<序号>.<扩展名>` 保存，序号从 1 开始。本机目录、WebDAV 根目录和 R2 对象前缀下均不再添加日期目录。旧图保留原路径。
+- 开启「成图保存前压缩」后，使用 `pngquant --quality=65-85 --speed=6 --skip-if-larger` 处理 PNG。仅本机先保存并返回原图，后台压缩成功后原子替换同一文件，之前返回的 Base64 仍是原图。仅 WebDAV/R2 时，预下载校验通过即可和 SSE 并行压缩，确认最终成图后只上传压缩版本，上传成功后返回已配置的远端直链。双存模式保留本机原图，后台压缩上传。手动同步历史图片也使用此开关。
+- 每个服务进程最多同时运行 2 个 `pngquant` 子进程，子进程设置 `OMP_NUM_THREADS=1`、`OMP_THREAD_LIMIT=1` 和 `RAYON_NUM_THREADS=1` 限制量化线程数，输出写入临时文件，结束后自动清理。等待和压缩合计最多 30 秒。服务运行环境需在 `PATH` 中提供 `pngquant`（可用 `pngquant --version` 检查）。不可用、压缩失败或文件未变小时，本机保留原图，远端停止上传；仅远端保存失败，双存后台重试。发布包不内置 `pngquant`。
+- 在「日志管理」中切换列表和图片视图。支持按请求 ID 或图片文件名查找、预览、批量下载、标签管理和发布画廊。
+- 图片索引保存归属和编辑标记。多张图共用一条调用日志中的原始提示词。手动删除日志会移除对应提示词，保留图片；手动删图保留日志。
+- 新版启动会删除 `app_image_metadata`，旧图片的归属与提示词不回填，详见[图片归属和提示词](docs/account-image-storage.md#图片归属和提示词)。
+- 双存模式 `both` 和 `r2_both` 在本机原图和同步任务保存成功后返回 `/images/` 地址或原图 Base64。反向代理需转发 `/images/` 并保留请求域名和协议，也可设置对外的 `base_url`。后台压缩和上传完成后，图库才使用已配置的远端公开地址。远端 PNG 的字节可能与本机原图不同。
+- 在「设置 → 日志」通过 `log_retention_days` 统一设置日志、已结束的图片任务和本地图片的保留天数。默认 `0` 表示永久保留；正整数保留最近 N 个自然日（含今天），按服务器时区在启动时和每小时自动清理一次。
+- 公共画廊和「我的作品」的本地图片也按此期限清理。待同步图片暂时跳过。已有 WebDAV 或 R2 副本的图片保留索引和发布记录，原 `/images/` 地址仍可回读；没有远端副本时一并清除图片索引、标签和画廊条目。
 - 支持公共画廊发布、撤回、查看和批量查询发布状态。
 
 ### 存储
@@ -230,11 +237,13 @@ DATABASE_URL='postgresql://user:password@host:5432/nexora' \
   go run ./cmd/migrate-store -sqlite /tmp/nexora.db
 ```
 
-命令会复制全部 `app_*` 表，在提交事务前逐表比对行数和内容摘要，并保留源 SQLite 文件。图片文件仍在 `data/images/`，切换服务时必须继续提供相同的 `data/` 目录；根目录 `config.json` 也需保留。若迁移期间 SQLite 服务继续写入，应在停写后重新制作快照并迁移到新的空库，不能直接使用旧副本切换。
+命令按快照中存在的应用表生成迁移清单，包括历史去重时才会创建的 `app_account_email_archive`。提交前逐表比对行数和内容摘要，源 SQLite 文件保留。旧快照缺少父表时会输出跳过对应子表的提示，请核对迁移输出。图片文件仍在 `data/images/`，切换服务时必须继续提供相同的 `data/` 目录，根目录 `config.json` 也需保留。若迁移期间 SQLite 服务继续写入，应在停写后重新制作快照并迁移到新的空库，不能直接使用旧副本切换。
 
 首次启动时，服务会将 `data/` 下已有的账号、密钥、任务、画廊、注册状态和 `logs.jsonl` 导入数据库；旧文件原样保留作为备份。数据库已初始化后不会再次导入。图片文件继续存放在 `data/images/`，启动配置仍使用根目录的 `config.json`。不再支持 JSON 或 Git 作为业务存储后端。
 
-账号与用户密钥在数据库中分别存为独立记录。旧版 Go SQL 数据库中整份集合文档会在启动时一次性迁入记录表；迁移失败会阻止启动，原文档保留供排查。升级前应停止旧服务进程，避免新旧版本同时写入同一数据库。
+账号、用户密钥、会话、图片任务结果、画廊和标签使用独立记录。升级前先备份数据库、`data/` 和配置，停止旧服务，再启动新版本。启动时会自动迁移并逐项记录版本，已完成迁移的旧数据经核对后移入 `app_legacy_archive`。迁移失败会中止启动，错误日志会标明失败步骤。详见[存储升级、分页和监控](docs/account-image-storage.md#数据库升级和监控)。
+
+PostgreSQL 默认最多打开 10 个连接、保留 2 个空闲连接，连接最长使用 1 小时，空闲超过 5 分钟后可回收。可在 `.env` 中调整 `CHATGPT2API_DB_MAX_OPEN`、`CHATGPT2API_DB_MAX_IDLE`、`CHATGPT2API_DB_LIFETIME_SECONDS` 和 `CHATGPT2API_DB_IDLE_SECONDS`。管理员通过 `GET /api/system/status` 的 `performance` 查看连接池、慢查询和锁等待指标。
 
 ## 模型说明
 
@@ -375,6 +384,8 @@ Codex 授权验证通过后，按上游返回的工作区列表选择：存在 T
 
 注册或接续修复成功后保留注册邮箱，供后续接收邮件；账号及密码、Token、2FA 密钥正常保存到号池。
 
+自动注册页的「重置」会重置任务统计，并清空运行日志和最近最多 300 条失败记录。失败记录只用于排查，清空后不影响号池、待修复记录、邮箱占用、已保存凭据和注册配置。待修复数量按实际记录重新统计。
+
 2FA 登记接口返回密钥后、激活成功前，账号仍处于待修复状态。导入或编辑账号时，只有密码已确认、2FA 状态为 `enabled` 且密钥已保存，才会清除待接续标记；单有待激活密钥不会清除修复记录。
 
 手动导入的邮箱若仍有注册待接续记录，且密码或 2FA 尚未完整保存，会保留为“异常”，继续出现在注册页账号修复范围中；启动时也会校正此类旧记录。没有注册待接续记录的旧正常账号不受此规则影响。同一密码已成功设置时，重复导入或编辑不会丢失该结果；更换密码或显式导入 `password_status` 时按新值处理。仅标记 2FA 已启用却缺少密钥的待修复账号，需要手动补录原密钥。
@@ -497,8 +508,14 @@ release/nexora-v1.3.3-linux-amd64.tar.gz
   "proxy": "",
   "base_url": "",
   "refresh_account_interval_minute": 5,
-  "image_retention_days": 15,
+  "log_retention_days": 0,
+  "image_account_remote_preflight": true,
+  "image_success_cooldown_secs": 0,
+  "image_candidate_limit": 20,
   "image_account_retries": 2,
+  "image_result_timeout_secs": 300,
+  "image_queue_timeout_secs": 0,
+  "image_batch_concurrency": 3,
   "image_upload_timeout_secs": 300,
   "image_poll_timeout_secs": 300,
   "image_poll_interval_secs": 4,
@@ -506,8 +523,6 @@ release/nexora-v1.3.3-linux-amd64.tar.gz
   "image_account_concurrency": 3,
   "auto_remove_rate_limited_accounts": false,
   "auto_remove_invalid_accounts": false,
-  "cleanup_protect_gallery": true,
-  "cleanup_protect_user_images": true,
   "global_system_prompt": ""
 }
 ```
@@ -579,15 +594,28 @@ curl 使用 SOCKS5 代理时自动按 `socks5h://` 连接，由代理解析目�
 
 迁移步骤和并发、结算规则见 [账号与后台图片任务存储](docs/account-image-storage.md)。
 
-图片相关超时说明：
+生图调度与超时：
 
-- 账号和代理出口分别按先进先出排队。生图请求没有独立排队时限或统一总时限，客户端断开或取消任务会停止等待。无符合条件的账号时直接返回错误。
-- `image_account_retries` 控制每张图片遇到可重试错误后最多更换多少次账号，默认 `2`，即含首次在内最多尝试 3 个不同账号。设置为 `0` 关闭换号。
-- 生图前并行核对身份、额度和套餐。身份和额度共用 10 秒预检时限，预检超时可在换号预算内重试。套餐查询最多等待 3 秒，临时不可用时由前两项决定能否继续。Web 生图同时加载公开首页，并按设置在本机转换参考图。身份、额度通过且首页就绪后，即可并行校验会话和申请上传地址。预检放行后才发送图片；会话校验和全部上传确认都成功才提交生图。日志管理的「Web 准备耗时」已扣除这些步骤之间的重叠。
-- `image_upload_timeout_secs` 控制每张参考图的上传总时限，默认 `300` 秒，涵盖申请地址、上传、重试等待和确认，等待套餐放行不占用该时限。文件 PUT 最多尝试 3 次，连续无进展的阈值依次为 5、10、20 秒。传输持续推进时不会因超过该阈值而重传。日志管理可查看 DNS、TCP、TLS、连接复用、文件发送、等待响应头及停滞次数。
-- Web SSE 单次 HTTP 请求限时 300 秒。`image_poll_timeout_secs` 单独控制流结束后查询成图的时间，默认 `300` 秒，包含首次等待。
+- `image_result_timeout_secs` 默认 `300` 秒。每张图从申请账号到下载成图共用一个截止时间，含排队、预检、上传、换号、SSE 和轮询。`image_queue_timeout_secs` 默认 `0`，表示排队仅受总时限约束；设为正数后，累计等待账号和代理出口的时间另受此上限约束。客户端取消会提前结束等待。
+- Web 文生图、Web 参考图上传、Codex 各套餐分队，队内先进先出。代理出口按代理组排队；首次分配出口时若需等待，先归还账号槽位，拿到出口后再复核账号。`image_batch_concurrency` 控制一次请求同时生成几张图（默认 `3`，可设 `1–4`），与 `image_account_concurrency` 独立。
+- 选号排除已知过期的令牌，优先在已知正额度账号中按上游身份轮询，额度未知的账号作为候补。同一身份的多条凭据只占一个轮询位置，共享并发、余额和冷却时间。额度全部被预留时等待结算；无符合条件的账号时直接返回错误。无候选结果在本实例最多缓存 1 秒，并发占满时不缓存。
+- 设置 → 生图对象存储 →「生图前远程预检」对应 `image_account_remote_preflight`，默认开启。关闭后，生图按本地记录调度，后台巡检继续运行。开启时，预检确认的 `image_gen.remaining` 和重置时间会同步到同一身份的可用记录。缺少明确额度或预检期间已有更新时，保留数据库中的余额。提交前核对已放行的任务数，防止余额下调后超额提交。
+- 设置 → 生图对象存储 →「生图失败自动重试」对应 `image_account_retries`，正数开启（默认 `2`），`0` 关闭。关闭后每张图只选一个账号，仍按预检开关执行首次检查；失败不换号、不切换代理出口，参考图 DNS、首页、上传和会话准备均不重试。已提交任务仍可查询原会话、恢复下载。
+- 开启自动重试时，`image_candidate_limit` 控制每轮选号最多检查多少个不同身份，默认 `20`，可设 `1–100`，包含首个候选。预检失败不会消耗正式重试次数。只有允许正式换号时才开始下一轮；同一张图不重复选择试过的身份。
+- 正式换号仅用于已识别且可安全重试的错误。空回复和纯参数回复须先确认未调用工具，各最多换号 3 次；连接超时 1 次，上传限流 4 次，TLS、初始化、会话准备、授权失效、生图限流、上游暂不可用各 2 次。未分类的错误直接停止。
+- Web 生图在同一服务实例内复用公开首页的脚本地址与构建标识，最长 10 分钟。上游指定更短有效期时提前过期，命中不续期。并发请求共用一次刷新，账号预检和会话校验仍独立执行。日志管理显示首页实际请求、缓存命中、共享等待及重试。
+- 公开首页返回 401 或 403 时停止初始化，不原地重试、不因该响应换号或提交生图。开启自动重试后，503 等临时故障可重试首页 GET。
+- 无论重试开关如何设置，遇到 HTML 403 或明确访问拒绝，都会停止同一请求中尚未提交的图片，取消排队和准备工作。已提交的图片继续收取结果。仅明确拦截时，当前代理出口在本实例冷却 60 秒，直连除外。实际收到 403 拒绝的账号累计失败和当前窗口失败各加 1，不增加连续失败、不扣生图额度、不改变账号状态。其他因联动取消的图片不记账号失败。
+- 开启自动重试后，确认参考图上传、准备会话时，临时网络故障或 HTTP 502/503/504 可在当前步骤退避重试最多 2 次，仍失败则停止，不重新上传或重放生图提交。管理日志的「失败明细」记录每张图的选号轮次、账号 ID、阶段、提交状态和原因。「正式提交尝试」只统计发起生图提交的次数，不代表上游已受理或计费。
+- 提交结果不确定时停止重发。SSE 断流且已有会话 ID 时，在剩余时间内查询原会话。成图下载地址失效时，按原文件 ID 重新获取一次地址，下载失败不会再次提交生图。
+- 令牌失效只处理对应账号。仅当同一请求内连续 3 个不同上游身份都明确返回 `invalid_client`，且客户端标识和 HTTP 状态（400 或 401）相同时，按疑似客户端故障停止该请求后续换号。管理日志以 `image_pool_error` 和 `image_failure_stage` 区分无候选、预检失败、重试耗尽及连续客户端认证异常。
+- 开启预检时并行核对身份、额度和套餐。身份和额度共用 10 秒预检时限，仅在开启自动重试时，预检超时才会在候选上限内换号。套餐查询最多等待 3 秒，临时不可用时由前两项决定能否继续。Web 生图同时加载公开首页，并按设置在本机转换参考图。身份、额度通过且首页就绪后，即可并行校验会话和申请上传地址。预检放行后才发送图片；会话校验和全部上传确认都成功才提交生图。日志管理的「Web 准备耗时」已扣除这些步骤之间的重叠。
+- 参考图上传限流仅暂停需要 Web 文件上传的任务，不清零生图额度。最终因上传限流失败时，接口返回 HTTP 429 和 `image_upload_rate_limited`。生图结果等待或轮询超时后，按连续次数冷却 15、30、45 分钟，依次递增至最多 120 分钟；生图成功后重新计数。
+- 「生图成功冷却（秒）」对应 `image_success_cooldown_secs`，默认 `0`，范围 `0–86400`。按成功结算时的设置暂停分配新任务；修改时长不追溯已经开始的冷却。
+- `image_upload_timeout_secs` 控制每张参考图的上传总时限，默认 `300` 秒，涵盖申请地址、上传、重试等待和确认，等待套餐放行不占用该时限。开启自动重试时，文件 PUT 最多尝试 3 次，连续无进展的阈值依次为 5、10、20 秒。传输持续推进时不会因超过该阈值而重传。日志管理可查看 DNS、TCP、TLS、连接复用、文件发送、等待响应头及停滞次数。
+- Web SSE 单次 HTTP 请求限时 300 秒。`image_poll_timeout_secs` 控制流结束后查询成图的时间，默认 `300` 秒，包含首次等待。每个阶段都受单张图剩余时间限制，阶段时限不累加。
 - `image_poll_interval_secs`：流结束后，首次查询未拿到可用图片时，继续查询原会话的间隔，默认 `4` 秒。
-- Web 生图收到会话 ID 和有效的结构化成图指针后，立即并行解析地址、下载并校验第一张候选图。SSE 期间不查询会话。正常收到 `[DONE]` 后核对会话、最终图片和工具状态，匹配时复用已完成或仍在进行的下载。日志管理展示与 SSE 重叠的时间和流结束后的等待时间。
+- Web 生图收到会话 ID 和有效的结构化成图指针后，立即并行解析地址、下载并校验第一张候选图。SSE 期间不查询会话。仅在同一条成图消息明确成功结束本轮、唯一候选完整解码且没有冲突时提前停止读流，否则等待 `[DONE]` 或按断流流程恢复。日志管理展示预下载校验完成至停止读流的时间、预压缩与 SSE 的重叠时间及剩余耗时。
 - `image_poll_initial_wait_secs`：首次查询原会话前的等待时间，默认 `0` 秒（立即查询）。缺少有效 ID、流中断需要核实结果，或地址仍未就绪时，才按此设置等待。流结束后的地址解析和轮询共用 `image_poll_timeout_secs`，回退不重置计时。
 
 ### 环境变量
@@ -640,6 +668,25 @@ data/bin/curl-impersonate/
 ```http
 Authorization: Bearer <auth-key>
 ```
+
+### `/v1` 错误响应
+
+所有 `/v1` 接口的 JSON 错误和 SSE 错误事件都提供相同的 `message` 和 `error.message`，可直接展示。程序按 HTTP 状态和 `error.code` 判断错误，`error.type` 表示分类，`error.param` 指向相关参数或为 `null`。成功响应沿用各接口的格式。
+
+服务端只返回预定义提示。账号预检、代理、数据库、存储、审核规则和上游响应正文不会拼入错误消息。排查时请提供响应头 `X-Request-Id`。原本使用 `detail.error` 的鉴权和请求校验错误继续提供该字段，内容与 `message` 一致。
+
+| HTTP | `error.code` 示例 | 含义 |
+|---|---|---|
+| 400 | `invalid_json`、`missing_prompt`、`missing_input`、`invalid_input` | 请求格式错误或缺少必填字段 |
+| 401 | `invalid_api_key` | API 密钥无效或已失效 |
+| 402 | `insufficient_quota` | 调用方的对话或画图额度不足 |
+| 404 | `not_found` | 请求的接口不存在 |
+| 422 | `invalid_tool_choice` | 未按要求调用工具 |
+| 502 | `upstream_error` | 请求失败，请稍后重试 |
+| 503 | `service_unavailable` | 服务暂时不可用 |
+| 504 | `request_timeout` | 文本请求超时 |
+
+SSE 开始后 HTTP 状态不再变更。Chat Completions 在错误后发送 `[DONE]`，Responses 的 `response.failed` 和对应的 `response.done` 同时保留 `response.error`，Messages 使用 `type: "error"` 和 `event: error`。图片流通过 `image.generation.message` 报告对应图片的失败。
 
 ### GET /v1/models
 
@@ -773,12 +820,12 @@ curl http://localhost:3000/v1/images/edits \
 `/v1/images/edits` 在生图前下载参考图。下载失败时接口返回 HTTP 400，`error.message` 固定为「参考图下载失败」，不扣图片额度，不申请生图账号。响应示例：
 
 ```json
-{"error":{"message":"参考图下载失败","type":"invalid_request_error","param":"image_url","code":"image_url_fetch_failed"}}
+{"message":"参考图下载失败","error":{"message":"参考图下载失败","type":"invalid_request_error","param":"image_url","code":"image_url_fetch_failed"}}
 ```
 
 可用响应头 `X-Request-Id` 在调用日志中查看失败的参考图序号（从 1 开始）或 `markup`，以及源站状态码或网络错误原因。错误消息和调用日志不包含参考图链接或签名参数。
 
-同一次编辑中的多张参考图和 `markup` 若使用相同域名，会复用本次请求已校验的公网地址。DNS 首次解析最多等待 2 秒；遇到超时、临时错误或空结果，等 200 毫秒后再解析一次，最多等待 6 秒。请求取消、域名不存在或解析到非公网地址时不会重试。该重试只发生在 DNS 阶段，不会重放图片下载或生图请求。
+同一次编辑中的多张参考图和 `markup` 若使用相同域名，会复用本次请求已校验的公网地址。DNS 首次解析最多等待 2 秒；开启生图自动重试后，遇到超时、临时错误或空结果，等 200 毫秒后再解析一次，最多等待 6 秒。请求取消、域名不存在或解析到非公网地址时不会重试。该重试只发生在 DNS 阶段，不会重放图片下载或生图请求。
 
 DNS 失败时调用日志另有 `dns_reason`、`dns_attempts`、`dns_duration_ms`。`timeout` 表示解析超时，`temporary_failure` 表示解析服务临时故障，`not_found` 表示未找到域名或地址记录，`empty_response` 表示无地址，`lookup_failed` 表示其他解析错误。`request_canceled` 和 `request_deadline` 表示请求本身已取消或超时。`dns_duration_ms` 包含该域名解析的重试等待时间，`duration_ms` 则包含此前的请求解析、排队和其他参考图下载时间。
 
@@ -789,19 +836,23 @@ DNS 失败时调用日志另有 `dns_reason`、`dns_attempts`、`dns_duration_ms
 | 400 | `invalid_request_error` | `image_url_fetch_failed` | 图生图参考图或标注图下载失败，如源站拒绝、超时、空响应；`param` 为 `image_url` 或 `markup` |
 | 400 | `invalid_request_error` | `invalid_image_url` | 图生图链接校验失败，如地址非公网、内容不是图片或单图过大 |
 | 400 | `invalid_request_error` | `invalid_image_input` | 图生图请求解析或标注处理失败，如缺少参考图、Base64 无效或标注尺寸不匹配 |
-| 400 | `invalid_request_error` | `content_policy_violation` | 内容拒绝或只返回普通文字；上游仅返回对话文字时统一提示“非常抱歉，生成的图片可能违反了关于与第三方内容相似性的防护限制。如果你认为此判断有误，请重试或修改提示语。” |
-| 422 | `invalid_request_error` | `upstream_prepare_rejected` | 上游会话准备请求返回 400/422；提示减少参考图或稍后重试，不换号重试 |
-| 429 | `insufficient_quota` | `insufficient_quota` | 号池没有可用图片额度，或换号后仍然额度不足；提示 `no available image quota` |
-| 502 | `server_error` | `image_tool_not_invoked` | 上游明确未调用生图工具，补试一次后仍为空结果或只返回生图参数。提示“上游未调用生图工具，请稍后重试” |
-| 502 | `server_error` | `upstream_error` | 其他上游错误及超时；默认保留原始错误，包含上游接口路径或响应正文时统一提示 `The image generation request failed. Please try again later.` |
+| 400 | `invalid_request_error` | `content_policy_violation` | 本地审核未通过，或上游明确拦截、拒绝内容 |
+| 422 | `invalid_request_error` | `upstream_prepare_rejected` | 无法处理当前请求，请减少参考图数量或稍后重试 |
+| 429 | `rate_limit_error` | `image_upload_rate_limited` | 参考图上传限流 |
+| 429 | `rate_limit_error` | `rate_limit_exceeded` | 图片生成暂时受限，稍后重试；调用方自身额度不足仍返回 402 |
+| 502 | `server_error` | `image_tool_not_invoked`、`upstream_image_task_error`、`no_image_generated`、`upstream_error` | 图片生成失败，请稍后重试 |
 
-`error.param` 默认为 `null`。生图超时返回 HTTP 502，`error.code` 标明超时阶段，例如 `image_generation_timeout`、`image_poll_timeout`，阶段未知时为 `upstream_error`。顶层 `message` 和 `error.message` 均为“网关超时，请稍后重试”；`context deadline exceeded`、网络超时等底层错误仅保留在日志中。其他错误消息中包含 `backend-api/`、`status=`、`body=`、`chatgpt.com` 或 `upstreamhttperror` 时采用通用英文提示；422 始终提示 `The upstream rejected the conversation preparation request. Try again with fewer reference images, or retry later.`。
+图片生成返回 429 时，请以 HTTP 状态和 `error.code` 判断是否需要稍后重试。以下提示不代表确认触发了内容审核，管理员可按 `request_id` 查询具体原因：
 
-流式 `image.generation.message` 事件携带同样的 `error` 对象，并保留原有顶层 `message`；流已开始后通过事件传递错误，HTTP 状态不再变更。文生图入口参数校验、本地敏感词检查、鉴权和本系统用户额度不足仍使用 `detail.error`（分别为 400、400、401、402）；单个上游账号额度不足仍先尝试其他账号。
+> 非常抱歉，生成的图片可能违反了关于与第三方内容相似性的防护限制。如果你认为此判断有误，请重试或修改提示语。
 
-只有对话文字、没有图片的失败不向用户返回上游对话正文；调用失败日志的 `upstream_message` 字段保留原文供排查。此类失败不换号重试、不影响账号状态，并退还失败张数对应的本系统预扣额度。
+生图超时返回 HTTP 502，`error.code` 为 `image_result_timeout`（单张图总时限耗尽）或具体阶段的超时代码，例如 `image_generation_timeout`、`image_poll_timeout`，阶段未知时为 `upstream_error`。顶层 `message` 和 `error.message` 均为“网关超时，请稍后重试”。
 
-Web 文生图和图生图会在每张图的请求中明确要求调用生图工具并直接返回一张成图。内部指令不写入 `revised_prompt`，也不计入本地用量估算。当 SSE 正常结束、明确未调用工具且没有生图任务迹象时，后端跳过结果轮询。仅在回复为空或只含生图参数 JSON 时，使用同一账号和已上传的参考图补试一次。普通对话、内容拒绝和额度提示不触发这次补试。日志的 `image_timing.no_tool_turns` 记录未调用工具的次数，`no_tool_retries` 记录补试次数。
+Web 文生图和图生图每张图单独请求一次。内部生图指令不写入 `revised_prompt`，也不计入本地用量估算。没有成图时按以下规则处理：
+
+- SSE 完整结束、明确未调用工具，且全程未观察到任务或成图指针时跳过轮询。仅空回复、纯生图参数 JSON 可换号补试，两类各最多 3 次，共享该张图的总时限。关闭自动重试或无其他候选时立即停止，最终仍未调用工具返回 502 `image_tool_not_invoked`。
+- 普通文字回复返回 502 `upstream_image_task_error`，明确拦截或内容拒绝返回 400 `content_policy_violation`。两者都不补试，不向调用方返回上游对话正文。失败张数对应的本系统预扣额度会退还。
+- 已有生图信号或提交状态不明时优先恢复原会话，不重复生成。轮询确认终态为空时返回 502 `no_image_generated`。管理日志用 `upstream_message` 保存文字回复，`image_no_output_account_ids` 记录无图尝试对应的本地账号 ID，`image_timing.no_tool_turns` 和 `no_tool_retries` 记录未调用工具及后续补试次数。
 
 图片模型支持 `gpt-image-2.6-sunburst` 和 `gpt-image-2.6-flare`。走 ChatGPT Web 时，`gpt-image-2` 和各版本模型名均原样发送。指定版本模型时，`2k` / `4k` 作为提示词中的尺寸要求发送，不会切换到 Codex，实际尺寸由上游决定；`gpt-image-2` 的高分辨率请求仍使用原有 Codex 路径。
 
@@ -850,10 +901,8 @@ Web 面板包含以下页面和能力：
 - 用户密钥管理。
 - 在线画图。
 - 图片任务。
-- 图片管理。
-- 图片标签。
+- 日志管理（列表视图、图片视图、图片标签）。
 - 公共画廊。
-- 日志查询。
 - 系统设置。
 - 代理测试。
 - 存储信息。
@@ -886,10 +935,6 @@ Web 面板包含以下页面和能力：
 
 ![logs](assets/logs.png)
 
-图片管理：
-
-![image-manager](assets/image-manager.png)
-
 ## 已禁用或未包含的能力
 
 当前 Go 后端不包含以下能力：
@@ -921,7 +966,7 @@ Web 面板包含以下页面和能力：
 
 ### 返回 403 HTML
 
-说明请求可能触发上游风控。系统会识别该类错误，并在没有输出内容前尝试换号重试。仍然失败时，请检查账号质量、代理质量和账号指纹配置。
+先查看日志管理的「失败明细」。仅有 HTML 标签不能确认拦截来源。Web 生图的「初始化」指公开首页请求，不携带账号授权头，首页拒绝访问不代表账号失效。账号认证结果以实际携带授权信息的接口响应为准。
 
 ### 返回 upstream requires arkose token
 

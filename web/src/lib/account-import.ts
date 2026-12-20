@@ -1,4 +1,29 @@
-import type { AccountImportRecord } from "./api";
+import type { AccountImportRecord, AccountRefreshProgress } from "./api";
+
+export async function* readImportProgress(body: ReadableStream<Uint8Array>) {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      buffer += decoder.decode(value, { stream: !done });
+      const lines = buffer.split("\n");
+      buffer = done ? "" : lines.pop() ?? "";
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const progress = JSON.parse(line) as AccountRefreshProgress & { signup_tokens?: number };
+        if (!progress.progress_id || typeof progress.done !== "boolean") throw new Error("导入进度格式错误");
+        yield progress;
+        if (progress.done) return;
+      }
+      if (done) return;
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
 
 function object(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value)

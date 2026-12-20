@@ -19,6 +19,11 @@ func TestImageProxyFallbackRequiresPreflightConnectionFailure(t *testing.T) {
 	if !shouldRetryImageWithFallback(ctx, Account{}, client, connectErr, "gpt-image-2", "") {
 		t.Fatal("preflight proxy failure should use a fallback outlet")
 	}
+	disabled := new(Server).withImageRetryPolicy(ctx)
+	if canRetryImageProxyPreflight(disabled, client, connectErr, "gpt-image-2", "") ||
+		shouldRetryImageWithFallback(disabled, Account{}, client, connectErr, "gpt-image-2", "") {
+		t.Fatal("disabled retries must stop both sibling and fallback route attempts")
+	}
 	client.imageConversationStarted = true
 	if shouldRetryImageWithFallback(ctx, Account{}, client, connectErr, "gpt-image-2", "") {
 		t.Fatal("conversation dispatch must not be repeated")

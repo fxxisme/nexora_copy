@@ -76,11 +76,9 @@ func (c *UpstreamClient) downloadConversationGIFs(ctx context.Context, conversat
 	for _, artifact := range artifacts {
 		query := url.Values{"message_id": {artifact.MessageID}, "sandbox_path": {artifact.Path}}
 		downloadPath := "/backend-api/conversation/" + url.PathEscape(conversationID) + "/interpreter/download?" + query.Encode()
-		downloadURL, err := c.imageDownloadURL(ctx, downloadPath)
-		if err != nil {
-			return nil, fmt.Errorf("resolve generated GIF: %w", err)
-		}
-		data, err := c.download(ctx, downloadURL)
+		data, err := c.fetchGeneratedImage(ctx, func() (string, error) {
+			return c.imageDownloadURL(ctx, downloadPath)
+		}, true)
 		if err != nil {
 			return nil, fmt.Errorf("download generated GIF: %w", err)
 		}

@@ -114,6 +114,13 @@ cat > "$RELEASE_DIR/config.example.json" <<'JSON'
 {
   "proxy": "",
   "base_url": "",
+  "image_account_remote_preflight": true,
+  "image_success_cooldown_secs": 0,
+  "image_candidate_limit": 20,
+  "image_account_retries": 2,
+  "image_result_timeout_secs": 300,
+  "image_queue_timeout_secs": 0,
+  "image_batch_concurrency": 3,
   "image_account_concurrency": 3
 }
 JSON

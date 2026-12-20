@@ -27,8 +27,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Textarea } from "@/components/ui/textarea";
-import { createAccounts, previewAccounts, type AccountImportRecord } from "@/lib/api";
-import { ImportHistoryDialog } from "./import-history-dialog";
+import { createAccounts, previewAccounts, type AccountImportRecord, type AccountImportStream } from "@/lib/api";
 import { parseAccountImportJSON } from "@/lib/account-import";
 import { cn } from "@/lib/utils";
 
@@ -37,7 +36,7 @@ type AccountSourceType = "web" | "codex";
 
 type AccountImportDialogProps = {
   disabled?: boolean;
-  onImported: (progressId?: string) => void;
+  onImported: (progressId?: string, stream?: AccountImportStream) => void;
 };
 
 type PendingCpaImport = {
@@ -162,7 +161,7 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
         return;
       }
       const data = await createAccounts(normalizedTokens, overrideSourceType ?? sourceType, accountRecords);
-      onImported(data.progress_id);
+      onImported(data.progress_id, data.stream);
       setOpen(false);
       resetState();
 
@@ -615,7 +614,6 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
           </DialogFooter>
         </DialogContent>
       </Dialog>
-      <ImportHistoryDialog />
     </>
   );
 }

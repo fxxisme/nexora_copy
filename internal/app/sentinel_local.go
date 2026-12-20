@@ -366,6 +366,9 @@ func (s *browserSentinelSolver) Turnstile(ctx context.Context, requirements map[
 		} else {
 			last = invalidSentinelToken(token, p)
 		}
+		if !imageRetriesEnabled(ctx) {
+			return "", fmt.Errorf("SDK solve failed: %s", last)
+		}
 	}
 	if dx == "" {
 		return "", fmt.Errorf("SDK solve failed and no VM challenge was supplied: %s", last)
@@ -387,7 +390,7 @@ func (s *browserSentinelSolver) Turnstile(ctx context.Context, requirements map[
 		} else {
 			last = reason
 		}
-		if last != "solver returned a VM step count" {
+		if !imageRetriesEnabled(ctx) || last != "solver returned a VM step count" {
 			break
 		}
 	}

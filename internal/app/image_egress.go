@@ -13,6 +13,10 @@ func (s *Server) acquireImageProxyRoute(ctx context.Context, selected proxyRoute
 }
 
 func (s *Server) acquireImageProxyRouteExcluding(ctx context.Context, selected proxyRoute, excluded map[string]bool) (proxyRoute, func(), error) {
+	return s.reserveImageProxy(ctx, selected, excluded, nil)
+}
+
+func (s *Server) reserveImageProxy(ctx context.Context, selected proxyRoute, excluded map[string]bool, beforeWait func() error) (proxyRoute, func(), error) {
 	noop := func() {}
 	if err := ctx.Err(); err != nil {
 		return proxyRoute{}, nil, &proxyConnectionError{cause: err}
@@ -30,7 +34,7 @@ func (s *Server) acquireImageProxyRouteExcluding(ctx context.Context, selected p
 	}
 	var route proxyRoute
 	release := noop
-	err = s.imageEgressQueue.acquire(ctx, groupID, func() (bool, error) {
+	err = s.imageEgressQueue.acquireWithWait(ctx, groupID, beforeWait, func() (bool, error) {
 		candidates, err := s.store.imageProxyCandidates(ctx, groupID, selected.NodeID, excluded)
 		if err != nil {
 			return false, err
@@ -61,6 +65,71 @@ func (s *Server) acquireImageProxyRouteExcluding(ctx context.Context, selected p
 		return proxyRoute{}, nil, &proxyConnectionError{cause: err}
 	}
 	return route, release, nil
+}
+
+type imageEgressSlot struct {
+	route   proxyRoute
+	release func()
+}
+
+// A route may be bound to one account or group, so we must select the
+// account first. Under contention, give its lease back before sleeping.
+// Once the proxy is available, revalidate the same account with a single
+// non-waiting transaction. Never wait for one resource while holding another.
+func (s *Server) waitImageResources(ctx context.Context, model, resolution string, excluded map[string]bool) (Account, error) {
+	for {
+		start := time.Now()
+		wait, done := imageWaitContext(ctx, "account_queue_ms")
+		a, err := s.waitImageAccount(wait, model, resolution, excluded)
+		done()
+		if err != nil {
+			return Account{}, imageQueueDeadline(err, "image_account_queue_timeout", "等待可用生图账号", start)
+		}
+		selected, err := s.selectedProxyRouteForAccount(a)
+		if err != nil {
+			return Account{}, errors.Join(err, s.store.releaseImageAccount(a))
+		}
+		start = time.Now()
+		wait, done = imageWaitContext(ctx, "proxy_queue_ms")
+		yielded := false
+		route, release, err := s.reserveImageProxy(wait, selected, nil, func() error {
+			if err := s.store.releaseImageAccount(a); err != nil {
+				return err
+			}
+			yielded = true
+			imageTimingFrom(ctx).add("proxy_queue_yields", 1)
+			return nil
+		})
+		done()
+		if err != nil {
+			if !yielded {
+				err = errors.Join(err, s.store.releaseImageAccount(a))
+			}
+			return Account{}, imageQueueDeadline(err, "image_proxy_queue_timeout", "等待可用生图代理出口", start)
+		}
+		if yielded {
+			wait, done = imageWaitContext(ctx, "account_queue_ms")
+			fresh, err := s.store.acquireImageAccountForID(wait, isCodexImageRequest(model, resolution), codexPlanTypeFromModel(model), excluded, s.imageConcurrency(), imageLeaseTTL, a.ID)
+			done()
+			if err != nil {
+				release()
+				if errors.Is(err, errImageSlotsBusy) || errors.Is(err, errNoImageAccount) || errors.Is(err, errNoCodexImageAccount) || errors.Is(err, errImageUploadLimited) {
+					continue
+				}
+				return Account{}, imageDeadline(err, "image_account_queue_timeout", "重新申请生图账号")
+			}
+			if fresh.Proxy != a.Proxy || fresh.GroupID != a.GroupID || imageIdentity(fresh) != imageIdentity(a) {
+				release()
+				if err := s.store.releaseImageAccount(fresh); err != nil {
+					return Account{}, err
+				}
+				continue
+			}
+			a = fresh
+		}
+		a.imageEgress = &imageEgressSlot{route, release}
+		return a, nil
+	}
 }
 
 // Re-read only the selected group when its head wakes. Nodes may have been

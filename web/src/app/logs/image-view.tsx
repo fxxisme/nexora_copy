@@ -13,8 +13,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { deleteImageTag, deleteManagedImages, downloadImages, downloadSingleImage, fetchImageOwners, fetchImageTags, fetchManagedImages, getMyPublishedBatch, publishGalleryItem, setImageTags, type ImageOwner, type ManagedImage } from "@/lib/api";
-import { useAuthGuard } from "@/lib/use-auth-guard";
+import { deleteImageTag, deleteManagedImages, downloadImages, downloadSingleImage, fetchImageOwners, fetchImageTags, fetchManagedImages, fetchMatchingImagePaths, imageRequestIdFromSearch, getMyPublishedBatch, publishGalleryItem, setImageTags, type ImageOwner, type ManagedImage } from "@/lib/api";
 
 const LONG_PRESS_MS = 800;
 
@@ -210,19 +209,6 @@ function OwnerOption({
   );
 }
 
-// 模块级缓存。组件每次切回 image-manager 都会重新挂载，
-// 不缓存的话 items 从 [] 起跳、isLoading=true 让网格高度从 0 撑到 N 行，
-// 视觉上是设置页之外最严重的"跳动"页面。
-type ImageManagerCache = {
-  items: ManagedImage[];
-  allTags: string[];
-  owners: ImageOwner[];
-  startDate: string;
-  endDate: string;
-  owner: string;
-};
-let cachedImageManager: ImageManagerCache | null = null;
-
 function useLongPress(onLongPress: () => void, ms = LONG_PRESS_MS) {
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeRef = useRef(false);
@@ -253,21 +239,27 @@ function useLongPress(onLongPress: () => void, ms = LONG_PRESS_MS) {
   };
 }
 
-function ImageManagerContent() {
-  // 命中缓存时直接拿来当初始 state，避免切回时网格塌缩成空再撑回。
-  const [items, setItemsState] = useState<ManagedImage[]>(() => cachedImageManager?.items ?? []);
-  const [startDate, setStartDate] = useState(() => cachedImageManager?.startDate ?? "");
-  const [endDate, setEndDate] = useState(() => cachedImageManager?.endDate ?? "");
-  const [owner, setOwner] = useState(() => cachedImageManager?.owner ?? "");
-  const [owners, setOwnersState] = useState<ImageOwner[]>(() => cachedImageManager?.owners ?? []);
+export default function ImageView({ initialRequestId, onOpenLog }: { initialRequestId: string; onOpenLog: (id: string) => void }) {
+  const [items, setItems] = useState<ManagedImage[]>([]);
+  const [startDate, setStartDate] = useState("");
+  const [endDate, setEndDate] = useState("");
+  const [owner, setOwner] = useState("");
+  const [owners, setOwners] = useState<ImageOwner[]>([]);
+  const [search, setSearch] = useState(initialRequestId);
+  const [requestFilter, setRequestFilter] = useState(initialRequestId);
   const [ownerPickerOpen, setOwnerPickerOpen] = useState(false);
   const [lightboxIndex, setLightboxIndex] = useState(0);
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const [page, setPage] = useState(1);
-  const [isLoading, setIsLoading] = useState(() => cachedImageManager === null);
+  const [total, setTotal] = useState(0);
+  const [matchingPaths, setMatchingPaths] = useState<string[]>([]);
+  const [loadingPaths, setLoadingPaths] = useState(false);
+  const requestId = useRef(0);
+  const pathsRequest = useRef(0);
+  const [isLoading, setIsLoading] = useState(true);
   const [deleteTarget, setDeleteTarget] = useState<ManagedImage | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
-  const [allTags, setAllTagsState] = useState<string[]>(() => cachedImageManager?.allTags ?? []);
+  const [allTags, setAllTags] = useState<string[]>([]);
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
   const [tagEditTarget, setTagEditTarget] = useState<ManagedImage | null>(null);
   const [tagInput, setTagInput] = useState("");
@@ -291,63 +283,9 @@ function ImageManagerContent() {
   const [promptDraft, setPromptDraft] = useState("");
   const [publishingDialog, setPublishingDialog] = useState(false);
 
-  // 写 items / allTags 同步刷新缓存，下次切回拿到最新值。
-  // 同时支持值与 functional updater 两种形式（旧代码大量用 setItems(prev => ...)）。
-  const setItems = useCallback(
-    (next: ManagedImage[] | ((prev: ManagedImage[]) => ManagedImage[])) => {
-      setItemsState((prev) => {
-        const value = typeof next === "function" ? (next as (p: ManagedImage[]) => ManagedImage[])(prev) : next;
-        cachedImageManager = {
-          items: value,
-          allTags: cachedImageManager?.allTags ?? [],
-          owners: cachedImageManager?.owners ?? [],
-          startDate,
-          endDate,
-          owner,
-        };
-        return value;
-      });
-    },
-    [startDate, endDate, owner],
-  );
-  const setAllTags = useCallback(
-    (next: string[] | ((prev: string[]) => string[])) => {
-      setAllTagsState((prev) => {
-        const value = typeof next === "function" ? (next as (p: string[]) => string[])(prev) : next;
-        cachedImageManager = {
-          items: cachedImageManager?.items ?? [],
-          allTags: value,
-          owners: cachedImageManager?.owners ?? [],
-          startDate,
-          endDate,
-          owner,
-        };
-        return value;
-      });
-    },
-    [startDate, endDate, owner],
-  );
-  const setOwners = useCallback(
-    (next: ImageOwner[]) => {
-      // 兜底：永远只把数组写进 state 与缓存。dev 下 Fast Refresh 偶尔会把旧
-      // state slot 串过来，给后续 `for..of`/`.find` 等操作炸场，集中拦在写入处。
-      const safe = Array.isArray(next) ? next : [];
-      setOwnersState(safe);
-      cachedImageManager = {
-        items: cachedImageManager?.items ?? [],
-        allTags: cachedImageManager?.allTags ?? [],
-        owners: safe,
-        startDate,
-        endDate,
-        owner,
-      };
-    },
-    [startDate, endDate, owner],
-  );
-
-  const filteredItems = selectedTags.length > 0
-    ? items.filter((item) => selectedTags.every((t) => (item.tags ?? []).includes(t)))
-    : items;
+  const filters = { start_date: startDate, end_date: endDate, owner, tags: selectedTags, request_id: requestFilter };
+  const searchId = imageRequestIdFromSearch(search.trim()) ?? search.trim();
+  const filteredItems = items;
 
   const lightboxImages = filteredItems.map((item) => ({
     id: item.name,
@@ -356,9 +294,9 @@ function ImageManagerContent() {
     dimensions: item.width && item.height ? `${item.width} x ${item.height}` : undefined,
   }));
   const pageSize = 12;
-  const pageCount = Math.max(1, Math.ceil(filteredItems.length / pageSize));
+  const pageCount = Math.max(1, Math.ceil(total / pageSize));
   const safePage = Math.min(page, pageCount);
-  const currentRows = filteredItems.slice((safePage - 1) * pageSize, safePage * pageSize);
+  const currentRows = items;
   const selectedSet = useMemo(() => new Set(selectedPaths), [selectedPaths]);
   const ownerNameById = useMemo(() => {
     const map = new Map<string, string>();
@@ -370,29 +308,52 @@ function ImageManagerContent() {
     }
     return map;
   }, [owners]);
-  const selectedCount = deleteMode === "filtered" ? items.length : selectedPaths.length;
+  const selectedCount = deleteMode === "filtered" ? matchingPaths.length : selectedPaths.length;
   const currentPageSelected = currentRows.length > 0 && currentRows.every((item) => selectedSet.has(imageKey(item)));
-  const allSelected = filteredItems.length > 0 && filteredItems.every((item) => selectedSet.has(imageKey(item)));
+  const allSelected = total > 0 && selectedSet.size === total && currentPageSelected;
+
+  const selectMatching = async (deleting: boolean) => {
+    const request = ++pathsRequest.current;
+    setLoadingPaths(true);
+    try {
+      const { paths } = await fetchMatchingImagePaths(filters);
+      if (request !== pathsRequest.current) return;
+      if (deleting) {
+        setMatchingPaths(paths);
+        setDeleteMode("filtered");
+      } else {
+        setSelectedPaths(paths);
+      }
+    } catch (error) {
+      if (request === pathsRequest.current) toast.error(error instanceof Error ? error.message : "读取图片路径失败");
+    } finally {
+      if (request === pathsRequest.current) setLoadingPaths(false);
+    }
+  };
 
   const loadImages = async (silent = false) => {
-    if (!silent) setIsLoading(true);
+    const request = ++requestId.current;
+    setIsLoading(!silent);
     try {
       const [data, tagsData, ownersData] = await Promise.all([
-        fetchManagedImages({ start_date: startDate, end_date: endDate, owner }),
+        fetchManagedImages({ ...filters, page, page_size: pageSize }),
         fetchImageTags(),
         fetchImageOwners(),
       ]);
+      if (request !== requestId.current) return;
       setItems(data.items);
+      setTotal(data.total);
+      setPage(data.page);
       setAllTags(tagsData.tags);
       setOwners(ownersData.items);
-      setSelectedPaths((current) => current.filter((path) => data.items.some((item) => imageKey(item) === path)));
-      setPage(1);
+
       // 播种发布状态：admin 视角下后端会跨用户返回所有已发布的 rel。
       // 不阻塞主流程；失败静默，下次 reload 再试。
       const rels = data.items.map((it) => it.rel).filter(Boolean);
       if (rels.length > 0) {
         try {
           const { items: published } = await getMyPublishedBatch(rels);
+          if (request !== requestId.current) return;
           setPublishStates((prev) => {
             const next = new Map(prev);
             // 先清掉这一批 rel 的旧状态再写新状态——避免别人撤回了角标还残留
@@ -415,9 +376,9 @@ function ImageManagerContent() {
         }
       }
     } catch (error) {
-      if (!silent) toast.error(error instanceof Error ? error.message : "加载图片失败");
+      if (request === requestId.current && !silent) toast.error(error instanceof Error ? error.message : "加载图片失败");
     } finally {
-      if (!silent) setIsLoading(false);
+      if (request === requestId.current) setIsLoading(false);
     }
   };
 
@@ -502,6 +463,7 @@ function ImageManagerContent() {
       await deleteManagedImages({ paths: [deleteTarget.rel] });
       setItems((prev) => prev.filter((item) => item.rel !== deleteTarget.rel));
       setSelectedPaths((prev) => prev.filter((p) => p !== imageKey(deleteTarget)));
+      await loadImages(true);
       toast.success("图片已删除");
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "删除失败");
@@ -515,6 +477,7 @@ function ImageManagerContent() {
     try {
       const result = await setImageTags(item.rel, tags);
       setItems((prev) => prev.map((i) => i.rel === item.rel ? { ...i, tags: result.tags } : i));
+      if (selectedTags.length) await loadImages(true);
       const tagsData = await fetchImageTags();
       setAllTags(tagsData.tags);
     } catch (error) {
@@ -578,7 +541,17 @@ function ImageManagerContent() {
     }
   }, []);
 
+  const searchImages = () => {
+    if (searchId === requestFilter) void loadImages();
+    else {
+      setPage(1);
+      setRequestFilter(searchId);
+    }
+  };
+
   const clearFilters = () => {
+    setSearch("");
+    setRequestFilter("");
     setStartDate("");
     setEndDate("");
     setOwner("");
@@ -595,7 +568,7 @@ function ImageManagerContent() {
     try {
       const data = await deleteManagedImages(
         deleteMode === "filtered"
-          ? { start_date: startDate, end_date: endDate, owner, all_matching: true }
+          ? { paths: matchingPaths }
           : { paths: selectedPaths },
       );
       toast.success(`已删除 ${data.removed} 张图片`);
@@ -610,7 +583,7 @@ function ImageManagerContent() {
   };
 
   const handleBatchDownload = async () => {
-    const paths = deleteMode === "filtered" ? items.map((item) => item.rel) : selectedPaths;
+    const paths = deleteMode === "filtered" ? matchingPaths : selectedPaths;
     if (paths.length === 0) return;
     setIsDownloading(true);
     try {
@@ -627,51 +600,58 @@ function ImageManagerContent() {
     await downloadSingleImage(item.rel);
   };
 
-  // 首次挂载且缓存命中（filter 与缓存一致）→ 静默刷新；
-  // 之后改 filter 触发的 effect 都正常 spinner。
-  const isFirstRunRef = useRef(true);
   useEffect(() => {
-    const isFirst = isFirstRunRef.current;
-    isFirstRunRef.current = false;
-    const cacheMatches =
-      !!cachedImageManager &&
-      cachedImageManager.startDate === startDate &&
-      cachedImageManager.endDate === endDate &&
-      cachedImageManager.owner === owner;
-    void loadImages(isFirst && cacheMatches);
-  }, [startDate, endDate, owner]);
+    pathsRequest.current++;
+    setLoadingPaths(false);
+    setSelectedPaths([]);
+    setMatchingPaths([]);
+    setDeleteMode(null);
+    setItems([]);
+    setTotal(0);
+    setPage(1);
+    return () => { pathsRequest.current++; };
+  }, [startDate, endDate, owner, selectedTags, requestFilter]);
+  useEffect(() => {
+    void loadImages();
+    return () => { requestId.current++; };
+  }, [startDate, endDate, owner, selectedTags, requestFilter, page]);
 
   return (
-    <section className="mt-4 space-y-5 sm:mt-6">
-      <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
-        <div className="space-y-1">
-          <div className="text-xs font-semibold tracking-[0.18em] text-stone-500 uppercase">Images</div>
-          <h1 className="text-2xl font-semibold tracking-tight">图片管理</h1>
-        </div>
-        <div className="flex flex-wrap gap-2">
-          <DateRangeFilter startDate={startDate} endDate={endDate} onChange={(start, end) => { setStartDate(start); setEndDate(end); }} />
-          <OwnerFilter
-            value={owner}
-            owners={owners}
-            open={ownerPickerOpen}
-            onOpenChange={setOwnerPickerOpen}
-            onChange={(next) => {
-              setOwner(next);
-              setOwnerPickerOpen(false);
-            }}
-          />
-          <Button variant="outline" onClick={clearFilters} className="h-10 rounded-xl border-stone-200 bg-white px-4 text-stone-700">
-            清除筛选条件
-          </Button>
-          <Button onClick={() => void loadImages()} disabled={isLoading} className="h-10 rounded-xl bg-stone-950 px-4 text-white hover:bg-stone-800">
-            {isLoading ? <LoaderCircle className="size-4 animate-spin" /> : <Search className="size-4" />}
-            查询
-          </Button>
-          <Button variant="outline" onClick={() => setDeleteMode("filtered")} disabled={isDeleting || items.length === 0 || (!startDate && !endDate && !owner)} className="h-10 rounded-xl border-rose-200 bg-white px-4 text-rose-600 hover:bg-rose-50">
-            <Trash2 className="size-4" />
-            删除匹配结果
-          </Button>
-        </div>
+    <section className="space-y-5">
+      <div className="flex flex-wrap gap-2">
+        <DateRangeFilter startDate={startDate} endDate={endDate} onChange={(start, end) => { setStartDate(start); setEndDate(end); }} />
+        <OwnerFilter
+          value={owner}
+          owners={owners}
+          open={ownerPickerOpen}
+          onOpenChange={setOwnerPickerOpen}
+          onChange={(next) => {
+            setOwner(next);
+            setOwnerPickerOpen(false);
+          }}
+        />
+        <Input
+          type="search"
+          aria-label="图片请求 ID"
+          placeholder="搜索请求 ID 或图片文件名"
+          className="h-10 w-full rounded-xl border-stone-200 bg-white sm:w-64"
+          value={search}
+          onChange={(event) => setSearch(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && !event.nativeEvent.isComposing && !isLoading && !isDeleting) searchImages();
+          }}
+        />
+        <Button variant="outline" onClick={clearFilters} className="h-10 rounded-xl border-stone-200 bg-white px-4 text-stone-700">
+          清除筛选条件
+        </Button>
+        <Button onClick={searchImages} disabled={isLoading || isDeleting} className="h-10 rounded-xl bg-stone-950 px-4 text-white hover:bg-stone-800">
+          {isLoading ? <LoaderCircle className="size-4 animate-spin" /> : <Search className="size-4" />}
+          查询
+        </Button>
+        <Button variant="outline" onClick={() => void selectMatching(true)} disabled={loadingPaths || isLoading || isDeleting || total === 0 || searchId !== requestFilter || (!startDate && !endDate && !owner && !selectedTags.length && !requestFilter)} className="h-10 rounded-xl border-rose-200 bg-white px-4 text-rose-600 hover:bg-rose-50">
+          <Trash2 className="size-4" />
+          删除匹配结果
+        </Button>
       </div>
 
       {allTags.length > 0 ? (
@@ -727,14 +707,13 @@ function ImageManagerContent() {
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-stone-100 px-5 py-4">
             <div className="flex flex-wrap items-center gap-3 text-sm text-stone-600">
               <ImageIcon className="size-4" />
-              共 {filteredItems.length} 张
-              {selectedTags.length > 0 ? <span className="text-stone-400">（筛选自 {items.length} 张）</span> : null}
+              共 {total} 张
               <label className="flex items-center gap-2">
                 <Checkbox checked={currentPageSelected} onCheckedChange={(checked) => togglePaths(currentRows.map(imageKey), Boolean(checked))} />
                 本页全选
               </label>
               <label className="flex items-center gap-2">
-                <Checkbox checked={allSelected} onCheckedChange={(checked) => togglePaths(filteredItems.map(imageKey), Boolean(checked))} />
+                <Checkbox checked={allSelected} disabled={loadingPaths || isLoading} onCheckedChange={(checked) => checked ? void selectMatching(false) : setSelectedPaths([])} />
                 全选结果
               </label>
               {selectedPaths.length > 0 ? <span>已选 {selectedPaths.length} 张</span> : null}
@@ -873,7 +852,12 @@ function ImageManagerContent() {
                   </div>
                   <div className="flex items-center justify-between gap-2">
                     <span>{formatSize(item.size)}</span>
-                    <span>{item.width && item.height ? `${item.width} x ${item.height}` : "-"}</span>
+                    {item.width && item.height ? <span>{item.width} x {item.height}</span> : null}
+                    {item.request_id && item.has_log ? (
+                      <button type="button" className="font-medium text-stone-700 hover:underline" title={item.request_id} onClick={() => onOpenLog(item.request_id!)}>
+                        查看日志
+                      </button>
+                    ) : null}
                   </div>
                   <div className="flex flex-wrap items-center gap-1">
                     {item.owner_id ? (() => {
@@ -968,11 +952,11 @@ function ImageManagerContent() {
             )})}
           </div>
           <div className="flex items-center justify-end gap-2 border-t border-stone-100 px-4 py-3 text-sm text-stone-500">
-            <span>第 {safePage} / {pageCount} 页，共 {filteredItems.length} 张</span>
-            <Button variant="outline" size="icon" className="size-9 rounded-lg border-stone-200 bg-white" disabled={safePage <= 1} onClick={() => setPage((value) => Math.max(1, value - 1))}>
+            <span>第 {safePage} / {pageCount} 页，共 {total} 张</span>
+            <Button variant="outline" size="icon" className="size-9 rounded-lg border-stone-200 bg-white" disabled={isLoading || safePage <= 1} onClick={() => setPage((value) => Math.max(1, value - 1))}>
               <ChevronLeft className="size-4" />
             </Button>
-            <Button variant="outline" size="icon" className="size-9 rounded-lg border-stone-200 bg-white" disabled={safePage >= pageCount} onClick={() => setPage((value) => Math.min(pageCount, value + 1))}>
+            <Button variant="outline" size="icon" className="size-9 rounded-lg border-stone-200 bg-white" disabled={isLoading || safePage >= pageCount} onClick={() => setPage((value) => Math.min(pageCount, value + 1))}>
               <ChevronRight className="size-4" />
             </Button>
           </div>
@@ -986,7 +970,7 @@ function ImageManagerContent() {
             <DialogTitle className="pr-8">确认删除</DialogTitle>
           </DialogHeader>
           <p className="text-sm text-stone-600">
-            确定要删除这张图片吗？此操作不可恢复。
+            将删除这张图片及其远端副本，保留调用日志。此操作不可恢复。
           </p>
           {deleteTarget ? (
             <div className="flex items-center gap-3 overflow-hidden rounded-xl border border-stone-200 bg-stone-50 p-3">
@@ -1028,7 +1012,7 @@ function ImageManagerContent() {
             <DialogTitle>{deleteMode === "filtered" ? "删除匹配结果" : "删除所选图片"}</DialogTitle>
           </DialogHeader>
           <p className="text-sm text-stone-600">
-            确认删除 {selectedCount} 张图片吗？删除后无法恢复。
+            将删除 {selectedCount} 张图片及其远端副本，保留调用日志。此操作不可恢复。
           </p>
           <DialogFooter>
             <Button variant="outline" className="rounded-xl" onClick={() => setDeleteMode(null)} disabled={isDeleting}>
@@ -1136,12 +1120,4 @@ function ImageManagerContent() {
       </Dialog>
     </section>
   );
-}
-
-export default function ImageManagerPage() {
-  const { isCheckingAuth, session } = useAuthGuard(["admin"]);
-  if (isCheckingAuth || !session || session.role !== "admin") {
-    return <div className="flex min-h-[40vh] items-center justify-center"><LoaderCircle className="size-5 animate-spin text-stone-400" /></div>;
-  }
-  return <ImageManagerContent />;
 }

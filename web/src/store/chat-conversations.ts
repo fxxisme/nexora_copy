@@ -10,6 +10,8 @@ import {
   type ChatPersistedMessage,
 } from "@/lib/api";
 
+type ConversationSummary = Omit<ChatConversation, "messages">;
+
 type SavePayload = {
   id?: string;
   title?: string;
@@ -18,7 +20,7 @@ type SavePayload = {
 };
 
 type ChatConversationsState = {
-  items: ChatConversation[];
+  items: ConversationSummary[];
   isLoading: boolean;
   hasLoaded: boolean;
   loadError: string;
@@ -27,13 +29,15 @@ type ChatConversationsState = {
   remove: (id: string) => Promise<void>;
 };
 
-function sortByUpdatedAt(items: ChatConversation[]): ChatConversation[] {
-  return [...items].sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
+function sortByUpdatedAt(items: ConversationSummary[]): ConversationSummary[] {
+  const timestamp = (value: string | number) => typeof value === "number" ? value : Date.parse(value) || 0;
+  return [...items].sort((a, b) => timestamp(b.updated_at) - timestamp(a.updated_at));
 }
 
-function upsertConversation(items: ChatConversation[], next: ChatConversation): ChatConversation[] {
+function upsertConversation(items: ConversationSummary[], next: ChatConversation): ConversationSummary[] {
   const without = items.filter((item) => item.id !== next.id);
-  return sortByUpdatedAt([next, ...without]);
+  const { messages: _messages, ...summary } = next;
+  return sortByUpdatedAt([summary, ...without]);
 }
 
 export const useChatConversationsStore = create<ChatConversationsState>((set, get) => ({

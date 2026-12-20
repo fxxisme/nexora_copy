@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,7 +14,36 @@ import (
 	"time"
 )
 
-func TestImportHistoryAndPreview(t *testing.T) {
+func assertImportCleared(t *testing.T, s *Server, id string) {
+	t.Helper()
+	if _, ok := s.accountRefreshJobs.get(id); ok {
+		t.Fatal("terminal import retained in memory")
+	}
+	var n int
+	if err := s.store.db.QueryRow("SELECT COUNT(*) FROM app_import_progress WHERE id="+s.store.bind(1), id).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("retained import checkpoints=%d, error=%v", n, err)
+	}
+	r := httptest.NewRequest(http.MethodGet, "/api/accounts/refresh/progress/"+id, nil)
+	r.Header.Set("Authorization", "Bearer admin-key")
+	w := httptest.NewRecorder()
+	s.handleAccountsRefreshProgress(w, r)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("completed import still queryable: HTTP %d", w.Code)
+	}
+}
+
+func waitImportCleared(t *testing.T, s *Server, id string) {
+	t.Helper()
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if _, ok := s.accountRefreshJobs.get(id); !ok {
+			assertImportCleared(t, s, id)
+			return
+		}
+	}
+	t.Fatal("background import did not clear progress")
+}
+
+func TestImportProgressAndPreview(t *testing.T) {
 	for _, backend := range []string{"sqlite", "postgres"} {
 		t.Run(backend, func(t *testing.T) {
 			dsn := ""
@@ -50,34 +80,25 @@ func TestImportHistoryAndPreview(t *testing.T) {
 			if len(store.LoadAccounts()) != 0 || !strings.Contains(string(preview), `"added":105`) {
 				t.Fatal("preview changed data or counts")
 			}
+			stream := call("/api/accounts/import?async=1&stream=1", s.handleAccountsImport, "POST")
+			decoder := json.NewDecoder(bytes.NewReader(stream))
 			var start accountRefreshProgress
-			if json.Unmarshal(call("/api/accounts/import?async=1", s.handleAccountsImport, "POST"), &start) != nil || start.ID == "" || start.Total != 106 {
-				t.Fatal("missing job")
+			if decoder.Decode(&start) != nil || start.ID == "" || start.Total != 106 || start.Done || start.Processed != 1 {
+				t.Fatal("missing initial import progress")
 			}
-			for deadline := time.Now().Add(10 * time.Second); ; {
-				var done bool
-				if err := store.db.QueryRow("SELECT done FROM app_import_jobs WHERE id="+store.bind(1), start.ID).Scan(&done); err != nil {
-					t.Fatal(err)
-				}
-				if done {
-					break
-				}
-				if time.Now().After(deadline) {
-					t.Fatal("job timeout")
-				}
-				time.Sleep(10 * time.Millisecond)
-			}
-			s.accountRefreshJobs.discard(start.ID)
 			var p accountRefreshProgress
-			if json.Unmarshal(call("/api/accounts/refresh/progress/"+start.ID, s.handleAccountsRefreshProgress, "GET"), &p) != nil || !p.Done || p.Total != start.Total || p.Processed != p.Total || p.Failed != 106 || p.Import == nil || p.Import.Invalid != 1 || p.Import.Duplicates != 1 {
-				t.Fatal("progress not restored")
+			for !p.Done {
+				p = accountRefreshProgress{}
+				if err := decoder.Decode(&p); err != nil || p.ID != start.ID {
+					t.Fatal("missing stream result", err)
+				}
 			}
-			var page struct {
-				Items []accountRefreshFailure
-				More  bool
+			assertImportCleared(t, s, start.ID)
+			if p.Total != start.Total || p.Processed != p.Total || p.Failed != 106 || p.Import == nil || p.Import.Invalid != 1 || p.Import.Duplicates != 1 {
+				t.Fatal("incorrect terminal progress")
 			}
-			if json.Unmarshal(call("/api/accounts/import/history?id="+start.ID+"&page=6", s.handleImportHistory, "GET"), &page) != nil || len(page.Items) != 6 || page.More {
-				t.Fatal("failure pagination lost records")
+			if len(p.Errors) != 100 {
+				t.Fatalf("expected bounded failure summary, got %d of %d", len(p.Errors), p.Failed)
 			}
 			a, ok, _ := store.AccountByEmail("user0@example.com")
 			if !ok {
@@ -90,25 +111,10 @@ func TestImportHistoryAndPreview(t *testing.T) {
 				t.Fatal("cross-account update")
 			}
 			p.Done = false
-			body, _ := json.Marshal(p)
-			if _, err := store.db.Exec("UPDATE app_import_jobs SET updated=1,done=false,payload="+store.bind(1), string(body)); err != nil {
-				t.Fatal(err)
+			if err := store.persistImportProgress(p); !errors.Is(err, errImportClosed) {
+				t.Fatal("late heartbeat accepted after completion", err)
 			}
-			var interrupted accountRefreshProgress
-			if err := json.Unmarshal(call("/api/accounts/refresh/progress/"+start.ID, s.handleAccountsRefreshProgress, "GET"), &interrupted); err != nil || !interrupted.Done || interrupted.Import == nil || interrupted.Import.Error != importInterrupted {
-				t.Fatal("progress poll missed interruption", err)
-			}
-			if !strings.Contains(string(call("/api/accounts/import/history", s.handleImportHistory, "GET")), "已中断") {
-				t.Fatal("interruption not reported")
-			}
-			if err := store.persistImportProgress(p, nil); !errors.Is(err, errImportClosed) {
-				t.Fatal("late heartbeat accepted after interruption", err)
-			}
-			recovered, err := readImportHistory(store.db.QueryRow("SELECT started,updated,payload FROM app_import_jobs WHERE done=TRUE AND id="+store.bind(1), p.ID))
-			if err != nil || !recovered.Done || recovered.Import == nil || recovered.Import.Error != importInterrupted || recovered.Processed != p.Processed {
-				t.Fatal("interruption was not persisted with original counts", err)
-			}
-			// The synchronous endpoint must commit the same history before returning.
+			// The synchronous endpoint sends its summary without retaining it.
 			mixed := []map[string]string{records[0]}
 			for range 201 {
 				mixed = append(mixed, map[string]string{"email": "missing@example.com"})
@@ -118,48 +124,64 @@ func TestImportHistoryAndPreview(t *testing.T) {
 			if err := json.Unmarshal(call("/api/accounts/import?compact=1", s.handleAccountsImport, "POST"), &syncResult); err != nil || syncResult.ID == "" || syncResult.Total != 202 {
 				t.Fatal("missing synchronous import summary", err)
 			}
-			s.accountRefreshJobs.discard(syncResult.ID)
-			var saved accountRefreshProgress
-			if err := json.Unmarshal(call("/api/accounts/refresh/progress/"+syncResult.ID, s.handleAccountsRefreshProgress, "GET"), &saved); err != nil || !saved.Done || saved.Import == nil || saved.Import.Invalid != 201 || saved.Total != syncResult.Total || saved.Failed != 202 || saved.Processed != saved.Total {
-				t.Fatal("lost synchronous import history", err)
+			assertImportCleared(t, s, syncResult.ID)
+			if !syncResult.Done || syncResult.Import == nil || syncResult.Import.Invalid != 201 || syncResult.Failed != 202 || syncResult.Processed != syncResult.Total {
+				t.Fatal("lost synchronous import summary")
 			}
-			if err := json.Unmarshal(call("/api/accounts/import/history?id="+syncResult.ID+"&page=11", s.handleImportHistory, "GET"), &page); err != nil || len(page.Items) != 2 || page.More || page.Items[0].Account != "第 202 条" || page.Items[1].Account != "user0@example.com" {
-				t.Fatal("invalid and runtime failure batches overlapped", err)
+			if len(syncResult.Errors) != 202 || syncResult.Errors[1].Account != "第 2 条" || syncResult.Errors[201].Account != "第 202 条" {
+				t.Fatal("invalid rows not reported in input order")
 			}
 		})
 	}
 }
 
-func TestImportCheckpointRollsBackPartialFailureBatch(t *testing.T) {
-	store := NewStore(t.TempDir())
-	defer store.Close()
-	p := accountRefreshProgress{ID: uuid4(), Total: 102, Import: &accountImportProgress{}}
-	tx, err := store.db.Begin()
+func TestImportProgressClearsCompletedAndStaleJobs(t *testing.T) {
+	s := importSafetyServer(t, "sqlite", "")
+	tx, err := s.store.db.Begin()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	if err := store.startImportHistory(tx, p, nil); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tx.Exec(`CREATE TRIGGER fail_last_chunk BEFORE INSERT ON app_import_failures
-		WHEN NEW.position > 100 BEGIN SELECT RAISE(ABORT, 'test failure'); END`); err != nil {
-		t.Fatal(err)
+	for _, id := range []string{"running", "completed", "stale", "legacy"} {
+		if err := s.store.startImportProgress(tx, accountRefreshProgress{ID: id, Total: 1}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	p.Processed, p.Failed, p.Done = p.Total, p.Total, true
-	if err := store.persistImportProgress(p, make([]accountRefreshFailure, p.Failed)); err == nil {
-		t.Fatal("failed batch unexpectedly committed")
+	if err := s.store.persistImportProgress(accountRefreshProgress{ID: "completed", Total: 1, Done: true}); err != nil {
+		t.Fatal(err)
 	}
-	var n int
-	saved, err := readImportHistory(store.db.QueryRow("SELECT started,updated,payload FROM app_import_jobs WHERE done=FALSE"))
-	if err != nil || saved.Done || saved.Processed != 0 {
-		t.Fatal("progress advanced without its failure records", err)
+	assertImportCleared(t, s, "completed")
+	if _, err := s.store.db.Exec(`UPDATE app_import_progress SET updated=1 WHERE id='stale'`); err != nil {
+		t.Fatal(err)
 	}
-	if err := store.db.QueryRow("SELECT COUNT(*) FROM app_import_failures").Scan(&n); err != nil || n != 0 {
-		t.Fatal("partial failure batch committed", err)
+	if _, err := s.store.db.Exec(`UPDATE app_import_progress SET done=TRUE WHERE id='legacy'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.store.interruptStaleImports(t.Context(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"stale", "legacy"} {
+		assertImportCleared(t, s, id)
+		if err := s.store.persistImportProgress(accountRefreshProgress{ID: id}); !errors.Is(err, errImportClosed) {
+			t.Fatal("late heartbeat accepted after interruption", err)
+		}
+	}
+	if p, err := s.store.loadImportProgress(t.Context(), "running"); err != nil || p.Total != 1 || p.Done {
+		t.Fatal("active import lost its checkpoint", err)
+	}
+	s.mux = http.NewServeMux()
+	s.routes()
+	for _, path := range []string{"import/history", "import/history?id=recent"} {
+		r := httptest.NewRequest(http.MethodGet, "/api/accounts/"+path, nil)
+		r.Header.Set("Authorization", "Bearer admin-key")
+		w := httptest.NewRecorder()
+		s.mux.ServeHTTP(w, r)
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("%s: got HTTP %d", path, w.Code)
+		}
 	}
 }
 
@@ -240,28 +262,80 @@ func TestAsyncImportReturnsBeforeRefreshAndFinishesMerge(t *testing.T) {
 	if a, ok, _ := s.store.AccountByEmail(email); !ok || a.AccessToken != "old" {
 		t.Fatal("unverified replacement overwrote original account")
 	}
-	wait := func(done bool) accountRefreshProgress {
-		t.Helper()
-		for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
-			p, ok := s.accountRefreshJobs.get(start.ID)
-			if ok && p.Done == done && p.Processed > 0 {
-				return p
+	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		p, ok := s.accountRefreshJobs.get(start.ID)
+		if ok && p.Processed > 0 {
+			if p.Done || p.Processed != 1 || p.Import == nil || p.Import.Duplicates != 1 {
+				t.Fatal("invalid intermediate counts")
 			}
+			break
 		}
-		t.Fatal("missing progress")
-		return accountRefreshProgress{}
-	}
-	if p := wait(false); p.Processed != 1 || p.Import == nil || p.Import.Duplicates != 1 {
-		t.Fatal("invalid intermediate counts")
+		if time.Now().After(deadline) {
+			t.Fatal("missing progress")
+		}
 	}
 	close(gate)
-	p := wait(true)
-	raw, _ := json.Marshal(p)
-	if p.Processed != 2 || p.Failed != 2 || p.Import.Merged != 0 || p.Import.Added != 1 || p.Import.Error != "" || strings.Contains(string(raw), "test-private") {
-		t.Fatal("invalid final result")
-	}
+	waitImportCleared(t, s, start.ID)
 	if a, ok, _ := s.store.AccountByEmail(email); !ok || a.AccessToken != "old" {
 		t.Fatal("failed refresh replaced existing account")
+	}
+}
+
+func TestImportStreamDisconnectStillFinishesAndClearsProgress(t *testing.T) {
+	const email = "disconnected@example.com"
+	s := importSafetyServer(t, "sqlite", email)
+	gate := make(chan struct{})
+	factory := s.accountLoginClientFactory
+	s.accountLoginClientFactory = func(ctx context.Context, a Account) (*UpstreamClient, error) {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-gate:
+			return factory(ctx, a)
+		}
+	}
+	left := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(left)
+		s.handleAccountsImport(w, r)
+	}))
+	defer server.Close()
+	defer func() {
+		select {
+		case <-gate:
+		default:
+			close(gate)
+		}
+	}()
+	req, err := http.NewRequest("POST", server.URL+"/api/accounts/import?async=1&stream=1", strings.NewReader(`{"tokens":["fixture"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer admin-key")
+	client := server.Client()
+	client.Timeout = 3 * time.Second
+	res, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	var first accountRefreshProgress
+	if res.StatusCode != http.StatusAccepted || res.Header.Get("Content-Type") != "application/x-ndjson" || json.NewDecoder(res.Body).Decode(&first) != nil || first.ID == "" || first.Done {
+		t.Fatal("initial response not flushed before refresh")
+	}
+	res.Body.Close()
+	select {
+	case <-left:
+	case <-time.After(3 * time.Second):
+		t.Fatal("handler did not exit after disconnect")
+	}
+	if p, err := s.store.loadImportProgress(t.Context(), first.ID); err != nil || p.Done {
+		t.Fatal("disconnect prematurely removed running import", err)
+	}
+	close(gate)
+	waitImportCleared(t, s, first.ID)
+	if a, ok, err := s.store.AccountByEmail(email); err != nil || !ok || a.Status != AccountActive {
+		t.Fatal("disconnected import did not complete", err)
 	}
 }
 

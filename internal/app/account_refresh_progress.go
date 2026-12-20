@@ -37,12 +37,11 @@ type accountImportProgress struct {
 	Error      string `json:"error,omitempty"`
 }
 
-func (j *accountRefreshJobs) setImport(id string, result accountImportProgress, done bool) {
+func (j *accountRefreshJobs) setImport(id string, result accountImportProgress) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if p := j.items[id]; p != nil {
 		p.Import = &result
-		p.Done = done
 		p.updatedAt = time.Now()
 	}
 }
@@ -53,13 +52,16 @@ func (j *accountRefreshJobs) discard(id string) {
 	delete(j.items, id)
 }
 
-func (j *accountRefreshJobs) restore(p accountRefreshProgress) {
+func (j *accountRefreshJobs) takeImport(id string, result accountImportProgress) accountRefreshProgress {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if j.items[p.ID] != nil {
-		p.updatedAt = time.Now()
-		j.items[p.ID] = &p
+	p := j.items[id]
+	if p == nil {
+		return accountRefreshProgress{ID: id, Done: true, Import: &accountImportProgress{Error: importInterrupted}, Errors: []accountRefreshFailure{}}
 	}
+	delete(j.items, id)
+	p.Done, p.Import = true, &result
+	return *p
 }
 
 type accountRefreshJobs struct {
@@ -288,15 +290,13 @@ func (s *Server) handleAccountsRefreshProgress(w http.ResponseWriter, r *http.Re
 		writeErr(w, http.StatusBadRequest, "invalid progress id")
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	progress, ok := s.accountRefreshJobs.get(id)
 	if !ok && s.store != nil {
-		load := func() (importHistoryItem, error) {
-			return readImportHistory(s.store.db.QueryRowContext(r.Context(), "SELECT started,updated,payload FROM app_import_jobs WHERE id="+s.store.bind(1), id))
-		}
-		item, err := load()
-		if err == nil && !item.Done && time.Since(time.UnixMilli(item.Updated)) > importStaleAfter {
+		item, err := s.store.loadImportProgress(r.Context(), id)
+		if err == nil && !item.Done && time.Since(item.updatedAt) > importStaleAfter {
 			if err = s.store.interruptStaleImports(r.Context(), time.Now()); err == nil {
-				item, err = load()
+				item, err = s.store.loadImportProgress(r.Context(), id)
 			}
 		}
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -304,7 +304,7 @@ func (s *Server) handleAccountsRefreshProgress(w http.ResponseWriter, r *http.Re
 			return
 		}
 		if err == nil {
-			progress, ok = item.accountRefreshProgress, true
+			progress, ok = item, true
 		}
 	}
 	if !ok {

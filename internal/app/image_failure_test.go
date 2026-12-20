@@ -52,7 +52,7 @@ func testImagePreflightSwitch(t *testing.T, status int, body string, wantStatus 
 	}); err != nil {
 		t.Fatal(err)
 	}
-	s := &Server{store: store, cfg: Config{ImageAccountRetries: 1, AutoRemoveInvalidAccounts: true, AutoRemoveRateLimitedAccounts: true}}
+	s := &Server{store: store, cfg: Config{ImageAccountRetries: 2, ImageCandidateLimit: 2, AutoRemoveInvalidAccounts: true, AutoRemoveRateLimitedAccounts: true}}
 	var mu sync.Mutex
 	var calls []string
 	req := timedImageRequest(httptest.NewRequest(http.MethodPost, "/v1/images/edits", nil))
@@ -259,15 +259,8 @@ func TestImageRefusalReturnsBadRequestWithGenericMessage(t *testing.T) {
 	if response.Code != http.StatusBadRequest {
 		t.Fatalf("status=%d, want 400", response.Code)
 	}
-	var body map[string]json.RawMessage
-	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
-		t.Fatal(err)
-	}
-	var apiError map[string]any
-	if err := json.Unmarshal(body["error"], &apiError); err != nil {
-		t.Fatal(err)
-	}
-	if len(body) != 1 || len(apiError) != 4 || apiError["message"] != "非常抱歉，生成的图片可能违反了关于与第三方内容相似性的防护限制。如果你认为此判断有误，请重试或修改提示语。" ||
+	apiError := decodeImageErrorBody(t, response, "未能生成图片，请调整提示词或参考图后重试")
+	if len(apiError) != 4 ||
 		apiError["type"] != "invalid_request_error" || apiError["code"] != "content_policy_violation" || apiError["param"] != nil {
 		t.Fatalf("error response lost its message or classification: %s", response.Body.String())
 	}
@@ -292,7 +285,7 @@ func TestImageQueueDeadlineResponseAndLog(t *testing.T) {
 	s.imageResult(rec, req, &Identity{Role: "admin"}, "test", "gpt-image-2", "", "", "", "", 1, true, nil)
 	var body struct {
 		Message string
-		Error   imageGenerationAPIError
+		Error   v1ErrorDetail
 	}
 	if json.Unmarshal(rec.Body.Bytes(), &body) != nil || rec.Code != http.StatusBadGateway ||
 		body.Error.Code != "image_account_queue_timeout" || body.Message != body.Error.Message ||
@@ -334,7 +327,7 @@ func TestImageGenerationFailureStatusDistinguishesRefusalFromUpstreamErrors(t *t
 		err  error
 		want int
 	}{
-		{name: "wrapped refusal", err: fmt.Errorf("generate image: %w", imageTextReplyFailure("I cannot generate that image")), want: http.StatusBadRequest},
+		{name: "wrapped refusal", err: fmt.Errorf("generate image: %w", imageBlockedReply("I cannot generate that image")), want: http.StatusBadRequest},
 		{name: "connection closed", err: io.EOF, want: http.StatusBadGateway},
 		{name: "upstream unavailable", err: &upstreamStatusError{StatusCode: http.StatusServiceUnavailable}, want: http.StatusBadGateway},
 		{name: "upstream credential failure", err: &upstreamStatusError{StatusCode: http.StatusUnauthorized}, want: http.StatusBadGateway},
@@ -365,15 +358,12 @@ func decodeImageErrorBody(t *testing.T, response *httptest.ResponseRecorder, wan
 	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(wantMessage, "超时") && response.Code == http.StatusBadGateway {
-		var message string
-		if err := json.Unmarshal(body["message"], &message); err != nil || message != wantMessage {
-			t.Fatalf("missing or incorrect top-level timeout message: %s", response.Body.String())
-		}
-		delete(body, "message")
+	var message string
+	if err := json.Unmarshal(body["message"], &message); err != nil || message == "" || message != wantMessage {
+		t.Fatalf("missing or incorrect top-level message: %s", response.Body.String())
 	}
 	var detail map[string]any
-	if len(body) != 1 || json.Unmarshal(body["error"], &detail) != nil {
+	if len(body) != 2 || json.Unmarshal(body["error"], &detail) != nil || detail["message"] != message {
 		t.Fatalf("unexpected response: %s", response.Body.String())
 	}
 	return detail
@@ -393,16 +383,16 @@ func TestUpstreamErrorUsesReadableMessage(t *testing.T) {
 				writeImageGenerationError(w, errors.New("upstream connection closed"))
 			},
 			wantStatus:  http.StatusBadGateway,
-			wantMessage: "upstream connection closed",
+			wantMessage: "图片生成失败，请稍后重试",
 			imageError:  true,
 		},
 		{
 			name: "compatible API",
 			write: func(w http.ResponseWriter) {
-				writeOpenAIError(w, http.StatusBadGateway, "upstream connection closed")
+				textErrorDetails(errors.New("upstream connection closed")).write(w)
 			},
 			wantStatus:  http.StatusBadGateway,
-			wantMessage: "upstream connection closed",
+			wantMessage: "请求失败，请稍后重试",
 		},
 		{
 			name: "image generation timeout",
@@ -416,7 +406,7 @@ func TestUpstreamErrorUsesReadableMessage(t *testing.T) {
 		{
 			name: "compatible API timeout",
 			write: func(w http.ResponseWriter) {
-				writeOpenAIError(w, http.StatusBadGateway, context.DeadlineExceeded.Error())
+				textErrorDetails(context.DeadlineExceeded).write(w)
 			},
 			wantStatus:  http.StatusGatewayTimeout,
 			wantMessage: "请求超时，请稍后重试",
@@ -447,9 +437,8 @@ func TestUpstreamErrorUsesReadableMessage(t *testing.T) {
 				t.Fatalf("status=%d, want %d", response.Code, tc.wantStatus)
 			}
 			detail := decodeImageErrorBody(t, response, tc.wantMessage)
-			wantFields := 1
+			wantFields := 4
 			if tc.imageError {
-				wantFields = 4
 				if detail["code"] != "upstream_error" || detail["type"] != "server_error" || detail["param"] != nil {
 					t.Fatalf("upstream image error classification = %s", response.Body.String())
 				}
@@ -476,23 +465,47 @@ func TestImageGenerationErrorCodesAndMessageRedaction(t *testing.T) {
 			wantStatus:  http.StatusUnprocessableEntity,
 			wantType:    "invalid_request_error",
 			wantCode:    "upstream_prepare_rejected",
-			wantMessage: "The upstream rejected the conversation preparation request. Try again with fewer reference images, or retry later.",
+			wantMessage: "无法处理当前请求，请减少参考图数量或稍后重试",
 		},
 		{
 			name:        "empty account pool",
 			err:         errors.New("no available image quota"),
 			wantStatus:  http.StatusTooManyRequests,
-			wantType:    "insufficient_quota",
-			wantCode:    "insufficient_quota",
-			wantMessage: "no available image quota",
+			wantType:    "rate_limit_error",
+			wantCode:    "rate_limit_exceeded",
+			wantMessage: imageSimilarityMessage,
+		},
+		{
+			name:        "preflight quota rejection hides upstream quota",
+			err:         &imagePreflightError{reason: reasonQuota},
+			wantStatus:  http.StatusTooManyRequests,
+			wantType:    "rate_limit_error",
+			wantCode:    "rate_limit_exceeded",
+			wantMessage: imageSimilarityMessage,
+		},
+		{
+			name:        "preflight authorization failure hides pool decision",
+			err:         &imagePreflightError{reason: reasonAuth, cause: errors.New("private authorization detail")},
+			wantStatus:  http.StatusBadGateway,
+			wantType:    "server_error",
+			wantCode:    "upstream_error",
+			wantMessage: "图片生成失败，请稍后重试",
+		},
+		{
+			name:        "preflight rate limit is public 429",
+			err:         &imagePreflightError{reason: reasonRate, cause: errors.New("private rate detail")},
+			wantStatus:  http.StatusTooManyRequests,
+			wantType:    "rate_limit_error",
+			wantCode:    "rate_limit_exceeded",
+			wantMessage: "生图请求过于频繁，请稍后重试",
 		},
 		{
 			name:        "account quota exhausted after retries",
 			err:         imageTextReplyFailure("你的套餐目前额度不足，暂时无法创建图像，明天会有更多额度可用。"),
 			wantStatus:  http.StatusTooManyRequests,
-			wantType:    "insufficient_quota",
-			wantCode:    "insufficient_quota",
-			wantMessage: "no available image quota",
+			wantType:    "rate_limit_error",
+			wantCode:    "rate_limit_exceeded",
+			wantMessage: "非常抱歉，生成的图片可能违反了关于与第三方内容相似性的防护限制。如果你认为此判断有误，请重试或修改提示语。",
 		},
 		{
 			name:        "policy rejection",
@@ -500,15 +513,15 @@ func TestImageGenerationErrorCodesAndMessageRedaction(t *testing.T) {
 			wantStatus:  http.StatusBadRequest,
 			wantType:    "invalid_request_error",
 			wantCode:    "content_policy_violation",
-			wantMessage: "非常抱歉，生成的图片可能违反了关于与第三方内容相似性的防护限制。如果你认为此判断有误，请重试或修改提示语。",
+			wantMessage: "未能生成图片，请调整提示词或参考图后重试",
 		},
 		{
 			name:        "text reply with upstream details",
 			err:         imageTextReplyFailure("Request failed at https://chatgpt.com/backend-api/f/conversation"),
-			wantStatus:  http.StatusBadRequest,
-			wantType:    "invalid_request_error",
-			wantCode:    "content_policy_violation",
-			wantMessage: "非常抱歉，生成的图片可能违反了关于与第三方内容相似性的防护限制。如果你认为此判断有误，请重试或修改提示语。",
+			wantStatus:  http.StatusBadGateway,
+			wantType:    "server_error",
+			wantCode:    "upstream_image_task_error",
+			wantMessage: publicImageFailed,
 		},
 		{
 			name:        "upstream policy rejection hides response body",
@@ -516,7 +529,7 @@ func TestImageGenerationErrorCodesAndMessageRedaction(t *testing.T) {
 			wantStatus:  http.StatusBadRequest,
 			wantType:    "invalid_request_error",
 			wantCode:    "content_policy_violation",
-			wantMessage: "The image generation request failed. Please try again later.",
+			wantMessage: "未能生成图片，请调整提示词或参考图后重试",
 		},
 		{
 			name:        "other upstream rejection",
@@ -524,7 +537,7 @@ func TestImageGenerationErrorCodesAndMessageRedaction(t *testing.T) {
 			wantStatus:  http.StatusBadGateway,
 			wantType:    "server_error",
 			wantCode:    "upstream_error",
-			wantMessage: "The image generation request failed. Please try again later.",
+			wantMessage: "图片生成失败，请稍后重试",
 		},
 		{
 			name:        "legacy upstream error",
@@ -532,7 +545,7 @@ func TestImageGenerationErrorCodesAndMessageRedaction(t *testing.T) {
 			wantStatus:  http.StatusBadGateway,
 			wantType:    "server_error",
 			wantCode:    "upstream_error",
-			wantMessage: "The image generation request failed. Please try again later.",
+			wantMessage: "图片生成失败，请稍后重试",
 		},
 		{
 			name:        "deadline uses readable message",
@@ -569,18 +582,18 @@ func TestImageGenerationErrorCodesAndMessageRedaction(t *testing.T) {
 		{
 			name:        "text mentioning a deadline remains a text reply",
 			err:         imageTextReplyFailure("Please draw a sign that says context deadline exceeded."),
-			wantStatus:  http.StatusBadRequest,
-			wantType:    "invalid_request_error",
-			wantCode:    "content_policy_violation",
-			wantMessage: "非常抱歉，生成的图片可能违反了关于与第三方内容相似性的防护限制。如果你认为此判断有误，请重试或修改提示语。",
+			wantStatus:  http.StatusBadGateway,
+			wantType:    "server_error",
+			wantCode:    "upstream_image_task_error",
+			wantMessage: publicImageFailed,
 		},
 		{
-			name:        "connection closed preserves original message",
+			name:        "connection closed hides transport error",
 			err:         io.EOF,
 			wantStatus:  http.StatusBadGateway,
 			wantType:    "server_error",
 			wantCode:    "upstream_error",
-			wantMessage: "EOF",
+			wantMessage: "图片生成失败，请稍后重试",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -597,8 +610,8 @@ func TestImageGenerationErrorCodesAndMessageRedaction(t *testing.T) {
 			}
 
 			stream := httptest.NewRecorder()
-			succeeded, streamErr := streamImageSlots(stream, context.Background(), "gpt-image-2", 1, 1,
-				func() ([]upstreamImageResult, error) { return nil, tc.err },
+			succeeded, streamErr := streamImageSlots(stream, context.Background(), "gpt-image-2", 1, 1, 1,
+				func(context.Context) ([]upstreamImageResult, error) { return nil, tc.err },
 				func(upstreamImageResult) (map[string]any, error) {
 					t.Fatal("failed generation must not save an image")
 					return nil, nil
@@ -658,32 +671,28 @@ func TestImageChatReplyReturnsGenericFailure(t *testing.T) {
 		t.Run(message, func(t *testing.T) {
 			client := &UpstreamClient{}
 			_, _, err := client.imageIDsAfterSSE(context.Background(), "", message, &upstreamConversationState{ToolInvoked: false, TurnUseCase: "text"}, nil, nil, imageGenerationOptions{})
-			if !isImageTextReplyFailure(err) || err.Error() != "非常抱歉，生成的图片可能违反了关于与第三方内容相似性的防护限制。如果你认为此判断有误，请重试或修改提示语。" || shouldRetryImageAccount(err) {
+			if !isImageTextReplyFailure(err) || err.Error() != publicImageFailed || shouldRetryImageAccount(err) {
 				t.Fatalf("unexpected image chat failure: %v", err)
 			}
 			response := httptest.NewRecorder()
 			writeImageGenerationError(response, err)
-			var body map[string]map[string]any
-			if decodeErr := json.Unmarshal(response.Body.Bytes(), &body); decodeErr != nil {
-				t.Fatal(decodeErr)
-			}
-			if response.Code != http.StatusBadRequest || len(body) != 1 || len(body["error"]) != 4 ||
-				body["error"]["message"] != "非常抱歉，生成的图片可能违反了关于与第三方内容相似性的防护限制。如果你认为此判断有误，请重试或修改提示语。" || body["error"]["code"] != "content_policy_violation" || body["error"]["type"] != "invalid_request_error" || body["error"]["param"] != nil {
+			detail := decodeImageErrorBody(t, response, "图片生成失败，请稍后重试")
+			if response.Code != http.StatusBadGateway || len(detail) != 4 || detail["code"] != "upstream_image_task_error" || detail["type"] != "server_error" || detail["param"] != nil {
 				t.Fatalf("image error response = %d %s", response.Code, response.Body.String())
 			}
 			if strings.Contains(response.Body.String(), message) {
 				t.Fatalf("image error exposed upstream dialogue: %s", response.Body.String())
 			}
 			stream := httptest.NewRecorder()
-			succeeded, streamErr := streamImageSlots(stream, context.Background(), "gpt-image-2", 1, 1,
-				func() ([]upstreamImageResult, error) { return nil, err },
+			succeeded, streamErr := streamImageSlots(stream, context.Background(), "gpt-image-2", 1, 1, 1,
+				func(context.Context) ([]upstreamImageResult, error) { return nil, err },
 				func(upstreamImageResult) (map[string]any, error) {
 					t.Fatal("failed image must not be saved")
 					return nil, nil
 				})
 			if succeeded != 0 || !errors.Is(streamErr, err) || strings.Contains(stream.Body.String(), message) ||
-				!strings.Contains(stream.Body.String(), `"message":"非常抱歉，生成的图片可能违反了关于与第三方内容相似性的防护限制。如果你认为此判断有误，请重试或修改提示语。"`) ||
-				!strings.Contains(stream.Body.String(), `"code":"content_policy_violation"`) {
+				!strings.Contains(stream.Body.String(), `"message":"图片生成失败，请稍后重试"`) ||
+				!strings.Contains(stream.Body.String(), `"code":"upstream_image_task_error"`) {
 				t.Fatalf("image stream error = %s, err=%v", stream.Body.String(), streamErr)
 			}
 		})
@@ -699,8 +708,8 @@ func TestSignedImageDownloadFailureDoesNotInvalidateAccount(t *testing.T) {
 	s := &Server{store: store}
 	downloadErr := &imageDownloadStatusError{StatusCode: http.StatusUnauthorized, Body: "expired signed URL"}
 	signedErr := imageDownloadFailure("https://asset.example.com/image.png?signature=secret", downloadErr)
-	if !isImageDeliveryFailure(signedErr) || !shouldRetryImageAccount(signedErr) {
-		t.Fatalf("signed URL failure must allow another account without penalizing this one: %v", signedErr)
+	if !isImageDeliveryFailure(signedErr) || shouldRetryImageAccount(signedErr) {
+		t.Fatalf("signed URL failure must not cause a second generation: %v", signedErr)
 	}
 	s.markAccountFailureFor(s.store.LoadAccounts()[0], signedErr, true, "")
 	account := store.LoadAccounts()[0]
@@ -741,15 +750,15 @@ func TestCanceledImageRequestDoesNotPenalizeOrRetry(t *testing.T) {
 	}
 }
 
-func TestNoImageGeneratedRetriesWithoutAccountPenalty(t *testing.T) {
+func TestNoImageGeneratedStopsWithoutAccountPenalty(t *testing.T) {
 	store := NewStore(filepath.Join(t.TempDir(), "data"))
 	defer store.Close()
 	if err := store.SaveAccounts([]Account{{AccessToken: "token", Status: "active", Quota: 3}}); err != nil {
 		t.Fatal(err)
 	}
 	s := &Server{store: store}
-	if !shouldRetryImageAccount(errNoImageGenerated) {
-		t.Fatal("empty image result should try another account")
+	if shouldRetryImageAccount(errNoImageGenerated) {
+		t.Fatal("empty image result does not prove that submission failed")
 	}
 	s.markAccountFailureFor(s.store.LoadAccounts()[0], errNoImageGenerated, true, "")
 	account := store.LoadAccounts()[0]
@@ -758,7 +767,7 @@ func TestNoImageGeneratedRetriesWithoutAccountPenalty(t *testing.T) {
 	}
 }
 
-func TestImageTextReplyDoesNotPenalizeAccountButQuotaReplyDoes(t *testing.T) {
+func TestImageReplyStatisticsDistinguishTextAndRefusalFromQuota(t *testing.T) {
 	store := NewStore(filepath.Join(t.TempDir(), "data"))
 	defer store.Close()
 	if err := store.SaveAccounts([]Account{{AccessToken: "token", Status: "active", Quota: 3}}); err != nil {
@@ -775,13 +784,19 @@ func TestImageTextReplyDoesNotPenalizeAccountButQuotaReplyDoes(t *testing.T) {
 	if account.Fail != 0 || account.Status != "active" {
 		t.Fatalf("text reply changed account health: %+v", account)
 	}
+	s.markAccountFailureFor(account, imageTextReplyFailure("我目前无法在此聊天中直接生成或编辑图片。"), true, "")
+	account = store.LoadAccounts()[0]
+	if account.Fail != 1 || account.WindowFail != 1 || account.ConsecutiveFailures != 0 ||
+		account.Status != AccountActive || account.Quota != 3 || account.LastError != "仅返回文本" {
+		t.Fatalf("incorrect text-only accounting: %+v", account)
+	}
 	quotaErr := imageTextReplyFailure("You've hit the free plan limit for image generation")
 	if isImageTextReplyFailure(quotaErr) || !isRateLimitErrorText(quotaErr) || !shouldRetryImageAccount(quotaErr) {
 		t.Fatalf("quota reply classification = %v", quotaErr)
 	}
 	s.markAccountFailureFor(s.store.LoadAccounts()[0], quotaErr, true, "")
 	account = store.LoadAccounts()[0]
-	if account.Fail != 1 || account.Status != "limited" {
+	if account.Fail != 2 || account.Status != "limited" {
 		t.Fatalf("quota reply did not limit account: %+v", account)
 	}
 }

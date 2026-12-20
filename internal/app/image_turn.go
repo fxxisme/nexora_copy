@@ -204,6 +204,35 @@ func (p imagePointer) resolve(ctx context.Context, c *UpstreamClient, cid string
 
 var errImageURLNotReady = errors.New("image download URL not ready")
 
+// A rejected signed asset URL belongs to the storage service, not to the
+// account. Ask for a fresh URL once, using the exact same result pointer.
+func staleImageURL(err error) bool {
+	var status *imageDownloadStatusError
+	return isImageDeliveryFailure(err) && errors.As(err, &status) &&
+		(status.StatusCode == 401 || status.StatusCode == 403 || status.StatusCode == 404 || status.StatusCode == 410)
+}
+
+func (c *UpstreamClient) fetchGeneratedImage(ctx context.Context, resolve func() (string, error), refresh bool) ([]byte, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		u, err := resolve()
+		if err != nil {
+			return nil, err
+		}
+		end := imageStage(ctx, "download_ms")
+		data, err := c.download(ctx, u)
+		end()
+		err = imageDownloadFailure(u, err)
+		if !refresh || !staleImageURL(err) {
+			return data, err
+		}
+		imageTimingFrom(ctx).add("download_url_refreshes", 1)
+		refresh = false
+	}
+}
+
 func imageURLNotReady(err error) bool {
 	var status *upstreamStatusError
 	return errors.Is(err, errImageURLNotReady) || errors.As(err, &status) && status.StatusCode == 404
@@ -250,12 +279,16 @@ func (c *UpstreamClient) downloadFirstImage(ctx context.Context, cid string, fil
 	var firstErr error
 	for _, pointer := range imagePointers(files, attachments) {
 		validate := false
+		refresh := true
 		if early != nil && pointer == early.pointer {
 			data, err := early.join(ctx, resolveCtx)
 			if err == nil || ctx.Err() != nil || resolveCtx.Err() != nil {
 				return data, err
 			}
-			if !early.retryAfterStream() {
+			if staleImageURL(err) {
+				imageTimingFrom(ctx).add("download_url_refreshes", 1)
+				refresh = false
+			} else if !early.retryAfterStream() {
 				firstErr = err
 				continue
 			}
@@ -264,21 +297,24 @@ func (c *UpstreamClient) downloadFirstImage(ctx context.Context, cid string, fil
 		if err := resolveCtx.Err(); err != nil {
 			return nil, imageDeadline(err, "image_poll_timeout", "查询生图结果")
 		}
-		urls, err := pointer.resolve(resolveCtx, c, cid)
-		if resolveCtx.Err() != nil {
-			return nil, imageDeadline(resolveCtx.Err(), "image_poll_timeout", "查询生图结果")
+		data, err := c.fetchGeneratedImage(ctx, func() (string, error) {
+			urls, err := pointer.resolve(resolveCtx, c, cid)
+			if resolveCtx.Err() != nil {
+				return "", imageDeadline(resolveCtx.Err(), "image_poll_timeout", "查询生图结果")
+			}
+			if err != nil {
+				return "", err
+			}
+			if len(urls) == 0 {
+				return "", errImageURLNotReady
+			}
+			return urls[0], nil
+		}, refresh)
+		if err == nil && validate {
+			err = validateSSEImage(ctx, data)
 		}
-		if err == nil && len(urls) > 0 {
-			end := imageStage(ctx, "download_ms")
-			data, downloadErr := c.download(ctx, urls[0])
-			end()
-			if downloadErr == nil && validate {
-				downloadErr = validateSSEImage(ctx, data)
-			}
-			if downloadErr == nil {
-				return data, nil
-			}
-			err = imageDownloadFailure(urls[0], downloadErr)
+		if err == nil {
+			return data, nil
 		}
 		// An actual download failure or permanent rejection must not become
 		// a polling loop just because a different candidate was not ready.

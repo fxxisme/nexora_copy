@@ -19,18 +19,9 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 func writeErr(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]any{"detail": map[string]any{"error": msg}})
 }
-func writeOpenAIError(w http.ResponseWriter, status int, msg string) {
-	if strings.Contains(msg, "context deadline exceeded") {
-		if status == http.StatusBadGateway {
-			status = http.StatusGatewayTimeout
-		}
-		msg = strings.ReplaceAll(msg, "context deadline exceeded", "请求超时，请稍后重试")
-	}
-	writeJSON(w, status, map[string]any{"error": map[string]string{"message": msg}})
-}
 func readBody[T any](w http.ResponseWriter, r *http.Request, dst *T) bool {
 	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
-		writeErr(w, 400, "invalid json body")
+		writeSharedRequestError(w, r, v1InvalidJSON, "invalid json body")
 		return false
 	}
 	return true

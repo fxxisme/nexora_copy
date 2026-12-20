@@ -129,10 +129,10 @@ func importSafetyResult(t *testing.T, s *Server, w *httptest.ResponseRecorder) a
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &p) != nil || p.ID == "" {
 		t.Fatalf("invalid import response: HTTP %d", w.Code)
 	}
-	p, ok := s.accountRefreshJobs.get(p.ID)
-	if !ok || !p.Done || p.Import == nil || p.Processed != p.Total {
+	if !p.Done || p.Import == nil || p.Processed != p.Total {
 		t.Fatal("missing terminal progress")
 	}
+	assertImportCleared(t, s, p.ID)
 	return p
 }
 
@@ -213,6 +213,46 @@ func TestImportIsolationUntilIdentityVerified(t *testing.T) {
 	}
 }
 
+func TestImportRejectedSessionReportsChecksWithoutPrivateData(t *testing.T) {
+	const email = "reimport@example.com"
+	s := importSafetyServer(t, "sqlite", email)
+	s.accountLoginClientFactory = func(_ context.Context, a Account) (*UpstreamClient, error) {
+		return &UpstreamClient{token: a.AccessToken, client: upstreamDoerFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Path {
+			case accountMePath:
+				return upstreamTestResponse(401, `{"error":{"code":"token_revoked","message":"private-detail"}}`), nil
+			case "/backend-api/conversation/init":
+				return upstreamTestResponse(200, `{"limits_progress":[{"feature_name":"image_gen","remaining":5}]}`), nil
+			case accountCheckPath:
+				return upstreamTestResponse(401, `{"error":{"code":"private-code","message":"private-detail"}}`), nil
+			case "/oauth/token":
+				return upstreamTestResponse(400, `{"error":"invalid_grant","error_description":"private-detail"}`), nil
+			default:
+				t.Errorf("unexpected path %s", r.URL.Path)
+				return upstreamTestResponse(500, `{}`), nil
+			}
+		})}, nil
+	}
+	const body = `{"accounts":[{"email":"reimport@example.com","status":"active","access_token":"fixture","refresh_token":"fixture-rt","quota":5}]}`
+	p := importSafetyResult(t, s, importSafetyRequest(s, "compact=1", body))
+	row, ok, err := s.store.AccountByEmail(email)
+	if !ok || err != nil || row.Status != AccountAbnormal || row.StatusReason != reasonAuth || row.ImportPendingStatus != AccountActive {
+		t.Fatalf("status=%s reason=%s hold=%s err=%v", row.Status, row.StatusReason, row.ImportPendingStatus, err)
+	}
+	const want = "授权失效（账号资料 HTTP 401 token_revoked；套餐 HTTP 401；令牌刷新 HTTP 400 invalid_grant）"
+	if p.Failed != 1 || len(p.Errors) != 1 || p.Errors[0].Error != want || row.LastRefreshError != want {
+		t.Fatalf("progress=%v stored=%q", p.Errors, row.LastRefreshError)
+	}
+	mockImportIdentity(s, email)
+	if err := s.refreshAccountByEmail(t.Context(), row); err != nil {
+		t.Fatal(err)
+	}
+	row, ok, err = s.store.AccountByEmail(email)
+	if !ok || err != nil || row.Status != AccountActive || row.LastRefreshError != "" || row.ImportPendingStatus != "" {
+		t.Fatalf("successful recheck retained a stale failure: status=%s err=%v", row.Status, err)
+	}
+}
+
 func TestQueuedRefreshRejectsRecreatedEmail(t *testing.T) {
 	email := "recreated@example.com"
 	s := importSafetyServer(t, "sqlite", email)
@@ -288,7 +328,7 @@ func TestImportInterruptedBeforeHeartbeatRejectsWrites(t *testing.T) {
 			}
 			resume := holdImport(t, s, `{"accounts":[{"email":"existing@example.com","access_token":"candidate"}]}`)
 			var id string
-			if err := s.store.db.QueryRow("SELECT id FROM app_import_jobs WHERE done=FALSE").Scan(&id); err != nil {
+			if err := s.store.db.QueryRow("SELECT id FROM app_import_progress WHERE done=FALSE").Scan(&id); err != nil {
 				t.Fatal(err)
 			}
 			if err := s.store.interruptStaleImports(t.Context(), time.Now().Add(2*importStaleAfter)); err != nil {
@@ -297,9 +337,7 @@ func TestImportInterruptedBeforeHeartbeatRejectsWrites(t *testing.T) {
 			if w := resume(); w.Code != 500 {
 				t.Fatalf("interrupted import returned HTTP %d", w.Code)
 			}
-			if _, cached := s.accountRefreshJobs.get(id); cached {
-				t.Error("cached job hides persisted interruption")
-			}
+			assertImportCleared(t, s, id)
 			a, ok, err := s.store.AccountByEmail(email)
 			if err != nil || !ok || a.Quota != 1 || a.AccessToken != "original" {
 				t.Fatal("late successful response changed retained row", err)
@@ -315,28 +353,25 @@ func TestImportInterruptedBeforeHeartbeatRejectsWrites(t *testing.T) {
 	}
 }
 
-func TestImportFailedFinalCheckpointRestoresDurableProgress(t *testing.T) {
+func TestImportFailedCheckpointClearsProgress(t *testing.T) {
 	s := importSafetyServer(t, "sqlite", "")
-	_, err := s.store.db.Exec(`CREATE TRIGGER reject_failure BEFORE INSERT ON app_import_failures
-		WHEN NEW.position > 1 BEGIN SELECT RAISE(ABORT,'injected failure'); END`)
+	_, err := s.store.db.Exec(`CREATE TRIGGER reject_heartbeat BEFORE UPDATE ON app_import_progress
+		BEGIN SELECT RAISE(ABORT,'injected failure'); END`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	w := importSafetyRequest(s, "compact=1", `{"accounts":[{},{"access_token":"fixture"}]}`)
-	if w.Code != 500 {
-		t.Fatalf("failed final checkpoint returned HTTP %d", w.Code)
+	tokens := make([]string, importProgressBatchSize)
+	for i := range tokens {
+		tokens[i] = fmt.Sprintf("fixture-%d", i)
 	}
-	saved, err := readImportHistory(s.store.db.QueryRow("SELECT started,updated,payload FROM app_import_jobs WHERE done=TRUE"))
-	if err != nil || !saved.Done || saved.Import == nil || saved.Import.Error != errImportCheckpoint.Error() || saved.Failed != 1 || saved.Processed != 1 {
-		t.Fatal("durable checkpoint did not preserve committed row", err)
+	body, _ := json.Marshal(map[string]any{"tokens": tokens})
+	w := importSafetyRequest(s, "compact=1", string(body))
+	if w.Code != 500 || !strings.Contains(w.Body.String(), errImportCheckpoint.Error()) {
+		t.Fatalf("failed heartbeat returned HTTP %d", w.Code)
 	}
-	cached, ok := s.accountRefreshJobs.get(saved.ID)
-	if !ok || !cached.Done || cached.Import == nil || *cached.Import != *saved.Import || cached.Processed != saved.Processed || cached.Failed != saved.Failed || len(cached.Errors) != 1 {
-		t.Fatal("cache diverged from committed progress")
-	}
-	var count int
-	if err := s.store.db.QueryRow("SELECT COUNT(*) FROM app_import_failures").Scan(&count); err != nil || count != saved.Failed {
-		t.Fatal("failure detail count diverged from summary", err)
+	var n int
+	if err := s.store.db.QueryRow("SELECT COUNT(*) FROM app_import_progress").Scan(&n); err != nil || n != 0 || len(s.accountRefreshJobs.items) != 0 {
+		t.Fatal("failed import retained progress", err)
 	}
 }
 

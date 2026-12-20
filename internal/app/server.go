@@ -28,16 +28,18 @@ type Server struct {
 	accountRecoveryLocks       accountOperationLocks
 	taskMu                     sync.Mutex
 	galleryMu                  sync.Mutex
-	logRetentionDays           atomic.Int64
+	settingsMu                 sync.RWMutex
 	logMu                      sync.Mutex
-	imageCleanupMu             sync.Mutex
-	lastImageCleanup           time.Time
+	imageSyncWake              chan struct{}
+	imageSyncLocks             accountOperationLocks
+	storageSettings            atomic.Pointer[imageStorageSettings]
 	proxyCursor                uint64
 	mihomoMu                   sync.Mutex
 	imageEgressMu              sync.Mutex
 	imageEgressInflight        map[string]int
 	imageEgressQueue           imageFIFO
 	imageSettingsMu            sync.RWMutex
+	imageBootstrap             imageBootstrapCache
 	callStarts                 map[string]callStart
 	taskCancels                map[imageTaskKey]context.CancelFunc
 	taskRunnerOnce             sync.Once
@@ -77,9 +79,6 @@ func NewServer(root string) (*Server, error) {
 	if cfg.RefreshAccountIntervalMinute <= 0 {
 		cfg.RefreshAccountIntervalMinute = int(defaultAccountRefreshInterval / time.Minute)
 	}
-	if cfg.ImageRetentionDays <= 0 {
-		cfg.ImageRetentionDays = 15
-	}
 	cfg.ImageAccountRetries = max(0, cfg.ImageAccountRetries)
 	if cfg.ImageUploadTimeoutSecs <= 0 {
 		cfg.ImageUploadTimeoutSecs = defaultImageUploadSeconds
@@ -116,6 +115,7 @@ func NewServer(root string) (*Server, error) {
 	}
 	s.register.server = s
 	s.quotaProbes = make(chan quotaProbe, 128)
+	s.initImageSync()
 	if err := s.reconcileRegisterRecoveryAccounts(); err != nil {
 		s.store.Close()
 		return nil, fmt.Errorf("restore incomplete registration states: %w", err)
@@ -124,14 +124,9 @@ func NewServer(root string) (*Server, error) {
 		s.store.Close()
 		return nil, err
 	}
-	if err := s.cleanupOldTasks(); err != nil {
-		s.store.Close()
-		return nil, err
-	}
 	s.mux = http.NewServeMux()
 	s.routes()
 	s.maybeStartRegister()
-	s.logRetentionDays.Store(int64(cfg.LogRetentionDays))
 	s.startBackground()
 	return s, nil
 }
@@ -145,6 +140,11 @@ func (s *Server) startBackground() {
 	var syncWorkers sync.WaitGroup
 	for range 2 {
 		syncWorkers.Go(func() { s.runQuotaProbes(ctx) })
+	}
+	if s.imageSyncWake != nil {
+		for range 2 {
+			syncWorkers.Go(func() { s.runImageSync(ctx) })
+		}
 	}
 	watcherDone := make(chan struct{})
 	go func() {
@@ -194,13 +194,26 @@ func loadConfig(path string) (Config, error) {
 			return Config{}, fmt.Errorf("parse config %s: %w", path, err)
 		}
 	}
-	delete(raw, "image_queue_timeout_secs")
-	cfg := Config{ImageAccountRetries: 2}
+	cfg := Config{ImageAccountRetries: 2, ImageCandidateLimit: defaultImageCandidateLimit, ImageResultTimeoutSecs: defaultImageResultSeconds, ImageBatchConcurrency: defaultImageBatchConcurrency}
 	if b, _ := json.Marshal(raw); len(b) > 0 {
 		if err := json.Unmarshal(b, &cfg); err != nil {
 			return Config{}, fmt.Errorf("decode config %s: %w", path, err)
 		}
 	}
+	// The legacy field counted retries, not the first candidate.
+	if _, configured := raw["image_candidate_limit"]; !configured {
+		if retries, ok := raw["image_preflight_retries"]; ok {
+			cfg.ImageCandidateLimit = 1 + min(maxImageCandidateLimit-1, max(0, intAny(retries, defaultImageCandidateLimit-1)))
+		} else if cfg.ImageAccountRetries == 0 {
+			cfg.ImageCandidateLimit = 1
+		}
+	}
+	delete(raw, "image_preflight_retries")
+	cfg.ImageCandidateLimit = imageCandidateLimit(cfg.ImageCandidateLimit)
+	cfg.ImageSuccessCooldownSecs = min(86400, max(0, cfg.ImageSuccessCooldownSecs))
+	cfg.ImageQueueTimeoutSecs = min(86400, max(0, cfg.ImageQueueTimeoutSecs))
+	cfg.ImageResultTimeoutSecs = imageResultSeconds(cfg.ImageResultTimeoutSecs)
+	cfg.ImageBatchConcurrency = imageBatchLimit(cfg.ImageBatchConcurrency)
 	cfg.Extra = raw
 	cfg.AuthKey, err = readDeploymentAuthKey(filepath.Dir(path))
 	if err != nil {
@@ -217,7 +230,7 @@ func (s *Server) saveConfig() error {
 func (s *Server) configMap(includeSecrets bool) map[string]any {
 	m := map[string]any{}
 	for k, v := range s.cfg.Extra {
-		if !isDeploymentConfigKey(k) {
+		if !isDeploymentConfigKey(k) && !isRemovedSetting(k) {
 			m[k] = v
 		}
 	}
@@ -226,8 +239,13 @@ func (s *Server) configMap(includeSecrets bool) map[string]any {
 	}
 	m["refresh_account_interval_minute"] = s.cfg.RefreshAccountIntervalMinute
 	m["log_retention_days"] = s.cfg.LogRetentionDays
-	m["image_retention_days"] = s.cfg.ImageRetentionDays
+	m["image_account_remote_preflight"] = s.cfg.remoteImagePreflight()
+	m["image_success_cooldown_secs"] = s.cfg.ImageSuccessCooldownSecs
+	m["image_candidate_limit"] = imageCandidateLimit(s.cfg.ImageCandidateLimit)
 	m["image_account_retries"] = s.cfg.ImageAccountRetries
+	m["image_queue_timeout_secs"] = s.cfg.ImageQueueTimeoutSecs
+	m["image_result_timeout_secs"] = imageResultSeconds(s.cfg.ImageResultTimeoutSecs)
+	m["image_batch_concurrency"] = imageBatchLimit(s.cfg.ImageBatchConcurrency)
 	m["image_poll_timeout_secs"] = s.cfg.ImagePollTimeoutSecs
 	m["image_upload_timeout_secs"] = s.cfg.ImageUploadTimeoutSecs
 	m["image_poll_interval_secs"] = s.cfg.ImagePollIntervalSecs
@@ -241,9 +259,7 @@ func (s *Server) configMap(includeSecrets bool) map[string]any {
 	m["global_system_prompt"] = s.cfg.GlobalSystemPrompt
 	m["ai_review"] = s.cfg.AIReview
 	m["image_account_concurrency"] = s.cfg.ImageAccountConcurrency
-	m["cleanup_protect_gallery"] = s.cfg.CleanupProtectGallery
-	m["cleanup_protect_user_images"] = s.cfg.CleanupProtectUserImages
-	m["image_storage"] = s.imageStorageSettings()
+	m["image_storage"] = s.configuredImageStorage()
 	if _, ok := m["backup"]; !ok {
 		m["backup"] = disabledBackupSettings()
 	}
@@ -252,28 +268,32 @@ func (s *Server) configMap(includeSecrets bool) map[string]any {
 
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		traceID := newTraceID()
-		ctx := withTraceID(r.Context(), traceID)
-		r = r.WithContext(ctx)
-		tw := &traceResponseWriter{ResponseWriter: w}
-		start := time.Now()
-		traceLogf(ctx, "┌─ client request %s %s remote=%s ua=%q", r.Method, r.URL.RequestURI(), r.RemoteAddr, truncateText(r.UserAgent(), 160))
-		if clientID := firstNonEmpty(r.Header.Get("X-Request-Id"), r.Header.Get("X-Trace-Id"), r.Header.Get("X-Oneapi-Request-Id")); strings.TrimSpace(clientID) != "" {
-			traceLogf(ctx, "│  client request id=%q", truncateText(clientID, 200))
+		tw := &traceResponseWriter{ResponseWriter: w, start: time.Now()}
+		path := r.URL.Path
+		if r.Method == http.MethodOptions {
+			path = ""
+		}
+		r = setRequestTrace(tw, r, newRequestIDForPath(path, tw.start))
+		switch path {
+		case "/v1/chat/completions", "/v1/responses", "/api/chat/stream":
+			// classifyChatTrace starts the trace after decoding the request.
+		default:
+			tw.beginTrace(r)
 		}
 		defer func() {
+			if tw.traceCtx == nil { // Authentication or JSON decoding failed before classification.
+				tw.beginTrace(r)
+			}
 			status := tw.status
 			if status == 0 {
 				status = http.StatusOK
 			}
-			traceLogf(ctx, "└─ client response status=%d bytes=%d duration=%s", status, tw.bytes, traceHTTPDuration(start))
+			traceLogf(tw.traceCtx, "└─ client response status=%d bytes=%d duration=%s", status, tw.bytes, traceHTTPDuration(tw.start))
 		}()
 		tw.Header().Set("Access-Control-Allow-Origin", "*")
 		tw.Header().Set("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS")
 		tw.Header().Set("Access-Control-Allow-Headers", "Authorization,Content-Type,x-api-key,anthropic-version,X-Request-Id,X-Trace-Id,X-Oneapi-Request-Id")
 		tw.Header().Set("Access-Control-Expose-Headers", "X-Request-Id,X-Oneapi-Request-Id")
-		tw.Header().Set("X-Request-Id", traceID)
-		tw.Header().Set("X-Oneapi-Request-Id", traceID)
 		if r.Method == http.MethodOptions {
 			tw.WriteHeader(204)
 			return
@@ -299,7 +319,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/accounts/query", s.handleAccountQuery)
 	s.mux.HandleFunc("/api/accounts/selected", s.handleSelectedAccounts)
 	s.mux.HandleFunc("/api/accounts/import", s.handleAccountsImport)
-	s.mux.HandleFunc("/api/accounts/import/history", s.handleImportHistory)
+	s.mux.Handle("/api/accounts/import/", http.NotFoundHandler())
 	s.mux.HandleFunc("/api/accounts/unidentified/", s.handleDeleteUnidentifiedAccount)
 	s.mux.HandleFunc("/api/accounts/sends", s.handleRegistrationDelivery)
 	// Compatibility alias for clients that already target Sub2API's admin
@@ -358,15 +378,15 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/images/tags", s.handleImageTags)
 	s.mux.HandleFunc("/api/images/tags/", s.handleImageTagDelete)
 	s.mux.HandleFunc("/image-thumbnails/", s.handleThumbnail)
+	s.mux.HandleFunc("/api/image-tasks", s.handleImageTasks)
+	s.mux.HandleFunc("/api/image-tasks/generations", s.handleImageTaskGeneration)
+	s.mux.HandleFunc("/api/image-tasks/edits", s.handleImageTaskEdit)
+	s.mux.HandleFunc("/api/image-tasks/cancel", s.handleImageTaskCancel)
 	s.mux.HandleFunc("/api/gallery/feed", s.handleGalleryFeed)
 	s.mux.HandleFunc("/api/gallery/publish", s.handleGalleryPublish)
 	s.mux.HandleFunc("/api/gallery/published/batch", s.handleGalleryPublishedBatch)
 	s.mux.HandleFunc("/api/gallery/items/", s.handleGalleryItem)
 	s.mux.HandleFunc("/api/gallery/published", s.handleGalleryPublished)
-	s.mux.HandleFunc("/api/image-tasks", s.handleImageTasks)
-	s.mux.HandleFunc("/api/image-tasks/generations", s.handleImageTaskGeneration)
-	s.mux.HandleFunc("/api/image-tasks/edits", s.handleImageTaskEdit)
-	s.mux.HandleFunc("/api/image-tasks/cancel", s.handleImageTaskCancel)
 	s.mux.HandleFunc("/api/chat/stream", s.handleChatStream)
 	s.mux.HandleFunc("/api/chat/account-types", s.handleChatAccountTypes)
 	s.mux.HandleFunc("/api/chat/conversations", s.handleChatConversations)
@@ -400,6 +420,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/v1/chat/completions", s.handleV1ChatCompletions)
 	s.mux.HandleFunc("/v1/responses", s.handleV1Responses)
 	s.mux.HandleFunc("/v1/messages", s.handleV1Messages)
+	s.mux.HandleFunc("/v1/", func(w http.ResponseWriter, r *http.Request) {
+		v1NotFound.write(w)
+	})
 	s.mux.HandleFunc("/images/", s.handleStoredImage)
 	s.mux.HandleFunc("/", s.handleWeb)
 }

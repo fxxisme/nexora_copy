@@ -1,6 +1,31 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { normalizeAccountImportRecord, parseAccountImportJSON } from "./account-import.ts";
+import { normalizeAccountImportRecord, parseAccountImportJSON, readImportProgress } from "./account-import.ts";
+
+test("streamed import reads a split UTF-8 message and final result in the same chunk", async () => {
+  const first = { progress_id: "job", done: false, errors: [{ error: "无效记录" }] };
+  const last = { progress_id: "job", done: true, failed: 1 };
+  const bytes = new TextEncoder().encode(`${JSON.stringify(first)}\n${JSON.stringify(last)}\n`);
+  const split = bytes.findIndex(value => value > 127) + 1;
+  let cancelled = false;
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(bytes.slice(0, split));
+      controller.enqueue(bytes.slice(split));
+    },
+    cancel() { cancelled = true; },
+  });
+  assert.deepEqual(await Array.fromAsync(readImportProgress(body)), [first, last]);
+  assert.equal(cancelled, true);
+  assert.equal(body.locked, false);
+});
+
+test("a disconnected import stream never invents a completion", async () => {
+  const first = { progress_id: "job", done: false };
+  const body = new Response(`${JSON.stringify(first)}\n`).body;
+  assert.deepEqual(await Array.fromAsync(readImportProgress(body)), [first]);
+  assert.equal(body.locked, false);
+});
 
 test("preview and import keep invalid row numbers without rejected data", () => {
   const result = parseAccountImportJSON([

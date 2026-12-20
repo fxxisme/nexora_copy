@@ -66,6 +66,8 @@ type upstreamImageResult struct {
 	Bytes         []byte
 	RevisedPrompt string
 	Usage         map[string]any
+	preparedPNG   *imagePNGPreparation
+	outputNumber  int // One-based original batch slot, including gaps after partial failures.
 	// Multiple pointers can refer to one asset. Only upstream can confirm the cost.
 	candidateCount int
 }
@@ -102,6 +104,9 @@ type imageGenerationOptions struct {
 	PollInitialWait             time.Duration
 	UploadTimeout               time.Duration
 	DisableReferenceCompression bool
+	CompressRemotePNG           bool
+	bootstrapCache              *imageBootstrapCache
+	requestMessageID            string
 	CheckAccount                bool // Pool requests include the account checks in the preparation pipeline.
 }
 
@@ -266,8 +271,15 @@ func (c *UpstreamClient) do(ctx context.Context, method, path string, headers ma
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		defer resp.Body.Close()
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		traceLogf(ctx, "│  └─ upstream response status=%d duration=%s error_body=%s", resp.StatusCode, traceHTTPDuration(start), truncateText(string(b), 800))
-		return nil, &upstreamStatusError{Method: method, Path: path, StatusCode: resp.StatusCode, Body: string(b), RetryAfter: retryAfterDuration(resp.Header.Get("Retry-After"), time.Now())}
+		body := string(b)
+		preview := truncateText(body, 800)
+		if resp.StatusCode == http.StatusForbidden {
+			if kind := classifyForbidden(body); kind != forbiddenOther {
+				preview = kind.label()
+			}
+		}
+		traceLogf(ctx, "│  └─ upstream response status=%d duration=%s error_body=%s", resp.StatusCode, traceHTTPDuration(start), preview)
+		return nil, &upstreamStatusError{Method: method, Path: path, StatusCode: resp.StatusCode, Body: body, RetryAfter: retryAfterDuration(resp.Header.Get("Retry-After"), time.Now())}
 	}
 	traceLogf(ctx, "│  └─ upstream response status=%d duration=%s", resp.StatusCode, traceHTTPDuration(start))
 	if !stream {
@@ -295,34 +307,58 @@ func (c *UpstreamClient) bootstrapHeaders() http.Header {
 	}
 	return h
 }
-func (c *UpstreamClient) bootstrap(ctx context.Context) error {
-	var lastErr error
-	for attempt := 1; attempt <= bootstrapMaxAttempts; attempt++ {
-		if attempt > 1 {
-			delay := time.Duration(attempt-1) * 300 * time.Millisecond
-			traceLogf(ctx, "│  ├─ bootstrap retry attempt=%d delay=%s previous_error=%v", attempt, delay, lastErr)
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(delay):
-			}
-		}
-		err := c.bootstrapOnce(ctx)
-		if err == nil {
-			return nil
-		}
-		lastErr = err
-		if isProxyConnectionFailure(err) {
-			return err
-		}
-		if !isRetryableBootstrapError(err) {
-			return err
-		}
-	}
-	return lastErr
+
+type bootstrapResponseError struct {
+	status int
+	body   string
 }
 
-func (c *UpstreamClient) bootstrapOnce(ctx context.Context) error {
+func (e *bootstrapResponseError) Error() string {
+	return fmt.Sprintf("bootstrap failed: status=%d", e.status)
+}
+
+func (c *UpstreamClient) bootstrap(ctx context.Context) error {
+	return c.bootstrapWithRetry(ctx, false)
+}
+
+func (c *UpstreamClient) bootstrapWithRetry(ctx context.Context, image bool) error {
+	_, err := c.fetchBootstrap(ctx, image)
+	return err
+}
+
+// A zero lifetime keeps the parsed resources on the originating client.
+func (c *UpstreamClient) fetchBootstrap(ctx context.Context, image bool) (time.Duration, error) {
+	for attempt := 1; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		if image {
+			imageTimingFrom(ctx).add("bootstrap_requests", 1)
+		}
+		ttl, err := c.bootstrapOnce(ctx)
+		if err == nil {
+			return ttl, nil
+		}
+		if (image && !imageRetriesEnabled(ctx)) || attempt >= bootstrapMaxAttempts || isProxyConnectionFailure(err) || !isRetryableBootstrapError(err) {
+			return 0, err
+		}
+		delay := time.Duration(attempt) * 300 * time.Millisecond
+		traceLogf(ctx, "│  ├─ bootstrap retry attempt=%d delay=%s", attempt+1, delay)
+		start := time.Now()
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-time.After(delay):
+		}
+		if image {
+			recordImageAttemptFailure(ctx, imageFailureAt(imageBeforeSubmit, "bootstrap", err), "step")
+			imageTimingFrom(ctx).add("bootstrap_retries", 1)
+			imageTimingFrom(ctx).add("bootstrap_backoff_ms", time.Since(start).Milliseconds())
+		}
+	}
+}
+
+func (c *UpstreamClient) bootstrapOnce(ctx context.Context) (time.Duration, error) {
 	traceLogf(ctx, "│  ├─ step bootstrap ChatGPT home page")
 	start := time.Now()
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, chatGPTBaseURL+"/", nil)
@@ -331,34 +367,50 @@ func (c *UpstreamClient) bootstrapOnce(ctx context.Context) error {
 	resp, err := c.client.Do(req)
 	if err != nil {
 		traceLogf(ctx, "│  └─ bootstrap failed duration=%s error=%v", traceHTTPDuration(start), err)
-		return fmt.Errorf("bootstrap failed: %w", err)
+		return 0, fmt.Errorf("bootstrap failed: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		if resp.StatusCode == http.StatusProxyAuthRequired {
 			traceLogf(ctx, "│  └─ bootstrap proxy authentication failed status=407 duration=%s", traceHTTPDuration(start))
-			return &proxyConnectionError{cause: errors.New("bootstrap proxy authentication failed: HTTP 407")}
+			return 0, &proxyConnectionError{cause: errors.New("bootstrap proxy authentication failed: HTTP 407")}
 		}
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		location := strings.TrimSpace(resp.Header.Get("Location"))
-		traceLogf(ctx, "│  └─ bootstrap response status=%d location=%q duration=%s body=%s", resp.StatusCode, location, traceHTTPDuration(start), truncateText(string(b), 800))
+		traceLogf(ctx, "│  └─ bootstrap response status=%d duration=%s", resp.StatusCode, traceHTTPDuration(start))
 		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-			return fmt.Errorf("bootstrap redirect: status=%d location=%s body=%s", resp.StatusCode, location, string(b))
+			return 0, fmt.Errorf("bootstrap redirect: status=%d location=%s", resp.StatusCode, location)
 		}
-		return fmt.Errorf("bootstrap failed: status=%d body=%s", resp.StatusCode, string(b))
+		return 0, &bootstrapResponseError{status: resp.StatusCode, body: string(b)}
 	}
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	c.scriptSources, c.dataBuild = parsePowResources(string(b))
+	const maxPage = 2 << 20
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxPage+1))
+	if err != nil {
+		return 0, fmt.Errorf("bootstrap read failed: %w", err)
+	}
+	var ttl time.Duration
+	c.scriptSources, c.dataBuild = parsePowResources(string(b[:min(len(b), maxPage)]))
 	if len(c.scriptSources) == 0 {
 		c.scriptSources = []string{defaultPowScript}
+	} else if resp.StatusCode == http.StatusOK && len(b) <= maxPage {
+		ttl = publicBootstrapTTL(resp.Header, time.Now())
 	}
-	traceLogf(ctx, "│  └─ bootstrap ok status=%d duration=%s pow_scripts=%d data_build=%q", resp.StatusCode, traceHTTPDuration(start), len(c.scriptSources), c.dataBuild)
-	return nil
+	traceLogf(ctx, "│  └─ bootstrap ok status=%d duration=%s scripts=%d", resp.StatusCode, traceHTTPDuration(start), len(c.scriptSources))
+	return ttl, nil
 }
 
 func isRetryableBootstrapError(err error) bool {
 	if err == nil {
 		return false
+	}
+	var homepage *bootstrapResponseError
+	if errors.As(err, &homepage) {
+		switch homepage.status {
+		case 429, 500, 502, 503, 504:
+			return true
+		default:
+			return false
+		}
 	}
 	text := strings.ToLower(err.Error())
 	if !strings.Contains(text, "bootstrap") {
@@ -585,8 +637,17 @@ func (c *UpstreamClient) streamTextConversationEvents(ctx context.Context, messa
 // Identity, quota and the homepage unlock session setup and file allocation.
 // Only a successful full preflight unlocks PUT and conversation preparation.
 func (c *UpstreamClient) prepareWebImage(ctx context.Context, refs [][]byte, opts imageGenerationOptions) (chatRequirements, []map[string]any, error) {
-	workCtx, stop := context.WithCancel(ctx)
-	defer stop()
+	workCtx, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	// errgroup returns the first goroutine to finish. Keep a concurrent
+	// refusal authoritative even if another operation reports cancellation.
+	setupResult := func(err error) error {
+		if imageAccessStopped(err) {
+			stopImageOnDenial(ctx, err)
+			stop(err)
+		}
+		return err
+	}
 	requiredReady := make(chan struct{})
 	var gate *imageUploadGate
 	var preflight sync.WaitGroup
@@ -594,10 +655,9 @@ func (c *UpstreamClient) prepareWebImage(ctx context.Context, refs [][]byte, opt
 	if opts.CheckAccount {
 		gate = &imageUploadGate{approved: make(chan struct{})}
 		preflight.Go(func() {
-			// A preparation failure must not mask a late account rejection.
-			preflightErr = c.checkImageAccountReady(ctx, requiredReady)
+			preflightErr = c.checkImageAccountReady(workCtx, requiredReady)
 			if preflightErr != nil {
-				stop()
+				stop(preflightErr)
 				return
 			}
 			gate.approvedAt = time.Now()
@@ -613,9 +673,7 @@ func (c *UpstreamClient) prepareWebImage(ctx context.Context, refs [][]byte, opt
 	upload := func(ctx context.Context, i int) error {
 		data := refs[i]
 		if !opts.DisableReferenceCompression {
-			end := imageStage(ctx, "webp_ms")
 			data = prepareWebImageReference(ctx, data)
-			end()
 		}
 		select {
 		case <-ctx.Done():
@@ -629,7 +687,7 @@ func (c *UpstreamClient) prepareWebImage(ctx context.Context, refs [][]byte, opt
 		defer imageStage(ctx, "upload_ms")()
 		up, err := c.uploadImageWithGate(ctx, data, fmt.Sprintf("image_%d", i+1), opts.UploadTimeout, gate)
 		if err != nil {
-			return err
+			return setupResult(imageFailureAt(imageBeforeSubmit, "upload", err))
 		}
 		uploads[i] = up
 		return nil
@@ -641,10 +699,10 @@ func (c *UpstreamClient) prepareWebImage(ctx context.Context, refs [][]byte, opt
 				return err
 			}
 			end := imageStage(ctx, "bootstrap_ms")
-			err := c.bootstrap(ctx)
+			err := opts.bootstrapCache.load(ctx, c)
 			end()
 			if err != nil {
-				return imageDeadline(err, "image_init_timeout", "初始化生图会话")
+				return setupResult(imageFailureAt(imageBeforeSubmit, "bootstrap", imageDeadline(err, "image_init_timeout", "初始化生图会话")))
 			}
 			select {
 			case <-ctx.Done():
@@ -654,13 +712,17 @@ func (c *UpstreamClient) prepareWebImage(ctx context.Context, refs [][]byte, opt
 			close(ready)
 			defer imageStage(ctx, "requirements_ms")()
 			cr, err = c.chatRequirements(ctx)
-			return imageDeadline(err, "image_init_timeout", "校验生图会话")
+			return setupResult(imageFailureAt(imageBeforeSubmit, "requirements", imageDeadline(err, "image_init_timeout", "校验生图会话")))
 		}
 		err := parallelImageWork(ctx, len(refs), uploadLimit, upload)
 		return imageDeadline(err, "image_upload_timeout", "上传参考图")
 	})
 	preflight.Wait()
-	if preflightErr != nil {
+	if cause := context.Cause(workCtx); imageAccessStopped(cause) {
+		err = cause
+	}
+	// A late preflight error must not turn a setup denial into a retry.
+	if preflightErr != nil && !imageAccessStopped(err) {
 		return chatRequirements{}, nil, preflightErr
 	}
 	imageTimingFrom(ctx).add("attempts", 1)
@@ -690,7 +752,7 @@ func (c *UpstreamClient) GenerateImage(ctx context.Context, prompt, model, size,
 	cr, uploads, err := c.prepareWebImage(ctx, refs, opts)
 	endSetup()
 	if err != nil {
-		return nil, err
+		return nil, imagePhaseFailure(imageBeforeSubmit, err)
 	}
 	var inputIDs []string
 	for _, up := range uploads {
@@ -699,59 +761,45 @@ func (c *UpstreamClient) GenerateImage(ctx context.Context, prompt, model, size,
 			inputIDs = append(inputIDs, libraryID)
 		}
 	}
-	// Each turn has its own trace, requirements and response body. Keep the
-	// original prompt for the API, gallery and usage estimate.
-	runTurn := func(cr chatRequirements, instruction string) ([]upstreamImageResult, error) {
-		finalPrompt := instruction + "\n\n" + brief
-		traceLogf(ctx, "│  ├─ step prepare image conversation")
-		end := imageStage(ctx, "prepare_ms")
-		conduit, err := c.prepareImage(ctx, finalPrompt, model, cr, uploads...)
-		end()
-		if err != nil {
-			return nil, imageDeadline(err, "image_prepare_timeout", "准备生图会话")
-		}
-		traceLogf(ctx, "│  ├─ step start image SSE conversation uploads=%d", len(uploads))
-		c.imageConversationStarted = true
-		end = imageStage(ctx, "submit_ms")
-		streamCtx, finishSubmit := traceImageSubmit(ctx)
-		resp, err := c.startImage(streamCtx, finalPrompt, model, cr, conduit, uploads, size)
-		finishSubmit()
-		end()
-		if err != nil {
-			return nil, imageDeadline(err, "image_submit_timeout", "提交生图请求")
-		}
-		return c.readImageTurn(ctx, resp.Body, prompt, inputIDs, opts)
+	// A fresh account must prepare its own uploads. The pool alone decides
+	// whether a completed, explicitly uninvoked turn can be submitted again.
+	finalPrompt := webImageInstruction + "\n\n" + brief
+	traceLogf(ctx, "│  ├─ step prepare image conversation")
+	end := imageStage(ctx, "prepare_ms")
+	conduit, err := c.prepareImage(ctx, finalPrompt, model, cr, uploads...)
+	end()
+	if err != nil {
+		return nil, imageFailureAt(imageBeforeSubmit, "prepare", imageDeadline(err, "image_prepare_timeout", "准备生图会话"))
 	}
-	items, err := runTurn(cr, webImageInstruction)
-	if !errors.Is(err, errImageToolNotInvoked) {
-		return items, err
-	}
-	if err := ctx.Err(); err != nil {
+	if err := beginImageSubmission(ctx); err != nil {
 		return nil, err
 	}
-	// No tool ran. Retry once on this lease, reusing the uploaded files.
-	traceLogf(ctx, "│  ├─ no image tool invoked, retrying once with the same uploads")
-	imageTimingFrom(ctx).add("no_tool_retries", 1)
-	imageTimingFrom(ctx).add("attempts", 1)
-	finish := imageStage(ctx, "requirements_ms")
-	cr, err = c.chatRequirements(ctx)
-	finish()
+	traceLogf(ctx, "│  ├─ step start image SSE conversation uploads=%d", len(uploads))
+	c.imageConversationStarted = true
+	end = imageStage(ctx, "submit_ms")
+	streamCtx, finishSubmit := traceImageSubmit(ctx)
+	opts.requestMessageID = uuid4()
+	imageTimingFrom(ctx).add("submission_attempts", 1)
+	resp, err := c.startImageMessage(streamCtx, opts.requestMessageID, finalPrompt, model, cr, conduit, uploads, size)
+	finishSubmit()
+	end()
 	if err != nil {
-		return nil, imageDeadline(err, "image_init_timeout", "校验生图会话")
+		return nil, imageSubmitFailure(imageDeadline(err, "image_submit_timeout", "提交生图请求"))
 	}
-	return runTurn(cr, webImageRetryInstruction)
+	return c.readImageTurn(ctx, resp.Body, prompt, inputIDs, opts)
 }
 
 // A pointer in the stream can start a download, but only the completed turn
 // can select the result. Never query the conversation while reading SSE.
-func (c *UpstreamClient) readImageTurn(ctx context.Context, body io.ReadCloser, prompt string, inputIDs []string, opts imageGenerationOptions) ([]upstreamImageResult, error) {
+func (c *UpstreamClient) readImageTurn(ctx context.Context, body io.ReadCloser, prompt string, inputIDs []string, opts imageGenerationOptions) (results []upstreamImageResult, resultErr error) {
+	defer func() { resultErr = imagePhaseFailure(imageSubmitted, resultErr) }()
 	var cid, message string
 	state := newUpstreamConversationState("", nil)
 	var evidence webImageEvidence
 	var early *sseImageDownload
 	var pending imagePointer
 	defer func() { early.stop() }()
-	var streamDone bool
+	var streamDone, hadOutputPointer bool
 	var upstreamUsage map[string]any
 	eventCount := 0
 	usageFields := map[string]bool{}
@@ -760,8 +808,10 @@ func (c *UpstreamClient) readImageTurn(ctx context.Context, body io.ReadCloser, 
 	endSSE := imageStage(ctx, "sse_ms")
 	start := time.Now()
 	streamClock := imageSSEClock{start: start, last: start, metrics: metrics}
-	stopClose := context.AfterFunc(ctx, func() { body.Close() })
-	streamErr := scanSSE(body, func(ev string) bool {
+	var final imageFinalSignal
+	timedBody := &imageSSEBody{ReadCloser: body}
+	var ready <-chan struct{}
+	streamErr := scanImageSSE(ctx, timedBody, func(ev string) bool {
 		if ev == "[DONE]" {
 			streamDone = true
 			return false
@@ -791,7 +841,8 @@ func (c *UpstreamClient) readImageTurn(ctx context.Context, body io.ReadCloser, 
 		}
 		evidence.observe(raw, state)
 		state.FileIDs, state.SedimentIDs = excludeImageReferences(state.FileIDs, state.SedimentIDs, inputIDs)
-		streamClock.observe(evidence.toolSeen, state.FileIDs, state.SedimentIDs, inputIDs)
+		hadOutputPointer = hadOutputPointer || len(state.FileIDs)+len(state.SedimentIDs) != 0
+		streamClock.observe(evidence.toolSeen, state.FileIDs, state.SedimentIDs)
 		if early != nil {
 			if state.Blocked || evidence.uncertain || !early.matches(cid, state.FileIDs, state.SedimentIDs) {
 				early.discard(metrics)
@@ -803,23 +854,41 @@ func (c *UpstreamClient) readImageTurn(ctx context.Context, body io.ReadCloser, 
 					pending = p
 				}
 				if cid != "" && pending == p {
-					early = c.startSSEImageDownload(ctx, cid, p)
+					early = c.startSSEImageDownload(ctx, cid, p, opts.CompressRemotePNG)
 				}
 			}
 		}
+		ready = nil
+		if final.observe(raw, state, early, opts.requestMessageID) && !evidence.uncertain && len(sandboxGIFPaths(message)) == 0 {
+			if !final.reported {
+				final.reported = true
+				metrics.add("sse_final_signals", 1)
+			}
+			ready = early.done
+		}
 		return ctx.Err() == nil
+	}, func() <-chan struct{} { return ready }, func() bool {
+		ready = nil
+		if early.err != nil || ctx.Err() != nil {
+			return false
+		}
+		streamDone = true
+		final.returned = true
+		metrics.add("sse_early_returns", 1)
+		return true
 	})
-	if stopClose() {
-		body.Close()
-	}
-	streamClock.finish()
+	streamClock.finish(timedBody.longest)
 	endSSE()
 	streamEnd := time.Now()
+	hasGIF := len(sandboxGIFPaths(message)) > 0
+	if early != nil {
+		final.record(metrics, streamEnd, streamDone, evidence.uncertain, hasGIF)
+	}
 	fileIDs, sedimentIDs := state.FileIDs, state.SedimentIDs
 	if ctx.Err() != nil {
 		return nil, imageDeadline(ctx.Err(), "image_generation_timeout", "等待上游生图结果")
 	}
-	if streamErr != nil && imageGenerationErrorDetails(streamErr).Timeout {
+	if streamErr != nil && cid == "" && imageGenerationErrorDetails(streamErr).Timeout {
 		return nil, &imageTimeoutError{code: "image_generation_timeout", message: "等待上游生图结果超时，请稍后重试", cause: streamErr}
 	}
 	if streamErr != nil && cid == "" && len(fileIDs)+len(sedimentIDs) == 0 {
@@ -832,18 +901,26 @@ func (c *UpstreamClient) readImageTurn(ctx context.Context, body io.ReadCloser, 
 	sort.Strings(fields)
 	traceLogf(ctx, "│  ├─ image SSE usage diagnostic events=%d token_fields=%v usage_found=%t", eventCount, fields, upstreamUsage != nil)
 	if state.Blocked {
-		return nil, imageTextReplyFailure(message)
+		return nil, imageBlockedReply(message)
 	}
 	// GIFs created by the interpreter are separate sandbox attachments. Resolve
 	// them before falling back to the static image previews in the same turn.
-	if len(sandboxGIFPaths(message)) > 0 && cid != "" {
+	if hasGIF && cid != "" {
 		early.discard(metrics)
 		early.stop()
 		early = nil
-		return c.downloadConversationGIFs(ctx, cid, prompt, upstreamUsage)
+		items, err := c.downloadConversationGIFs(ctx, cid, prompt, upstreamUsage)
+		return items, imagePhaseFailure(imageDownloading, err)
 	}
-	if streamDone && streamErr == nil && state.ToolInvoked == false && !evidence.toolSeen && !evidence.uncertain && len(fileIDs)+len(sedimentIDs) == 0 {
+	conflictingTurn := final.rejected == "user_mismatch" || final.rejected == "conversation_changed" || final.rejected == "target_mismatch"
+	if streamDone && streamErr == nil && state.ToolInvoked == false && !evidence.toolSeen && !evidence.uncertain && !hadOutputPointer && !conflictingTurn {
 		return nil, noImageToolResult(ctx, message)
+	}
+	if cid != "" && (!streamDone || streamErr != nil) {
+		// The last event may be a preview. Only the original conversation
+		// can confirm completion after the transport was interrupted.
+		fileIDs, sedimentIDs = nil, nil
+		metrics.add("sse_recoveries", 1)
 	}
 	if early != nil {
 		// An incomplete stream cannot confirm speculative bytes. Recover the
@@ -863,6 +940,9 @@ func (c *UpstreamClient) readImageTurn(ctx context.Context, body io.ReadCloser, 
 	data, count, err := c.downloadTurnImage(ctx, cid, message, state, opts, inputIDs, early, streamEnd)
 	metrics.add("candidates", int64(count))
 	if err != nil {
+		if count > 0 {
+			return nil, imagePhaseFailure(imageDownloading, err)
+		}
 		return nil, err
 	}
 	if len(data) == 0 {
@@ -872,7 +952,14 @@ func (c *UpstreamClient) readImageTurn(ctx context.Context, body io.ReadCloser, 
 		return nil, errNoImageGenerated
 	}
 	traceLogf(ctx, "└─ image generation done images=1")
-	return []upstreamImageResult{{Bytes: data, RevisedPrompt: prompt, Usage: upstreamUsage, candidateCount: count}}, nil
+	result := upstreamImageResult{Bytes: data, RevisedPrompt: prompt, Usage: upstreamUsage, candidateCount: count}
+	if early != nil && early.used {
+		result.preparedPNG, early.preparedPNG = early.preparedPNG, nil
+		if result.preparedPNG != nil {
+			result.preparedPNG.streamEnd = streamEnd
+		}
+	}
+	return []upstreamImageResult{result}, nil
 }
 
 // Role-less patches and tool metadata can echo uploads under either scheme.
@@ -885,14 +972,17 @@ func excludeImageReferences(files, sediments, inputs []string) ([]string, []stri
 func (c *UpstreamClient) imageIDsAfterSSE(ctx context.Context, cid, message string, state *upstreamConversationState, fileIDs, sedimentIDs []string, opts imageGenerationOptions, inputIDs ...string) ([]string, []string, error) {
 	fileIDs, sedimentIDs = excludeImageReferences(fileIDs, sedimentIDs, inputIDs)
 	traceLogf(ctx, "│  ├─ image SSE result blocked=%t tool_invoked=%v turn_use_case=%q file_ids=%d sediment_ids=%d text_len=%d", state.Blocked, state.ToolInvoked, state.TurnUseCase, len(fileIDs), len(sedimentIDs), len(message))
+	if state.Blocked {
+		return nil, nil, imageBlockedReply(message)
+	}
 	if len(fileIDs) == 0 && len(sedimentIDs) == 0 && isImageQuotaMessage(message) {
 		return nil, nil, imageTextReplyFailure(message)
 	}
-	if cid != "" && len(fileIDs) == 0 && len(sedimentIDs) == 0 && !state.Blocked {
+	if cid != "" && len(fileIDs) == 0 && len(sedimentIDs) == 0 {
 		f, a, err := c.pollTurnImageIDs(ctx, cid, opts, inputIDs, nil, nil)
 		return f, a, imageDeadline(err, "image_poll_timeout", "查询生图结果")
 	}
-	if message != "" && len(fileIDs) == 0 && len(sedimentIDs) == 0 && (state.Blocked || state.ToolInvoked == false || state.TurnUseCase == "text") {
+	if message != "" && len(fileIDs) == 0 && len(sedimentIDs) == 0 && (state.ToolInvoked == false || state.TurnUseCase == "text") {
 		return nil, nil, imageTextReplyFailure(message)
 	}
 	return fileIDs, sedimentIDs, nil
@@ -919,7 +1009,7 @@ func (c *UpstreamClient) prepareImage(ctx context.Context, prompt, model string,
 			payload["prepare_image_upload_ids"] = ids
 		}
 	}
-	resp, err := c.do(ctx, http.MethodPost, path, c.imageHeaders(path, cr, "", "*/*"), payload, false)
+	resp, err := c.postImageSetup(ctx, path, c.imageHeaders(path, cr, "", "*/*"), payload)
 	if err != nil {
 		return "", err
 	}
@@ -942,6 +1032,10 @@ func (c *UpstreamClient) prepareImage(ctx context.Context, prompt, model string,
 	return strAny(data["conduit_token"], ""), nil
 }
 func (c *UpstreamClient) startImage(ctx context.Context, prompt, model string, cr chatRequirements, conduit string, refs []map[string]any, sizes ...string) (*http.Response, error) {
+	return c.startImageMessage(ctx, uuid4(), prompt, model, cr, conduit, refs, sizes...)
+}
+
+func (c *UpstreamClient) startImageMessage(ctx context.Context, messageID, prompt, model string, cr chatRequirements, conduit string, refs []map[string]any, sizes ...string) (*http.Response, error) {
 	path := "/backend-api/f/conversation"
 	timezone, timezoneOffset, _ := c.timezoneInfo()
 	parts := []any{}
@@ -968,7 +1062,7 @@ func (c *UpstreamClient) startImage(ctx context.Context, prompt, model string, c
 	if len(attachments) > 0 {
 		metadata["attachments"] = attachments
 	}
-	payload := map[string]any{"action": "next", "messages": []any{map[string]any{"id": uuid4(), "author": map[string]any{"role": "user"}, "create_time": float64(time.Now().UnixNano()) / 1e9, "content": content, "metadata": metadata}}, "parent_message_id": clientCreatedRoot, "model": c.imageModelSlug(model), "client_prepare_state": "success", "timezone_offset_min": timezoneOffset, "timezone": timezone, "conversation_mode": map[string]any{"kind": "primary_assistant"}, "enable_message_followups": true, "system_hints": []string{"picture_v2"}, "supports_buffering": true, "supported_encodings": []string{"v1"}, "client_contextual_info": clientContext(), "paragen_cot_summary_display_override": "allow", "force_parallel_switch": "auto"}
+	payload := map[string]any{"action": "next", "messages": []any{map[string]any{"id": messageID, "author": map[string]any{"role": "user"}, "create_time": float64(time.Now().UnixNano()) / 1e9, "content": content, "metadata": metadata}}, "parent_message_id": clientCreatedRoot, "model": c.imageModelSlug(model), "client_prepare_state": "success", "timezone_offset_min": timezoneOffset, "timezone": timezone, "conversation_mode": map[string]any{"kind": "primary_assistant"}, "enable_message_followups": true, "system_hints": []string{"picture_v2"}, "supports_buffering": true, "supported_encodings": []string{"v1"}, "client_contextual_info": clientContext(), "paragen_cot_summary_display_override": "allow", "force_parallel_switch": "auto"}
 	return c.do(ctx, http.MethodPost, path, c.imageHeaders(path, cr, conduit, "text/event-stream"), payload, true)
 }
 
@@ -981,6 +1075,16 @@ func (c *UpstreamClient) pollImageIDsWithError(ctx context.Context, cid string, 
 	return c.pollTurnImageIDs(ctx, cid, imageGenerationOptions{Timeout: timeout, PollInterval: interval, PollInitialWait: initialWait}, inputIDs, nil, nil)
 }
 
+func waitImagePoll(ctx context.Context, delay time.Duration) error {
+	defer imageBreakdown(ctx, "poll_wait_ms")()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(delay):
+		return nil
+	}
+}
+
 func (c *UpstreamClient) pollTurnImageIDs(ctx context.Context, cid string, opts imageGenerationOptions, inputs, pendingFiles, pendingAttachments []string) ([]string, []string, error) {
 	opts = normalizeImageGenerationOptions(opts)
 	traceLogf(ctx, "│  ├─ step poll final image tool records conversation=%s timeout=%s interval=%s", maskedValue(cid), opts.Timeout, opts.PollInterval)
@@ -989,38 +1093,42 @@ func (c *UpstreamClient) pollTurnImageIDs(ctx context.Context, cid string, opts 
 	deadline := time.Now().Add(timeout)
 	pollCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
+	metrics := imageTimingFrom(ctx)
 	if initialWait > 0 {
 		initialWait = min(initialWait, time.Until(deadline))
 		traceLogf(ctx, "│  │  image poll initial wait %s", initialWait)
-		select {
-		case <-pollCtx.Done():
-			return nil, nil, pollCtx.Err()
-		case <-time.After(initialWait):
+		if err := waitImagePoll(pollCtx, initialWait); err != nil {
+			return nil, nil, err
 		}
 	}
 	consecutiveErrors := 0
+	var terminal imagePollTerminal
 	for time.Now().Before(deadline) {
 		if err := pollCtx.Err(); err != nil {
 			return nil, nil, err
 		}
-		imageTimingFrom(ctx).add("poll_requests", 1)
+		metrics.add("poll_requests", 1)
+		endQuery := imageBreakdown(ctx, "poll_conversation_ms")
 		conv, err := c.getConversation(pollCtx, cid)
+		endQuery()
 		wait := interval
 		if err == nil {
 			consecutiveErrors = 0
 			if id := strAny(conv["conversation_id"], ""); id != "" && id != cid {
+				metrics.add("poll_invalid_response", 1)
 				return nil, nil, errors.New("image poll returned a different conversation")
 			}
 			messages := imageTurnMessages(conv)
 			var evidence webImageEvidence
 			evidence.observeTurn(conv, messages)
 			if evidence.blocked {
-				return nil, nil, imageTextReplyFailure("")
+				return nil, nil, imageBlockedReply("")
 			}
 			f, s := turnImageIDs(messages)
 			f, s = excludeImageReferences(f, s, inputs)
 			traceLogf(ctx, "│  │  image poll extracted file_ids=%d sediment_ids=%d", len(f), len(s))
 			if len(f) > 0 || len(s) > 0 {
+				metrics.add("poll_found", 1)
 				return f, s, nil
 			}
 			if quotaMessage := imagePollQuotaMessage(conv); quotaMessage != "" {
@@ -1031,7 +1139,12 @@ func (c *UpstreamClient) pollTurnImageIDs(ctx context.Context, cid string, opts 
 			if len(pendingFiles)+len(pendingAttachments) > 0 {
 				return pendingFiles, pendingAttachments, nil
 			}
+			if err := terminal.check(pollCtx, c, cid, opts.requestMessageID, conv); err != nil {
+				return nil, nil, err
+			}
 		} else {
+			terminal = imagePollTerminal{}
+			metrics.add("poll_errors", 1)
 			traceLogf(ctx, "│  │  image poll conversation failed: %v", err)
 			var statusErr *upstreamStatusError
 			if errors.As(err, &statusErr) && statusErr.StatusCode != 404 && statusErr.StatusCode != 429 && (statusErr.StatusCode < 500 || statusErr.StatusCode > 599) {
@@ -1055,10 +1168,8 @@ func (c *UpstreamClient) pollTurnImageIDs(ctx context.Context, cid string, opts 
 		if wait <= 0 {
 			break
 		}
-		select {
-		case <-pollCtx.Done():
-			return nil, nil, pollCtx.Err()
-		case <-time.After(wait):
+		if err := waitImagePoll(pollCtx, wait); err != nil {
+			return nil, nil, err
 		}
 	}
 	traceLogf(ctx, "│  └─ image poll timed out conversation=%s timeout=%s", maskedValue(cid), timeout)
@@ -1358,11 +1469,15 @@ func (c *UpstreamClient) ListModels(ctx context.Context) (map[string]any, error)
 const (
 	accountMePath    = "/backend-api/me"
 	accountCheckPath = "/backend-api/accounts/check/v4-2023-04-27"
-	accountCheckURL  = accountCheckPath + "?timezone_offset_min=-480"
 )
 
 func accountCheckHeaders() map[string]string {
 	return map[string]string{"Accept": "application/json", "X-OpenAI-Target-Path": accountCheckPath, "X-OpenAI-Target-Route": accountCheckPath}
+}
+
+func (c *UpstreamClient) accountCheckURL() string {
+	_, offset, _ := c.timezoneInfo()
+	return fmt.Sprintf("%s?timezone_offset_min=%d", accountCheckPath, offset)
 }
 
 func (c *UpstreamClient) GetUserInfo(ctx context.Context) (Account, error) {
@@ -1371,7 +1486,7 @@ func (c *UpstreamClient) GetUserInfo(ctx context.Context) (Account, error) {
 	}
 	me, meErr := c.getAccountJSON(ctx, accountMePath, map[string]string{"Accept": "application/json"})
 	acc, initErr := c.getImageQuota(ctx)
-	accountPayload, accountErr := c.getAccountJSON(ctx, accountCheckURL, accountCheckHeaders())
+	accountPayload, accountErr := c.getAccountJSON(ctx, c.accountCheckURL(), accountCheckHeaders())
 	checks := []struct {
 		path string
 		err  error
@@ -1397,7 +1512,7 @@ func (c *UpstreamClient) GetUserInfo(ctx context.Context) (Account, error) {
 		return Account{}, identityErr
 	}
 	if authErr != nil {
-		return Account{}, authErr
+		return Account{}, withAccountCheckDetails(authErr, meErr, initErr, accountErr)
 	}
 	for _, check := range checks {
 		if check.err != nil && check.path != "GET "+accountCheckPath {

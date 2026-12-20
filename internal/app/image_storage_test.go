@@ -62,7 +62,8 @@ func testImageStorageServer(t *testing.T, mode, davURL string) *Server {
 	t.Cleanup(func() { _ = store.Close() })
 	settings, err := parseImageStorageSettings(map[string]any{
 		"enabled": true, "mode": mode, "webdav_url": davURL,
-		"webdav_username": "user", "webdav_password": "pass", "webdav_root_path": "images",
+		"compress_generated_before_upload": false,
+		"webdav_username":                  "user", "webdav_password": "pass", "webdav_root_path": "images",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -359,7 +360,8 @@ func TestImageStorageR2ConnectionAndSync(t *testing.T) {
 	}
 	settings := map[string]any{
 		"enabled": true, "mode": "r2_both", "r2_endpoint": r2.URL,
-		"r2_bucket": "test-bucket", "r2_access_key_id": "key",
+		"compress_generated_before_upload": false,
+		"r2_bucket":                        "test-bucket", "r2_access_key_id": "key",
 		"r2_secret_access_key": "secret", "r2_prefix": "images",
 	}
 	body, _ := json.Marshal(settings)

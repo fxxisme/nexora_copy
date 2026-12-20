@@ -21,6 +21,38 @@ import (
 )
 
 var errImageStoragePUT = errors.New("image upload failed")
+var errImageUploadLimited = errors.New("image reference upload temporarily rate limited")
+
+// A storage PUT can be throttled by the storage provider, independently of
+// the account. Only an explicit files API limit affects upload eligibility.
+func isImageUploadLimited(err error) bool {
+	if imageSetupDenial(err) != nil {
+		return false
+	}
+	if errors.Is(err, errImageUploadLimited) {
+		return true
+	}
+	var status *upstreamStatusError
+	if errors.Is(err, errImageStoragePUT) || !errors.As(err, &status) {
+		return false
+	}
+	path, _, _ := strings.Cut(status.Path, "?")
+	if path != "/backend-api/files" && !(strings.HasPrefix(path, "/backend-api/files/") && strings.HasSuffix(path, "/uploaded")) {
+		return false
+	}
+	code, message := accountResponseFields(status.Body)
+	if status.StatusCode == 429 {
+		return limitReason(message) != reasonQuota
+	}
+	if status.StatusCode != 400 && status.StatusCode != 403 {
+		return false
+	}
+	switch strings.ToLower(code) {
+	case "file_upload_limit_reached", "file_upload_rate_limit_exceeded", "upload_limit_reached", "upload_rate_limited":
+		return true
+	}
+	return strings.Contains(strings.ToLower(message), "file upload limit")
+}
 
 // approvedAt is published by closing approved. All files in one turn wait
 // for the same decision and retain their independent upload time budgets.
@@ -93,7 +125,7 @@ func (c *UpstreamClient) uploadImageWithGate(parent context.Context, data []byte
 	allocating := time.Now()
 	up, err := c.allocateImageUpload(ctx, meta)
 	if err != nil {
-		return nil, err
+		return nil, imageFailureAt(imageBeforeSubmit, "upload_allocate", err)
 	}
 	if gate != nil {
 		// Pause only the file budget while waiting for approval. Caller
@@ -115,14 +147,20 @@ func (c *UpstreamClient) uploadImageWithGate(parent context.Context, data []byte
 	err = c.putImage(ctx, strAny(up["upload_url"], ""), data, mimeType, timeout)
 	finish()
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", errImageStoragePUT, err)
+		return nil, imageFailureAt(imageBeforeSubmit, "upload_put", fmt.Errorf("%w: %w", errImageStoragePUT, err))
 	}
 	defer imageBreakdown(ctx, "upload_confirm_ms")()
 	fileID := strAny(up["file_id"], "")
 	done := fmt.Sprintf("/backend-api/files/%s/uploaded", fileID)
-	resp, err := c.do(ctx, http.MethodPost, done, map[string]string{"Content-Type": "application/json", "Accept": "application/json"}, map[string]any{}, false)
+	headers := map[string]string{"Content-Type": "application/json", "Accept": "application/json"}
+	var resp *http.Response
+	if _, imageAttempt := ctx.Value(imagePreflightKey{}).(imagePreflightAttempt); imageAttempt {
+		resp, err = c.postImageSetup(ctx, done, headers, map[string]any{})
+	} else {
+		resp, err = c.do(ctx, http.MethodPost, done, headers, map[string]any{}, false)
+	}
 	if err != nil {
-		return nil, err
+		return nil, imageFailureAt(imageBeforeSubmit, "upload_confirm", err)
 	}
 	io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
@@ -213,8 +251,11 @@ func (c *UpstreamClient) putImage(ctx context.Context, uploadURL string, data []
 		}
 		traceLogf(ctx, "object storage PUT failed attempt=%d duration=%s error=%v", attempt, traceHTTPDuration(start), err)
 		deadline, _ := ctx.Deadline()
-		if !retry || attempt >= 3 || delay >= time.Until(deadline) {
+		if !retry || !imageRetriesEnabled(ctx) || attempt >= 3 || delay >= time.Until(deadline) {
 			return err
+		}
+		if _, tracked := ctx.Value(imagePreflightKey{}).(imagePreflightAttempt); tracked {
+			recordImageAttemptFailure(ctx, imageFailureAt(imageBeforeSubmit, "upload_put", fmt.Errorf("%w: %w", errImageStoragePUT, err)), "step")
 		}
 		endBackoff := imageBreakdown(ctx, "upload_put_backoff_ms")
 		select {

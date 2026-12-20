@@ -120,10 +120,18 @@ function WorksPageContent() {
   const [pendingDelete, setPendingDelete] = useState<ManagedImage | null>(null);
   const [deleting, setDeleting] = useState(false);
 
-  const reload = useCallback(async () => {
+  const [page, setPage] = useState(1);
+  const [total, setTotal] = useState(0);
+  const requestId = useRef(0);
+  const pageSize = 30;
+  const reload = useCallback(async (target = 1) => {
+    const request = ++requestId.current;
     setIsLoading(true);
     try {
-      const resp = await fetchMyWorks();
+      const resp = await fetchMyWorks({ page: target, page_size: pageSize });
+      if (request !== requestId.current) return;
+      setPage(resp.page);
+      setTotal(resp.total);
       setItems(resp.items);
       // 播种 publishStates：刷新页面后 publishStates Map 会被重置为空，
       // 已发布角标会丢。reload 时一次性问后端"这批 rel 我发过哪些"，
@@ -149,7 +157,7 @@ function WorksPageContent() {
       const message = error instanceof Error ? error.message : "加载作品失败";
       toast.error(message);
     } finally {
-      setIsLoading(false);
+      if (request === requestId.current) setIsLoading(false);
     }
   }, []);
 
@@ -290,7 +298,7 @@ function WorksPageContent() {
       } else {
         toast.success("已删除");
         const key = imageKey(pendingDelete);
-        setItems((prev) => prev.filter((it) => imageKey(it) !== key));
+        await reload(page);
         if (focused && imageKey(focused) === key) setFocused(null);
       }
       setPendingDelete(null);
@@ -300,9 +308,9 @@ function WorksPageContent() {
     } finally {
       setDeleting(false);
     }
-  }, [focused, pendingDelete]);
+  }, [focused, pendingDelete, reload, page]);
 
-  const visibleCount = items.length;
+  const visibleCount = total;
 
   // 关闭弹窗时，focused 立刻置 null 会让 {focused ? ... : null} 内容瞬间从 DOM 消失，
   // 剩下空的 DialogContent 在 Radix 200ms 淡出缩放里收缩成一条白线（用户反馈的"中间闪白线"）。
@@ -337,7 +345,7 @@ function WorksPageContent() {
           <Button
             variant="outline"
             className="h-10 rounded-xl border-stone-200 bg-white/80 px-4 text-stone-700 hover:bg-white"
-            onClick={() => void reload()}
+            onClick={() => void reload(page)}
             disabled={isLoading}
           >
             <RefreshCw className={cn("size-4", isLoading && "animate-spin")} />
@@ -463,6 +471,14 @@ function WorksPageContent() {
       </div>
 
       {/* 详情 Dialog */}
+      {total > pageSize && (
+        <div className="mt-5 flex items-center justify-center gap-3 text-sm text-muted-foreground">
+          <Button variant="outline" disabled={isLoading || page <= 1} onClick={() => void reload(page - 1)}>上一页</Button>
+          第 {page} / {Math.ceil(total / pageSize)} 页
+          <Button variant="outline" disabled={isLoading || page * pageSize >= total} onClick={() => void reload(page + 1)}>下一页</Button>
+        </div>
+      )}
+
       <Dialog open={focused !== null} onOpenChange={(open) => (!open ? setFocused(null) : null)}>
         <DialogContent
           showCloseButton={false}

@@ -11,20 +11,35 @@ import (
 	"time"
 )
 
-const imageGatewayTimeoutMessage = "网关超时，请稍后重试"
+const (
+	imageGatewayTimeoutMessage = "网关超时，请稍后重试"
+	publicImageFailed          = "图片生成失败，请稍后重试"
+	imageSimilarityMessage     = "非常抱歉，生成的图片可能违反了关于与第三方内容相似性的防护限制。如果你认为此判断有误，请重试或修改提示语。"
+	publicImageRateLimit       = "生图请求过于频繁，请稍后重试"
+	publicUploadRateLimit      = "参考图上传限流，请稍后重试"
+	publicImageRejected        = "未能生成图片，请调整提示词或参考图后重试"
+	publicImagePrepareRejected = "无法处理当前请求，请减少参考图数量或稍后重试"
+)
 
 var errNoImageGenerated = errors.New("upstream returned no image")
 var errImageToolNotInvoked = errors.New("上游未调用生图工具，请稍后重试")
+var errImageParametersOnly = fmt.Errorf("仅返回生图参数: %w", errImageToolNotInvoked)
 
 // A definitive preflight rejection is safe to retry on another account.
 // No image request has been submitted yet.
 type imagePreflightError struct {
-	reason    AccountStatusReason
-	cause     error
-	exhausted *Account
+	reason        AccountStatusReason
+	cause         error
+	exhausted     *Account
+	localDecision bool // A lease or quota check must not count as an upstream rejection.
 }
 
-func (e *imagePreflightError) Error() string { return "生图账号预检失败：" + e.reason.label() }
+func (e *imagePreflightError) Error() string {
+	if e.reason == "" {
+		return "生图账号预检失败"
+	}
+	return "生图账号预检失败：" + e.reason.label()
+}
 func (e *imagePreflightError) Unwrap() error { return e.cause }
 
 // Keep the cause for cancellation, retry and account health checks. Only the
@@ -58,16 +73,40 @@ func imageQueueDeadline(err error, code, stage string, started time.Time) error 
 	return &imageTimeoutError{code: code, message: stage + "超时（已等待 " + wait + "），请稍后重试", cause: err}
 }
 
-type imageTextReplyError struct{ message string }
+type imageTextReplyError struct {
+	message    string
+	blocked    bool
+	toolFailed bool
+}
 
 func (e *imageTextReplyError) Error() string {
-	return "非常抱歉，生成的图片可能违反了关于与第三方内容相似性的防护限制。如果你认为此判断有误，请重试或修改提示语。"
+	if e.blocked {
+		return publicImageRejected
+	}
+	return publicImageFailed
+}
+
+func imageBlockedReply(message string) error {
+	return &imageTextReplyError{message: strings.TrimSpace(message), blocked: true}
+}
+
+func isImageBlockedReply(err error) bool {
+	var reply *imageTextReplyError
+	return errors.As(err, &reply) && reply.blocked
 }
 
 func imageTextReplyFailure(message string) error {
-	message = cleanImageMessage(message)
+	message = strings.TrimSpace(message)
 	if isImageQuotaMessage(message) {
-		return errors.New(message)
+		return errors.New(cleanImageMessage(message))
+	}
+	// Capability messages ("I can't generate images in this chat") are not
+	// evidence of moderation. Prefer structured refusals, then explicit policy text.
+	lower := strings.ToLower(message)
+	for _, marker := range []string{"content policy", "content_policy_violation", "safety policy", "safety guardrails", "内容政策", "内容安全策略", "防护限制", "內容政策", "防護限制"} {
+		if strings.Contains(lower, marker) {
+			return imageBlockedReply(message)
+		}
 	}
 	return &imageTextReplyError{message: message}
 }
@@ -77,19 +116,10 @@ func isImageTextReplyFailure(err error) bool {
 	return errors.Is(err, errImageToolNotInvoked) || errors.As(err, &textErr)
 }
 
-type imageGenerationAPIError struct {
-	Status  int    `json:"-"`
-	Timeout bool   `json:"-"`
-	Message string `json:"message"`
-	Type    string `json:"type"`
-	Param   any    `json:"param"`
-	Code    string `json:"code"`
-}
-
-func imageEditInputErrorDetails(err error) imageGenerationAPIError {
-	detail := imageGenerationAPIError{
+func imageEditInputErrorDetails(err error) v1ErrorDetail {
+	detail := v1ErrorDetail{
 		Status:  http.StatusBadRequest,
-		Message: err.Error(),
+		Message: "图片编辑参数有误，请检查提示词和参考图",
 		Type:    "invalid_request_error",
 		Code:    "invalid_image_input",
 	}
@@ -100,11 +130,31 @@ func imageEditInputErrorDetails(err error) imageGenerationAPIError {
 			detail.Param = "markup"
 		}
 		detail.Code = "invalid_image_url"
+		detail.Message = "图片链接无效，请提供可公开访问的图片链接"
 		var fetchErr *imageURLFetchError
 		if errors.As(err, &fetchErr) {
 			detail.Code = "image_url_fetch_failed"
 			detail.Message = "参考图下载失败"
 		}
+		return detail
+	}
+	// Match known validation failures only; wrapped I/O errors may contain
+	// temporary file paths or transport details.
+	switch err.Error() {
+	case "prompt is required":
+		detail.Param, detail.Message = "prompt", v1MissingPrompt.Message
+	case "image file or image_url is required", "image file is required":
+		detail.Param, detail.Message = "image", "请提供参考图"
+	case "n must be an integer", "n must be between 1 and 4":
+		detail.Param, detail.Message = "n", "n 必须是 1 到 4 之间的整数"
+	case "mask is not supported by the ChatGPT Web image route", "markup and mask cannot be combined":
+		detail.Param, detail.Message = "mask", "暂不支持 mask，请使用 markup 标注参考图"
+	case "content-type must be multipart/form-data or application/json":
+		detail.Message = "请使用 multipart/form-data 或 application/json 提交图片"
+	case "invalid JSON body", "JSON body must be an object":
+		detail.Message = v1InvalidJSON.Message
+	case "invalid base64 image data", "invalid data image URL":
+		detail.Param, detail.Message = "image", "参考图编码无效，请检查图片数据"
 	}
 	return detail
 }
@@ -116,14 +166,36 @@ func isImagePrepareRejection(err error) bool {
 		(upstreamError.StatusCode == http.StatusBadRequest || upstreamError.StatusCode == http.StatusUnprocessableEntity)
 }
 
-func imageGenerationErrorDetails(err error) imageGenerationAPIError {
-	detail := imageGenerationAPIError{
+func imageGenerationErrorDetails(err error) v1ErrorDetail {
+	detail := classifyImageGenerationError(err)
+	// Keep the upstream quota classification in admin logs only. Clients
+	// still get a retryable 429, distinct from their own balance (402).
+	if detail.Code == "insufficient_quota" {
+		detail.Type, detail.Code = "rate_limit_error", "rate_limit_exceeded"
+	}
+	return detail
+}
+
+func imageQuotaFailure() v1ErrorDetail {
+	return v1ErrorDetail{
+		Status: http.StatusTooManyRequests, Type: "insufficient_quota",
+		Code: "insufficient_quota", Message: imageSimilarityMessage,
+	}
+}
+
+func classifyImageGenerationError(err error) v1ErrorDetail {
+	detail := v1ErrorDetail{
 		Status:  http.StatusBadGateway,
-		Message: "The image generation request failed. Please try again later.",
+		Message: publicImageFailed,
 		Type:    "server_error",
 		Code:    "upstream_error",
 	}
 	if err == nil {
+		return detail
+	}
+	if isImageUploadLimited(err) {
+		detail.Status, detail.Type, detail.Code = http.StatusTooManyRequests, "rate_limit_error", "image_upload_rate_limited"
+		detail.Message = publicUploadRateLimit
 		return detail
 	}
 	var timeout *imageTimeoutError
@@ -131,51 +203,64 @@ func imageGenerationErrorDetails(err error) imageGenerationAPIError {
 		detail.Code, detail.Message, detail.Timeout = timeout.code, imageGatewayTimeoutMessage, true
 		return detail
 	}
-	detail.Message = err.Error()
+	var preflight *imagePreflightError
+	if errors.As(err, &preflight) {
+		switch preflight.reason {
+		case reasonQuota:
+			return imageQuotaFailure()
+		case reasonRate:
+			detail.Status = http.StatusTooManyRequests
+			detail.Type = "rate_limit_error"
+			detail.Code = "rate_limit_exceeded"
+			detail.Message = publicImageRateLimit
+			return detail
+		default:
+			// Account authorization and identity details are internal pool
+			// decisions. They must not be exposed when every retry is spent.
+			return detail
+		}
+	}
 	if errors.Is(err, errImageToolNotInvoked) {
 		detail.Code = "image_tool_not_invoked"
-		detail.Message = errImageToolNotInvoked.Error()
+		return detail
+	}
+	if errors.Is(err, errNoImageGenerated) {
+		detail.Code = "no_image_generated"
+		return detail
+	}
+	if isImageTextReplyFailure(err) && !isImageBlockedReply(err) {
+		detail.Code = "upstream_image_task_error"
 		return detail
 	}
 	if isImagePrepareRejection(err) {
 		detail.Status = http.StatusUnprocessableEntity
 		detail.Type = "invalid_request_error"
 		detail.Code = "upstream_prepare_rejected"
-		detail.Message = "The upstream rejected the conversation preparation request. Try again with fewer reference images, or retry later."
+		detail.Message = publicImagePrepareRejected
 		return detail
 	}
 	message := strings.ToLower(err.Error())
 	if isImageQuotaMessage(message) || strings.Contains(message, "图片额度") ||
 		(strings.Contains(message, "no available") && strings.Contains(message, "image quota")) {
-		detail.Status = http.StatusTooManyRequests
-		detail.Type = "insufficient_quota"
-		detail.Code = "insufficient_quota"
-		detail.Message = "no available image quota"
-		return detail
+		return imageQuotaFailure()
 	}
-	if isImageTextReplyFailure(err) || strings.Contains(message, "content policy") ||
+	if isImageBlockedReply(err) || strings.Contains(message, "content policy") ||
 		strings.Contains(message, "content_policy") || strings.Contains(message, "safety policy") {
 		detail.Status = http.StatusBadRequest
 		detail.Type = "invalid_request_error"
 		detail.Code = "content_policy_violation"
+		detail.Message = publicImageRejected
+		return detail
 	}
 	var networkError net.Error
 	var upstreamError *upstreamStatusError
-	if detail.Code == "upstream_error" && (errors.Is(err, context.DeadlineExceeded) ||
+	if errors.Is(err, context.DeadlineExceeded) ||
 		strings.Contains(message, "context deadline exceeded") || strings.Contains(message, "i/o timeout") ||
 		strings.Contains(message, "timed out") ||
 		(errors.As(err, &networkError) && networkError.Timeout()) ||
-		(errors.As(err, &upstreamError) && upstreamError.StatusCode == http.StatusGatewayTimeout)) {
+		(errors.As(err, &upstreamError) && upstreamError.StatusCode == http.StatusGatewayTimeout) {
 		detail.Message = imageGatewayTimeoutMessage
 		detail.Timeout = true
-		return detail
-	}
-	// Keep upstream routes and response bodies out of the public error message.
-	// The original error remains available to the call log and retry logic.
-	if strings.Contains(message, "backend-api/") || strings.Contains(message, "status=") ||
-		strings.Contains(message, "body=") || strings.Contains(message, "chatgpt.com") ||
-		strings.Contains(message, "upstreamhttperror") {
-		detail.Message = "The image generation request failed. Please try again later."
 	}
 	return detail
 }
@@ -185,12 +270,7 @@ func imageGenerationErrorStatus(err error) int {
 }
 
 func writeImageGenerationError(w http.ResponseWriter, err error) {
-	detail := imageGenerationErrorDetails(err)
-	body := map[string]any{"error": detail}
-	if detail.Timeout {
-		body["message"] = detail.Message
-	}
-	writeJSON(w, detail.Status, body)
+	imageGenerationErrorDetails(err).write(w)
 }
 
 type imageDeliveryError struct{ cause error }

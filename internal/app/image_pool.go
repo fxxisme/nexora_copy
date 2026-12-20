@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,7 +18,43 @@ const (
 	imagePlanCheckTimeout        = 3 * time.Second
 )
 
-type imagePreflightCountKey struct{}
+type imagePreflightKey struct{}
+type imageRemotePreflightKey struct{}
+
+type imagePreflightAttempt struct {
+	accountID   int64
+	number      int
+	identity    string
+	clientID    string
+	count       *atomic.Int32
+	commitQuota func(context.Context, Account) error
+}
+
+func (a imagePreflightAttempt) checkQuota(ctx context.Context, snapshot *Account) error {
+	if a.commitQuota != nil {
+		// Another probe may have reduced our balance while these checks ran.
+		// Even an unknown result must pass the local admission check.
+		info := Account{ImageQuotaUnknown: true}
+		if snapshot != nil {
+			info = *snapshot
+		}
+		if err := a.commitQuota(ctx, info); err != nil {
+			if isImagePreflightFailure(err) {
+				return err
+			}
+			return &imagePreflightError{cause: err, localDecision: true}
+		}
+	}
+	if snapshot != nil && snapshot.Quota == 0 {
+		// A stale zero still stops this attempt without replacing a newer balance.
+		return &imagePreflightError{reason: reasonQuota, exhausted: snapshot, localDecision: a.commitQuota != nil}
+	}
+	return nil
+}
+
+func (c *Config) remoteImagePreflight() bool {
+	return c.ImageAccountRemotePreflight == nil || *c.ImageAccountRemotePreflight
+}
 
 func (s *Server) imageConcurrency() int {
 	s.imageSettingsMu.RLock()
@@ -28,53 +65,113 @@ func (s *Server) imageConcurrency() int {
 func (s *Server) imageGenerationOptions() imageGenerationOptions {
 	s.imageSettingsMu.RLock()
 	defer s.imageSettingsMu.RUnlock()
+	storage := s.imageStorageSettings()
 	return normalizeImageGenerationOptions(imageGenerationOptions{
+		bootstrapCache:              &s.imageBootstrap,
+		CheckAccount:                s.cfg.remoteImagePreflight(),
 		Timeout:                     time.Duration(s.cfg.ImagePollTimeoutSecs) * time.Second,
 		PollInterval:                time.Duration(s.cfg.ImagePollIntervalSecs) * time.Second,
 		PollInitialWait:             time.Duration(s.cfg.ImagePollInitialWaitSecs) * time.Second,
 		UploadTimeout:               time.Duration(s.cfg.ImageUploadTimeoutSecs) * time.Second,
-		DisableReferenceCompression: !s.imageStorageSettings().CompressReferenceBeforeUpload,
+		DisableReferenceCompression: !storage.CompressReferenceBeforeUpload,
+		CompressRemotePNG:           storage.CompressGeneratedBeforeUpload && (storage.Mode == "r2" || storage.Mode == "webdav"),
 	})
 }
 
 func (s *Server) generateImageWithPool(ctx context.Context, prompt, model, size, resolution string, refs [][]byte) ([]upstreamImageResult, error) {
-	return s.generateImageWithInputLoader(ctx, prompt, model, size, resolution, func() ([][]byte, error) { return refs, nil })
+	return s.generateImageWithLoader(ctx, prompt, model, size, resolution, len(refs) > 0, func() ([][]byte, error) { return refs, nil })
 }
 
 func (s *Server) generateImageWithInputLoader(ctx context.Context, prompt, model, size, resolution string, load func() ([][]byte, error)) ([]upstreamImageResult, error) {
-	return s.withImageAccount(ctx, model, resolution, func(ctx context.Context, account *Account) ([]upstreamImageResult, error, bool) {
-		return s.runImageAttempt(ctx, *account, prompt, model, size, resolution, load)
-	})
+	// Spooled inputs are only used for edits. Decide before reading them.
+	return s.generateImageWithLoader(ctx, prompt, model, size, resolution, true, load)
 }
 
-func (s *Server) withImageAccount(ctx context.Context, model, resolution string, generate func(context.Context, *Account) ([]upstreamImageResult, error, bool)) ([]upstreamImageResult, error) {
+type imageUploadRequiredKey struct{}
+
+func (s *Server) generateImageWithLoader(ctx context.Context, prompt, model, size, resolution string, hasRefs bool, load func() ([][]byte, error)) ([]upstreamImageResult, error) {
+	if hasRefs && !isCodexImageRequest(model, resolution) {
+		ctx = context.WithValue(ctx, imageUploadRequiredKey{}, true)
+	}
+	ctx, finish := withImageRequestState(ctx)
+	defer finish()
+	items, err := s.withImageAccount(ctx, model, resolution, func(ctx context.Context, account *Account) ([]upstreamImageResult, error, bool) {
+		return s.runImageAttempt(ctx, *account, prompt, model, size, resolution, load)
+	})
+	// Release the account and proxy before waiting for any remaining CPU work.
+	for _, item := range items {
+		if item.preparedPNG != nil {
+			item.preparedPNG.wait(ctx)
+		}
+	}
+	return items, err
+}
+
+func (s *Server) withImageAccount(ctx context.Context, model, resolution string, generate func(context.Context, *Account) ([]upstreamImageResult, error, bool)) (output []upstreamImageResult, resultErr error) {
+	ctx = s.withImageRetryPolicy(ctx)
 	s.imageSettingsMu.RLock()
-	retries := s.cfg.ImageAccountRetries
+	ctx, cancel := withImageBudget(ctx, s.cfg.ImageResultTimeoutSecs, s.cfg.ImageQueueTimeoutSecs)
+	s.imageSettingsMu.RUnlock()
+	defer cancel()
+	defer func() {
+		if resultErr != nil {
+			resultErr = imageBudgetError(ctx, resultErr)
+		}
+	}()
+	ctx, finish := withImageRequestState(ctx)
+	defer finish()
+	state := imageRequestFrom(ctx)
+	imageTimingFrom(ctx).add("submission_attempts", 0)
+	s.imageSettingsMu.RLock()
+	budget := imageRetryBudget{candidates: imageCandidateLimit(s.cfg.ImageCandidateLimit), enabled: imageRetriesEnabled(ctx)}
+	// Reservation and submission must agree even if settings change mid-flight.
+	ctx = context.WithValue(ctx, imageRemotePreflightKey{}, s.cfg.remoteImagePreflight())
 	s.imageSettingsMu.RUnlock()
 	excluded := map[string]bool{}
 	// Each requested output has its own retry budget, even when sharing timing data.
-	ctx = context.WithValue(ctx, imagePreflightCountKey{}, new(atomic.Int32))
+	var probes atomic.Int32
 	var lastErr error
 	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := state.stopReason(); err != nil {
+			return nil, err
+		}
 		traceLogf(ctx, "├─ image account attempt %d model=%s resolution=%s excluded=%d", attempt+1, model, resolution, len(excluded))
-		waitStarted := time.Now()
-		endQueue := imageStage(ctx, "account_queue_ms")
-		account, err := s.waitImageAccount(ctx, model, resolution, excluded)
-		endQueue()
+		setupCtx, finishSetup := state.startSetup(ctx)
+		account, err := s.waitImageResources(setupCtx, model, resolution, excluded)
 		if err != nil {
-			if errors.Is(err, context.DeadlineExceeded) {
-				return nil, imageQueueDeadline(err, "image_account_queue_timeout", "等待可用生图账号", waitStarted)
+			finishSetup()
+			if stopped := state.stopReason(); stopped != nil {
+				return nil, stopped
 			}
-			if lastErr != nil && ctx.Err() == nil {
-				return nil, lastErr
+			if errors.Is(err, errNoImageAccount) || errors.Is(err, errNoCodexImageAccount) || errors.Is(err, errImageUploadLimited) {
+				if lastErr != nil {
+					err = lastErr
+				}
+				return nil, poolFailure(ctx, imageAccountUnavailable, "selection", err)
 			}
 			return nil, err
 		}
 		if attempt > 0 {
 			imageTimingFrom(ctx).add("account_switches", 1)
+			if isImagePreflightFailure(lastErr) {
+				imageTimingFrom(ctx).add("preflight_switches", 1)
+			} else {
+				imageTimingFrom(ctx).add("generation_switches", 1)
+				if errors.Is(lastErr, errImageToolNotInvoked) {
+					imageTimingFrom(ctx).add("no_tool_retries", 1)
+				}
+			}
 		}
 		excluded[accountImageKey(account)] = true
+		excluded["identity:"+imageIdentity(account)] = true
+		imageTimingFrom(ctx).add("image_candidates_checked", 1)
+		before := probes.Load()
 		items, err, retry := func() ([]upstreamImageResult, error, bool) {
+			defer finishSetup()
+			defer account.imageEgress.release()
 			leaseID := account.imageLeaseID
 			var success *Account
 			var multiple bool
@@ -90,10 +187,34 @@ func (s *Server) withImageAccount(ctx context.Context, model, resolution string,
 					}
 				}
 			}()
-			leaseCtx, stop := s.store.keepImageLease(ctx, account, imageLeaseTTL)
+			if stopped := state.stopReason(); stopped != nil {
+				return nil, stopped, false
+			}
+			leaseCtx, stop := s.store.keepImageLease(setupCtx, account, imageLeaseTTL)
 			defer stop()
+			observed := account
+			leaseCtx = context.WithValue(leaseCtx, imagePreflightKey{}, imagePreflightAttempt{
+				accountID: account.ID, number: attempt + 1,
+				identity: imageIdentity(observed), clientID: ptrString(observed.ClientID), count: &probes,
+				commitQuota: func(ctx context.Context, info Account) error {
+					return s.store.syncImagePreflightQuota(ctx, observed, info)
+				},
+			})
 			results, err, retry := generate(leaseCtx, &account)
+			if err != nil {
+				stopImageOnDenial(leaseCtx, err)
+				if stopped := state.stopReason(); stopped != nil && setupCtx.Err() != nil {
+					return nil, stopped, false
+				}
+				recordImageAttemptFailure(leaseCtx, err, "")
+			}
+			if (isImageTextReplyFailure(err) && !isImageBlockedReply(err)) || errors.Is(err, errNoImageGenerated) {
+				imageTimingFrom(ctx).recordNoOutput(account.ID)
+			}
 			if err == nil && len(results) > 0 {
+				s.imageSettingsMu.RLock()
+				account.imageSuccessCooldown = time.Duration(s.cfg.ImageSuccessCooldownSecs) * time.Second
+				s.imageSettingsMu.RUnlock()
 				success = &account
 				multiple = results[0].candidateCount > 1 || len(results) > 1
 			}
@@ -103,10 +224,19 @@ func (s *Server) withImageAccount(ctx context.Context, model, resolution string,
 			return items, nil
 		}
 		if ctx.Err() != nil {
+			if errors.Is(context.Cause(ctx), errImageResultDeadline) {
+				return nil, imageBudgetError(ctx, err)
+			}
 			return nil, ctx.Err()
 		}
-		if !retry || attempt >= retries {
-			return nil, err
+		if isImagePreflightFailure(err) && probes.Load() == before {
+			state.observeAuth(ctx, imageIdentity(account), ptrString(account.ClientID), err)
+		}
+		if stopped := state.stopReason(); stopped != nil && !imageMayHaveStarted(err) {
+			return nil, stopped
+		}
+		if terminal := budget.next(ctx, err, retry); terminal != nil {
+			return nil, terminal
 		}
 		lastErr = err
 		traceLogf(ctx, "│  ├─ retry with another image account")
@@ -117,18 +247,25 @@ func (s *Server) runImageAttempt(ctx context.Context, account Account, prompt, m
 	// Spooled edit inputs must not occupy heap while waiting for an account.
 	refs, err := load()
 	if err != nil {
-		return nil, err, false
+		return nil, imageFailureAt(imageBeforeSubmit, "input", err), false
 	}
-	client, err := s.newUpstreamClientForAccount(account)
+	client, err := s.newUpstreamClientForRoute(account, account.imageEgress.route)
 	if err != nil {
-		return nil, err, false
+		return nil, imageFailureAt(imageBeforeSubmit, "connection", err), false
 	}
 	return s.runImageAttemptWithClient(ctx, client, account, prompt, model, size, resolution, refs)
 }
 
 func (s *Server) runImageAttemptWithClient(ctx context.Context, client *UpstreamClient, actualAccount Account, prompt, model, size, resolution string, refs [][]byte) ([]upstreamImageResult, error, bool) {
 	traceLogf(ctx, "│  ├─ selected image account %s", accountLabel(actualAccount))
-	items, client, err := s.generateImageWithReservedEgressExcluding(ctx, client, actualAccount, prompt, model, size, resolution, refs, nil)
+	var items []upstreamImageResult
+	var err error
+	if slot := actualAccount.imageEgress; slot != nil && slot.route == client.proxyRoute {
+		items, err = s.generateImageOnRoute(ctx, client, prompt, model, size, resolution, refs)
+		slot.release()
+	} else {
+		items, client, err = s.generateImageWithReservedEgressExcluding(ctx, client, actualAccount, prompt, model, size, resolution, refs, nil)
+	}
 	attemptedRoutes := map[string]bool{}
 	if client != nil {
 		attemptedRoutes[client.proxyRoute.URL] = true
@@ -143,6 +280,7 @@ func (s *Server) runImageAttemptWithClient(ctx context.Context, client *Upstream
 			break
 		}
 		traceLogf(ctx, "│  ├─ retry image preflight with group sibling")
+		recordImageAttemptFailure(ctx, err, "route")
 		items, client, err = s.generateImageWithReservedEgressExcluding(ctx, sibling, actualAccount, prompt, model, size, resolution, refs, attemptedRoutes)
 		if client != nil {
 			attemptedRoutes[client.proxyRoute.URL] = true
@@ -154,10 +292,21 @@ func (s *Server) runImageAttemptWithClient(ctx context.Context, client *Upstream
 			traceLogf(ctx, "│  ├─ image fallback unavailable: %v", fallbackErr)
 		} else if fallback != nil {
 			traceLogf(ctx, "│  ├─ retry image preflight with fallback outlet")
+			recordImageAttemptFailure(ctx, err, "route")
 			items, client, err = s.generateImageWithReservedEgressExcluding(ctx, fallback, actualAccount, prompt, model, size, resolution, refs, nil)
 		}
 	}
 	if cause := context.Cause(ctx); cause != nil {
+		if errors.Is(cause, errImageResultDeadline) {
+			// The shared deadline can arrive while queued or uploading. Only
+			// an actual wait for a submitted result counts toward cooldown.
+			var phase *imagePhaseError
+			if errors.As(err, &phase) && phase.phase == imageSubmitted && isImageResultTimeout(err) {
+				s.markAccountFailureInZone(actualAccount, err, true, "", nil)
+				imageTimingFrom(ctx).add("image_timeout_cooldowns", 1)
+			}
+			return nil, imageBudgetError(ctx, err), false
+		}
 		return nil, cause, false
 	}
 	if err == nil && len(items) == 0 {
@@ -172,6 +321,11 @@ func (s *Server) runImageAttemptWithClient(ctx context.Context, client *Upstream
 		_, _, location = client.timezoneInfo()
 	}
 	s.markAccountFailureInZone(actualAccount, err, true, "", location)
+	if isImageUploadLimited(err) {
+		imageTimingFrom(ctx).add("image_upload_limited", 1)
+	} else if isImageResultTimeout(err) {
+		imageTimingFrom(ctx).add("image_timeout_cooldowns", 1)
+	}
 	return nil, err, shouldRetryImageAccount(err)
 }
 
@@ -181,8 +335,8 @@ func (s *Server) generateImageWithReservedEgress(ctx context.Context, client *Up
 
 func (s *Server) generateImageWithReservedEgressExcluding(ctx context.Context, client *UpstreamClient, account Account, prompt, model, size, resolution string, refs [][]byte, excluded map[string]bool) ([]upstreamImageResult, *UpstreamClient, error) {
 	waitStarted := time.Now()
-	endQueue := imageStage(ctx, "proxy_queue_ms")
-	route, release, err := s.acquireImageProxyRouteExcluding(ctx, client.proxyRoute, excluded)
+	waitCtx, endQueue := imageWaitContext(ctx, "proxy_queue_ms")
+	route, release, err := s.acquireImageProxyRouteExcluding(waitCtx, client.proxyRoute, excluded)
 	endQueue()
 	if err != nil {
 		return nil, client, imageQueueDeadline(err, "image_proxy_queue_timeout", "等待可用生图代理出口", waitStarted)
@@ -194,10 +348,28 @@ func (s *Server) generateImageWithReservedEgressExcluding(ctx context.Context, c
 			return nil, client, &proxyConnectionError{cause: redactProxyTransportError(err, route.URL)}
 		}
 	}
+	items, err := s.generateImageOnRoute(ctx, client, prompt, model, size, resolution, refs)
+	return items, client, err
+}
+
+func (s *Server) generateImageOnRoute(ctx context.Context, client *UpstreamClient, prompt, model, size, resolution string, refs [][]byte) ([]upstreamImageResult, error) {
 	opts := s.imageGenerationOptions()
-	opts.CheckAccount = true
+	if !isCodexImageRequest(model, resolution) && opts.bootstrapCache.cooling(client.proxyRoute) {
+		return nil, imageFailureAt(imageBeforeSubmit, "connection", errImageAccessCooldown)
+	}
+	if enabled, ok := ctx.Value(imageRemotePreflightKey{}).(bool); ok {
+		opts.CheckAccount = enabled
+	}
+	if !opts.CheckAccount {
+		imageTimingFrom(ctx).add("preflight_disabled", 1)
+	}
 	items, err := client.GenerateImage(ctx, prompt, model, size, resolution, refs, opts)
-	return items, client, imageDeadline(err, "image_generation_timeout", "等待上游生图结果")
+	stopImageOnDenial(ctx, err)
+	// Homepage blocks are processed before releasing shared waiters.
+	if denial := imageSetupDenial(err); denial != nil && denial.step != "bootstrap" && denial.accessKind == forbiddenBlock {
+		opts.bootstrapCache.pause(client.proxyRoute)
+	}
+	return items, imageDeadline(err, "image_generation_timeout", "等待上游生图结果")
 }
 
 func (c *UpstreamClient) checkImageAccount(ctx context.Context) error {
@@ -206,38 +378,55 @@ func (c *UpstreamClient) checkImageAccount(ctx context.Context) error {
 
 // requiredReady only permits preparation without image bytes or a prompt.
 // The caller must still wait for the full result before transmitting either.
-func (c *UpstreamClient) checkImageAccountReady(ctx context.Context, requiredReady chan<- struct{}) error {
+func (c *UpstreamClient) checkImageAccountReady(ctx context.Context, requiredReady chan<- struct{}) (result error) {
 	defer imageStage(ctx, "account_preflight_ms")()
 	metrics := imageTimingFrom(ctx)
-	if n, ok := ctx.Value(imagePreflightCountKey{}).(*atomic.Int32); ok && n.Add(1) > 1 {
+	attempt, tracked := ctx.Value(imagePreflightKey{}).(imagePreflightAttempt)
+	defer func() {
+		if ctx.Err() != nil {
+			return
+		}
+		if result != nil {
+			metrics.add("preflight_failures", 1)
+		}
+		// Observe the order probes finish, not the order generations finish.
+		// A successful probe can be followed by minutes of streaming.
+		if tracked {
+			imageRequestFrom(ctx).observeAuth(ctx, attempt.identity, attempt.clientID, result)
+		}
+	}()
+	if tracked && attempt.count.Add(1) > 1 {
 		metrics.add("preflight_retries", 1)
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, imageAccountPreflightTimeout)
 	defer cancel()
 	// Use the same account and reserved route for all three calls. Unlike a
 	// manual refresh, each endpoint gets one request within the shared budget.
-	var exhausted *Account
+	var snapshot *Account
 	checks := [...]struct {
-		name     string
+		metric   string
+		step     string
 		optional bool
 		run      func() error
 	}{
-		{"preflight_me_ms", false, func() error {
+		{"preflight_me_ms", "preflight_me", false, func() error {
 			_, err := c.getJSON(probeCtx, "GET", accountMePath, map[string]string{"Accept": "application/json"}, nil)
 			return err
 		}},
-		{"preflight_init_ms", false, func() error {
+		{"preflight_init_ms", "preflight_quota", false, func() error {
 			info, err := c.getQuotaSnapshot(probeCtx)
-			if err == nil && !info.ImageQuotaUnknown && info.Quota == 0 {
-				exhausted = &info
-				cancel()
+			if err == nil && !info.ImageQuotaUnknown {
+				snapshot = &info
+				if info.Quota == 0 {
+					cancel()
+				}
 			}
 			return err
 		}},
-		{"preflight_check_ms", true, func() error {
+		{"preflight_check_ms", "preflight_plan", true, func() error {
 			planCtx, stop := context.WithTimeout(probeCtx, imagePlanCheckTimeout)
 			defer stop()
-			_, err := c.getJSON(planCtx, "GET", accountCheckURL, accountCheckHeaders(), nil)
+			_, err := c.getJSON(planCtx, "GET", c.accountCheckURL(), accountCheckHeaders(), nil)
 			return err
 		}},
 	}
@@ -252,7 +441,17 @@ func (c *UpstreamClient) checkImageAccountReady(ctx context.Context, requiredRea
 		group.Go(func() {
 			start := time.Now()
 			errs[i] = check.run()
-			metrics.add(check.name, time.Since(start).Milliseconds())
+			metrics.add(check.metric, time.Since(start).Milliseconds())
+			var status *upstreamStatusError
+			if errors.As(errs[i], &status) && status.StatusCode == 403 {
+				failure := imageFailureAt(imageBeforeSubmit, check.step, errs[i])
+				if imageAccessStopped(failure) {
+					errs[i] = failure
+					stopImageOnDenial(ctx, failure)
+					cancel()
+					return
+				}
+			}
 			reasons[i] = accountErrorReason(errs[i])
 			switch reasons[i] {
 			case reasonAuth, reasonOAuthClient, reasonIdentity, reasonDeactivated, reasonRate, reasonQuota:
@@ -271,6 +470,11 @@ func (c *UpstreamClient) checkImageAccountReady(ctx context.Context, requiredRea
 		return ctx.Err()
 	}
 	// Prefer explicit decisions over secondary errors from canceled requests.
+	for _, err := range errs {
+		if imageAccessStopped(err) {
+			return err
+		}
+	}
 	for _, reason := range [...]AccountStatusReason{reasonDeactivated, reasonIdentity, reasonOAuthClient, reasonAuth} {
 		for i, got := range reasons {
 			if got == reason {
@@ -279,12 +483,12 @@ func (c *UpstreamClient) checkImageAccountReady(ctx context.Context, requiredRea
 			}
 		}
 	}
-	if exhausted != nil {
-		return &imagePreflightError{reason: reasonQuota, exhausted: exhausted}
+	if snapshot != nil && snapshot.Quota == 0 {
+		return attempt.checkQuota(ctx, snapshot)
 	}
 	for i, reason := range reasons {
 		if reason == reasonRate || reason == reasonQuota {
-			return errs[i]
+			return &imagePreflightError{reason: reason, cause: errs[i]}
 		}
 	}
 	if err := probeCtx.Err(); err != nil {
@@ -306,9 +510,9 @@ func (c *UpstreamClient) checkImageAccountReady(ctx context.Context, requiredRea
 			metrics.add("preflight_timeouts", 1)
 			return &imageTimeoutError{code: "image_account_preflight_timeout", message: "生图账号预检超时，请稍后重试", cause: err}
 		}
-		return err
+		return &imagePreflightError{cause: err}
 	}
-	return nil
+	return attempt.checkQuota(ctx, snapshot)
 }
 
 func optionalPlanCheckUnavailable(err error) bool {
@@ -324,82 +528,64 @@ func shouldRetryImageWithFallback(ctx context.Context, account Account, client *
 }
 
 func canRetryImageProxyPreflight(ctx context.Context, client *UpstreamClient, err error, model, resolution string) bool {
-	return err != nil && ctx.Err() == nil && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) && client != nil && client.proxyRoute.URL != "" &&
-		!isCodexImageRequest(model, resolution) && !client.imageConversationStarted && isProxyConnectionFailure(err)
+	return err != nil && ctx.Err() == nil && imageRetriesEnabled(ctx) && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) && client != nil && client.proxyRoute.URL != "" &&
+		!isCodexImageRequest(model, resolution) && !client.imageConversationStarted && !imageSetupRetryStopped(err) && !imageAccessStopped(err) && isProxyConnectionFailure(err)
 }
 
 func (s *Server) generateImagesWithPool(ctx context.Context, prompt, model, size, resolution string, refs [][]byte, n int) ([]upstreamImageResult, error) {
+	ctx = s.withImageRetryPolicy(ctx)
 	if n <= 1 {
 		return s.generateImageWithPool(ctx, prompt, model, size, resolution, refs)
 	}
-	limit := s.imageConcurrency()
-	if limit > n {
-		limit = n
+	items, err := collectImageTaskGenerations(ctx, n, s.imageBatchConcurrency(), func(ctx context.Context) ([]upstreamImageResult, error) {
+		return s.generateImageWithPool(ctx, prompt, model, size, resolution, refs)
+	})
+	if len(items) > 0 {
+		return items, nil
 	}
-	sem := make(chan struct{}, limit)
-	results := make([][]upstreamImageResult, n)
-	errs := make([]error, n)
-	var wg sync.WaitGroup
-	for i := 0; i < n; i++ {
-		i := i
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			select {
-			case <-ctx.Done():
-				errs[i] = imageDeadline(ctx.Err(), "image_slot_timeout", "等待批量生图任务执行")
-				return
-			case sem <- struct{}{}:
-			}
-			defer func() { <-sem }()
-			items, err := s.generateImageWithPool(ctx, prompt, model, size, resolution, refs)
-			if err != nil {
-				errs[i] = err
-				return
-			}
-			results[i] = items
-		}()
-	}
-	wg.Wait()
-	out := []upstreamImageResult{}
-	var lastErr error
-	for i := 0; i < n; i++ {
-		if len(results[i]) > 0 {
-			out = append(out, results[i][0])
-		}
-		if errs[i] != nil {
-			lastErr = errs[i]
-		}
-	}
-	if len(out) > 0 {
-		return out, nil
-	}
-	if lastErr != nil {
-		return nil, lastErr
-	}
-	return nil, errors.New("upstream returned no image")
+	return nil, err
 }
 
 func shouldRetryImageAccount(err error) bool {
-	if err == nil || errors.Is(err, errImageStoragePUT) || errors.Is(err, context.Canceled) {
+	if err == nil || imageMayHaveStarted(err) || imageSetupRetryStopped(err) || imageAccessStopped(err) || errors.Is(err, errImageStoragePUT) || errors.Is(err, context.Canceled) {
 		return false
+	}
+	var phase *imagePhaseError
+	beforeSubmit := errors.As(err, &phase) && phase.phase == imageBeforeSubmit
+	if errors.Is(err, errImageToolNotInvoked) {
+		var stopped *imagePoolError
+		return phase != nil && phase.phase == imageNotInvoked && !errors.As(err, &stopped)
 	}
 	var timeout *imageTimeoutError
 	if errors.As(err, &timeout) {
-		return timeout.code == "image_account_preflight_timeout"
+		return timeout.code == "image_account_preflight_timeout" ||
+			beforeSubmit && (timeout.code == "image_init_timeout" || timeout.code == "image_prepare_timeout")
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
 	var preflight *imagePreflightError
-	if errors.As(err, &preflight) || isImageDeliveryFailure(err) {
+	if errors.As(err, &preflight) {
+		if preflight.localDecision {
+			return preflight.reason != "" || errors.Is(preflight.cause, errImportChanged)
+		}
+		return preflight.reason != "" || shouldRetryImageAccount(preflight.cause)
+	}
+	if isImageUploadLimited(err) {
 		return true
 	}
-	if isImageTextReplyFailure(err) || isImagePrepareRejection(err) {
+	if isImageTextReplyFailure(err) || isImagePrepareRejection(err) || isUpstreamBlockErrorText(err) || isTurnstileRequirementErrorText(err) {
 		return false
 	}
-	if errors.Is(err, errNoImageGenerated) {
-		return true
+	if errors.Is(err, errNoImageGenerated) || strings.Contains(strings.ToLower(err.Error()), "image generation sse timed out") {
+		return false
 	}
-	return isRateLimitErrorText(err) || isInvalidTokenErrorText(err) || isUpstreamBlockErrorText(err) || isTurnstileRequirementErrorText(err) || isRetryableBootstrapError(err) || isTemporaryUpstreamErrorText(err)
+	if beforeSubmit {
+		var network net.Error
+		var status *upstreamStatusError
+		if !errors.As(err, &status) && (errors.As(err, &network) && network.Timeout() || imageTLSFailure(strings.ToLower(err.Error()))) {
+			return true
+		}
+	}
+	return isRateLimitErrorText(err) || isInvalidTokenErrorText(err) || isRetryableBootstrapError(err) || isTemporaryUpstreamErrorText(err)
 }

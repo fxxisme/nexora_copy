@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -38,7 +39,7 @@ func webReferenceFixture(t *testing.T) []byte {
 func referenceJPEGWithExif(t *testing.T) []byte {
 	t.Helper()
 	var jpg bytes.Buffer
-	if err := jpeg.Encode(&jpg, image.NewRGBA(image.Rect(0, 0, 2, 1)), nil); err != nil {
+	if err := jpeg.Encode(&jpg, image.NewRGBA(image.Rect(0, 0, 2049, 1)), nil); err != nil {
 		t.Fatal(err)
 	}
 	// EXIF orientation=6. The original bytes must be retained for display.
@@ -54,8 +55,49 @@ func referencePNGChunk(data []byte, name, payload string) []byte {
 	return bytes.Join([][]byte{data[:33], chunk, data[33:]}, nil)
 }
 
+// Keep conversion fixtures cheap while crossing the edge threshold. A comment
+// ensures that even a one-row fixture benefits from conversion.
+func webReferenceLongPNG(t *testing.T, fill color.NRGBA) []byte {
+	t.Helper()
+	return referencePNGChunk(markupTestPNG(t, 2049, 1, fill), "tEXt", "Comment\x00"+strings.Repeat("x", 512))
+}
+
+func TestWebReferenceCompressionThresholds(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		width, height, n int
+		convert          bool
+	}{
+		{"small", 512, 256, 0, false},
+		{"between two and three MiB", 1536, 1, 2560 << 10, false},
+		{"both equal", 2048, 1, 3 << 20, false},
+		{"bytes over", 512, 256, 3<<20 + 1, true},
+		{"width over", 2049, 1, 0, true},
+		{"height over", 1, 2049, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := markupTestPNG(t, tc.width, tc.height, color.NRGBA{A: 255})
+			padding := 512
+			if tc.n > 0 {
+				padding = tc.n - len(src) - 12 - len("Comment\x00")
+			}
+			src = referencePNGChunk(src, "tEXt", "Comment\x00"+strings.Repeat("x", padding))
+			ctx := timedImageRequest(httptest.NewRequest("POST", "/", nil)).Context()
+			got := prepareWebImageReference(ctx, src)
+			m := imageTimingFrom(ctx).values
+			if tc.convert {
+				if http.DetectContentType(got) != "image/webp" || len(got) >= len(src) || m["webp_encodes"] != 1 {
+					t.Fatalf("expected smaller WebP: %d -> %d bytes, %v", len(src), len(got), m)
+				}
+			} else if !bytes.Equal(got, src) || m["webp_within_limits"] != 1 || len(m) != 1 {
+				t.Fatalf("expected unmodified original without conversion work, got %v", m)
+			}
+		})
+	}
+}
+
 func TestWebReferenceConversionFallbacks(t *testing.T) {
-	source := markupTestPNG(t, 1, 1, color.NRGBA{A: 255})
+	source := webReferenceLongPNG(t, color.NRGBA{A: 255})
 	for _, tc := range []struct {
 		name  string
 		input []byte
@@ -81,13 +123,13 @@ func TestWebReferenceConversionFallbacks(t *testing.T) {
 }
 
 func TestWebReferenceTextIsNotMetadata(t *testing.T) {
-	source := markupTestPNG(t, 1, 1, color.NRGBA{A: 255})
+	source := webReferenceLongPNG(t, color.NRGBA{A: 255})
 	pngWithText := referencePNGChunk(source, "tEXt", "Comment\x00acTL iCCP eXIf")
 	if got := prepareWebImageReference(t.Context(), pngWithText); http.DetectContentType(got) != "image/webp" {
 		t.Errorf("plain PNG text falsely detected as animation or metadata")
 	}
 	var jpg bytes.Buffer
-	if err := jpeg.Encode(&jpg, image.NewRGBA(image.Rect(0, 0, 4, 4)), nil); err != nil {
+	if err := jpeg.Encode(&jpg, image.NewRGBA(image.Rect(0, 0, 2049, 4)), nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
@@ -107,9 +149,9 @@ func TestWebReferenceTextIsNotMetadata(t *testing.T) {
 
 func TestWebReferenceKeepsSmallerOriginal(t *testing.T) {
 	// This two-color pattern compresses better as a paletted PNG than as lossy WebP.
-	img := image.NewPaletted(image.Rect(0, 0, 64, 64), color.Palette{color.Black, color.White})
+	img := image.NewPaletted(image.Rect(0, 0, 2049, 64), color.Palette{color.Black, color.White})
 	for y := range 64 {
-		for x := range 64 {
+		for x := range img.Bounds().Dx() {
 			img.SetColorIndex(x, y, uint8((x+y)%2))
 		}
 	}
@@ -124,7 +166,7 @@ func TestWebReferenceKeepsSmallerOriginal(t *testing.T) {
 
 func TestWebReferenceRealEncoder(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
-	img := image.NewNRGBA(image.Rect(0, 0, 1024, 768))
+	img := image.NewNRGBA(image.Rect(0, 0, 2049, 384))
 	for y := 0; y < img.Bounds().Dy(); y++ {
 		for x := 0; x < img.Bounds().Dx(); x++ {
 			img.SetNRGBA(x, y, color.NRGBA{R: uint8(x / 4), G: uint8(y / 3), B: uint8(x*y/1024 + x/8), A: 255})
@@ -166,7 +208,8 @@ func checkReferenceUpload(t *testing.T, compress bool) {
 			"enabled": false, "compress_reference_before_upload": false, "compress_generated_before_upload": true,
 		}
 	}
-	source := markupTestPNG(t, 1, 1, color.NRGBA{A: 255})
+	s.initImageSync()
+	source := webReferenceLongPNG(t, color.NRGBA{A: 255})
 	webp := prepareWebImageReference(t.Context(), source)
 	if http.DetectContentType(webp) != "image/webp" || len(webp) >= len(source) {
 		t.Fatalf("expected a smaller WebP, got %s (%d bytes)", http.DetectContentType(webp), len(webp))
@@ -177,8 +220,8 @@ func checkReferenceUpload(t *testing.T, compress bool) {
 		width      int
 		data       []byte
 	}{
-		{"image_1.webp", "image/webp", 1, webp},
-		{"image_2.jpg", "image/jpeg", 2, jpg},
+		{"image_1.webp", "image/webp", 2049, webp},
+		{"image_2.jpg", "image/jpeg", 2049, jpg},
 	}
 	if !compress {
 		want[0].name, want[0].mime, want[0].data = "image_1.png", "image/png", source
@@ -192,12 +235,16 @@ func checkReferenceUpload(t *testing.T, compress bool) {
 		w.WriteHeader(http.StatusCreated)
 	}))
 	defer storage.Close()
+	var checks atomic.Int32
 	var completed atomic.Int32
 	var polls int
 	secondUploaded := make(chan struct{})
 	var sent bool
 	client := &UpstreamClient{token: "test-token", userAgent: "test-browser", client: upstreamDoerFunc(func(req *fhttp.Request) (*fhttp.Response, error) {
 		switch req.URL.Path {
+		case accountMePath, accountCheckPath, "/backend-api/conversation/init":
+			checks.Add(1)
+			return upstreamTestResponse(200, `{}`), nil
 		case "/":
 			return upstreamTestResponse(200, "<html></html>"), nil
 		case "/backend-api/sentinel/chat-requirements/prepare":
@@ -287,8 +334,8 @@ func checkReferenceUpload(t *testing.T, compress bool) {
 	opts := s.imageGenerationOptions()
 	opts.Timeout, opts.PollInterval = time.Second, time.Millisecond
 	results, err := client.GenerateImage(t.Context(), "edit", "gpt-image-2", "", "", [][]byte{source, jpg}, opts)
-	if !sent || polls != 2 || err != nil || len(results) != 1 || string(results[0].Bytes) != "generated" {
-		t.Fatalf("sent=%t polls=%d results=%d err=%v", sent, polls, len(results), err)
+	if checks.Load() != 3 || !sent || polls != 2 || err != nil || len(results) != 1 || string(results[0].Bytes) != "generated" {
+		t.Fatalf("checks=%d sent=%t polls=%d results=%d err=%v", checks.Load(), sent, polls, len(results), err)
 	}
 }
 
@@ -343,7 +390,7 @@ func TestWebReferenceSedimentDoesNotAlsoMatchBareID(t *testing.T) {
 }
 
 func TestWebReferenceStopsOnCancellation(t *testing.T) {
-	source := markupTestPNG(t, 1, 1, color.NRGBA{A: 255})
+	source := webReferenceLongPNG(t, color.NRGBA{A: 255})
 	for range cap(webReferenceSlots) {
 		webReferenceSlots <- struct{}{}
 		defer func() { <-webReferenceSlots }()
@@ -357,8 +404,79 @@ func TestWebReferenceStopsOnCancellation(t *testing.T) {
 	}
 }
 
+func TestWebReferenceRequestReusesAcrossAttemptsAndOutputs(t *testing.T) {
+	first := webReferenceLongPNG(t, color.NRGBA{R: 200, A: 255})
+	second := webReferenceLongPNG(t, color.NRGBA{G: 200, A: 255})
+	s := imageRetryTestServer(t, 4, 2, 2)
+	for range 2 {
+		ctx, finish := withImageRequestState(timedImageRequest(httptest.NewRequest("POST", "/", nil)).Context())
+		var original [2][]byte
+		for range 2 {
+			calls := 0
+			_, err := s.withImageAccount(ctx, "gpt-image-2", "", func(attempt context.Context, _ *Account) ([]upstreamImageResult, error, bool) {
+				calls++
+				for i, src := range [][]byte{first, second} {
+					got := prepareWebImageReference(attempt, bytes.Clone(src))
+					if original[i] == nil {
+						original[i] = got
+					}
+					if http.DetectContentType(got) != "image/webp" || !bytes.Equal(got, original[i]) {
+						t.Fatal("reference changed on retry")
+					}
+				}
+				if calls < 3 {
+					return nil, &imagePreflightError{reason: reasonQuota}, true
+				}
+				return []upstreamImageResult{{Bytes: []byte("ok")}}, nil, false
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		finish()
+		if m := imageTimingFrom(ctx).values; m["webp_encodes"] != 2 || m["webp_reused"] != 10 {
+			t.Fatalf("wanted one encode per input per request: %v", m)
+		}
+	}
+}
+
+func TestWebReferenceSurvivesRejectedAttemptButStopsWithRequest(t *testing.T) {
+	src := webReferenceLongPNG(t, color.NRGBA{A: 255})
+	for _, stopRequest := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			old := webReferenceSlots
+			webReferenceSlots = make(chan struct{}, 1)
+			defer func() { webReferenceSlots = old }()
+			webReferenceSlots <- struct{}{}
+			ctx, finish := withImageRequestState(timedImageRequest(httptest.NewRequest("POST", "/", nil)).Context())
+			attempt, reject := context.WithCancel(ctx)
+			done := make(chan []byte, 1)
+			go func() { done <- prepareWebImageReference(attempt, src) }()
+			synctest.Wait()
+			reject()
+			if !bytes.Equal(<-done, src) {
+				t.Fatal("canceled attempt should discard pending conversion")
+			}
+			if stopRequest {
+				finish()
+				if _, ok := webReferenceFlights.Load(sha256.Sum256(src)); ok {
+					t.Fatal("encoder still alive after request")
+				}
+				return
+			}
+			<-webReferenceSlots
+			got := prepareWebImageReference(ctx, src)
+			finish()
+			m := imageTimingFrom(ctx).values
+			if http.DetectContentType(got) != "image/webp" || m["webp_encodes"] != 1 || m["webp_reused"] != 1 {
+				t.Fatalf("failed to join existing conversion: %v", m)
+			}
+		})
+	}
+}
+
 func TestWebReferenceConcurrentConversions(t *testing.T) {
-	source := markupTestPNG(t, 1, 1, color.NRGBA{A: 255})
+	source := webReferenceLongPNG(t, color.NRGBA{A: 255})
 	for _, scenario := range []string{"shared", "first canceled", "waiter canceled"} {
 		t.Run(scenario, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -377,7 +495,6 @@ func TestWebReferenceConcurrentConversions(t *testing.T) {
 					cancel[i] = stop
 					defer stop()
 					go func() {
-						defer imageStage(ctx, "webp_ms")()
 						out[i] = prepareWebImageReference(ctx, bytes.Clone(source))
 					}()
 					synctest.Wait()

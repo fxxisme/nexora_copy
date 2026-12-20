@@ -7,10 +7,7 @@ import (
 	"strings"
 )
 
-const (
-	webImageInstruction      = "Use the image generation tool to create exactly one image following the complete request below. Return the finished image directly."
-	webImageRetryInstruction = "Call the image generation tool now using the full request below. Deliver exactly one finished image. Do not print a description or tool arguments."
-)
+const webImageInstruction = "Use the image generation tool to create exactly one image following the complete request below. Return the finished image directly."
 
 // Evidence is sticky. A final tool_invoked=false must not erase an earlier
 // image task, a refusal, or an incomplete stream.
@@ -29,6 +26,13 @@ func (e *webImageEvidence) observe(raw map[string]any, state *upstreamConversati
 	}
 	for _, value := range []any{raw, raw["v"]} {
 		event, _ := value.(map[string]any)
+		if event["blocked"] == true || event["is_blocked"] == true || imageRefusalPresent(event["refusal"]) {
+			e.blocked = true
+		}
+		if event["type"] == "server_ste_metadata" {
+			meta, _ := event["metadata"].(map[string]any)
+			e.observeMetadata(meta)
+		}
 		if msg, ok := event["message"].(map[string]any); ok {
 			e.observeMessage(msg)
 		}
@@ -49,19 +53,44 @@ func (e *webImageEvidence) observe(raw map[string]any, state *upstreamConversati
 func (e *webImageEvidence) observePatch(op map[string]any) {
 	value, _ := op["v"].(string)
 	switch op["p"] {
+	case "/message/metadata":
+		meta, _ := op["v"].(map[string]any)
+		e.observeMetadata(meta)
+	case "/message/metadata/is_error":
+		e.uncertain = e.uncertain || op["v"] == true
 	case "/message/metadata/async_task_type", "/message/recipient":
-		e.toolSeen = e.toolSeen || strings.HasPrefix(value, "image_gen")
+		e.toolSeen = e.toolSeen || imageToolRecipient(value)
+	case "/message/metadata/image_gen_async", "/message/metadata/image_gen_delayed", "/message/metadata/tool_invoked":
+		e.toolSeen = e.toolSeen || op["v"] == true
+	case "/message/metadata/image_gen_estimated_duration_ms":
+		e.toolSeen = e.toolSeen || op["v"] != nil
 	case "/message/metadata/async_task_id":
 		e.toolSeen = e.toolSeen || value != ""
 	case "/message/metadata/blocked", "/message/metadata/is_blocked":
 		e.blocked = e.blocked || op["v"] == true
-	case "/message/refusal":
+	case "/message/refusal", "/message/metadata/refusal":
 		e.blocked = e.blocked || imageRefusalPresent(op["v"])
 	}
 }
 
+func imageTaskMetadata(meta map[string]any) bool {
+	return meta["async_task_type"] == "image_gen" || meta["async_task_id"] != nil ||
+		meta["image_gen_async"] == true || meta["image_gen_delayed"] == true ||
+		meta["image_gen_estimated_duration_ms"] != nil || meta["tool_invoked"] == true
+}
+
+func imageToolRecipient(recipient string) bool {
+	return strings.HasPrefix(recipient, "image_gen") || recipient == "dalle" || strings.HasPrefix(recipient, "dalle.") || recipient == "t2uay3k.sj1i4kz"
+}
+
 func imageRefusalPresent(value any) bool {
 	return value != nil && value != false && value != ""
+}
+
+func (e *webImageEvidence) observeMetadata(meta map[string]any) {
+	e.toolSeen = e.toolSeen || imageTaskMetadata(meta)
+	e.uncertain = e.uncertain || meta["is_error"] == true
+	e.blocked = e.blocked || imageRefusalPresent(meta["refusal"]) || meta["blocked"] == true || meta["is_blocked"] == true
 }
 
 func (e *webImageEvidence) observeMessage(msg map[string]any) {
@@ -70,11 +99,11 @@ func (e *webImageEvidence) observeMessage(msg map[string]any) {
 	}
 	author, _ := msg["author"].(map[string]any)
 	meta, _ := msg["metadata"].(map[string]any)
-	if author["role"] == "tool" || meta["async_task_type"] == "image_gen" || meta["async_task_id"] != nil ||
-		strings.HasPrefix(strAny(msg["recipient"], ""), "image_gen") {
+	e.observeMetadata(meta)
+	if author["role"] == "tool" || imageToolRecipient(strAny(msg["recipient"], "")) {
 		e.toolSeen = true
 	}
-	if imageRefusalPresent(msg["refusal"]) || msg["blocked"] == true || msg["is_blocked"] == true || meta["blocked"] == true || meta["is_blocked"] == true {
+	if imageRefusalPresent(msg["refusal"]) || msg["blocked"] == true || msg["is_blocked"] == true {
 		e.blocked = true
 	}
 }
@@ -92,21 +121,21 @@ func noImageToolResult(ctx context.Context, message string) error {
 		return imageTextReplyFailure(message)
 	}
 	imageTimingFrom(ctx).add("no_tool_turns", 1)
-	if emptyOrImageParameters(message) {
-		return errImageToolNotInvoked
+	if strings.TrimSpace(message) == "" {
+		return imagePhaseFailure(imageNotInvoked, errImageToolNotInvoked)
+	}
+	if imageParametersOnly(message) {
+		return imagePhaseFailure(imageNotInvoked, errImageParametersOnly)
 	}
 	return imageTextReplyFailure(message)
 }
 
 var imageToolSize = regexp.MustCompile(`^[1-9][0-9]{0,4}x[1-9][0-9]{0,4}$`)
 
-// Accept only empty turns or standalone tool arguments. Never treat prose
+// Accept only standalone tool arguments. Never treat prose
 // containing an example, a refusal or an error as a request to try again.
-func emptyOrImageParameters(message string) bool {
+func imageParametersOnly(message string) bool {
 	text := strings.TrimSpace(message)
-	if text == "" {
-		return true
-	}
 	if first, rest, ok := strings.Cut(text, "\n"); ok && (first == "```json" || first == "```") && strings.HasSuffix(rest, "```") {
 		text = strings.TrimSpace(strings.TrimSuffix(rest, "```"))
 	}

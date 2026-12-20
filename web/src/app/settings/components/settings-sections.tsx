@@ -386,7 +386,7 @@ export function NetworkSection() {
 
 /* ───────────────────────── 图片 ───────────────────────── */
 
-function UploadCompressionSwitch({ id, label, help, checked, disabled, onChange }: {
+function ImageSettingSwitch({ id, label, help, checked, disabled, onChange }: {
   id: string;
   label: string;
   help: string;
@@ -422,10 +422,11 @@ export function ImageSection() {
   const config = useSettingsStore((s) => s.config);
   const saveConfig = useSettingsStore((s) => s.saveConfig);
   const setBaseUrl = useSettingsStore((s) => s.setBaseUrl);
-  const setImageRetentionDays = useSettingsStore((s) => s.setImageRetentionDays);
-  const setCleanupProtectGallery = useSettingsStore((s) => s.setCleanupProtectGallery);
-  const setCleanupProtectUserImages = useSettingsStore((s) => s.setCleanupProtectUserImages);
+  const setImageCandidateLimit = useSettingsStore((s) => s.setImageCandidateLimit);
+  const setRemoteImagePreflight = useSettingsStore((s) => s.setRemoteImagePreflight);
+  const setImageSuccessCooldown = useSettingsStore((s) => s.setImageSuccessCooldown);
   const setImageAccountRetries = useSettingsStore((s) => s.setImageAccountRetries);
+  const setImageScheduling = useSettingsStore((s) => s.setImageScheduling);
   const setImagePollTimeoutSecs = useSettingsStore((s) => s.setImagePollTimeoutSecs);
   const setImageUploadTimeoutSecs = useSettingsStore((s) => s.setImageUploadTimeoutSecs);
   const setImagePollIntervalSecs = useSettingsStore((s) => s.setImagePollIntervalSecs);
@@ -493,13 +494,23 @@ export function ImageSection() {
             </Button>
           </div>
         </div>
-        <UploadCompressionSwitch
+        <ImageSettingSwitch
           id="compress-reference-before-upload"
           label="参考图上传前压缩"
-          help="上传到 ChatGPT Web 前，尝试将 JPEG、PNG 转为更小的 WebP。仅本机模式下也生效。"
+          help="仅当长边超过 2048 px 或文件超过 3 MiB 时，才尝试将静态 JPEG、PNG 转为更小的 WebP。保留原分辨率，仅本机模式也生效。"
           checked={config?.image_storage?.compress_reference_before_upload ?? true}
           disabled={!config?.image_storage}
           onChange={(checked) => setImageStorageField("compress_reference_before_upload", checked)}
+        />
+        <ImageSettingSwitch
+          id="compress-generated-before-upload"
+          label="成图保存前压缩"
+          help={localOnly
+            ? "先保存原图并返回，后台压缩 PNG 后替换本机文件。压缩失败或文件未变小时保留原图。"
+            : "PNG 先压缩再上传，未得到更小的有效图片时不上传原图。仅远端模式等上传成功后返回，双存模式保留本机原图并在后台同步。"}
+          checked={config?.image_storage?.compress_generated_before_upload ?? true}
+          disabled={!config?.image_storage}
+          onChange={(checked) => setImageStorageField("compress_generated_before_upload", checked)}
         />
         <div className="grid gap-4 md:grid-cols-2">
           <div className="space-y-2">
@@ -547,7 +558,23 @@ export function ImageSection() {
         </div>
       </div>
 
+      <ImageSettingSwitch id="image-remote-preflight" label="生图前远程预检"
+        help="默认开启。生图前检查账号身份、额度和套餐。关闭后仅按本地记录选号，后台刷新仍会执行。"
+        checked={config?.image_account_remote_preflight ?? true} disabled={!config}
+        onChange={setRemoteImagePreflight} />
+      <ImageSettingSwitch id="image-account-retries" label="生图失败自动重试"
+        help="关闭后，每张图只选一次账号。预检失败不换号，连接失败不切换出口，参考图解析、初始化、上传和会话准备也不重试。无论是否开启，遇到访问拒绝都会停止本次请求中尚未提交的图片。已提交的图片仍会获取结果。"
+        checked={Number(config?.image_account_retries ?? 2) > 0} disabled={!config}
+        onChange={(enabled) => setImageAccountRetries(enabled ? "2" : "0")} />
       <div className="grid gap-4 md:grid-cols-2">
+        <div className="space-y-2">
+          <label className={LABEL_CLASS} htmlFor="image-success-cooldown">生图成功冷却（秒）</label>
+          <Input id="image-success-cooldown" type="number" min={0} max={86400} step={1}
+            value={config?.image_success_cooldown_secs ?? ""}
+            onChange={(e) => setImageSuccessCooldown(e.target.value)}
+            placeholder="0" className={INPUT_CLASS} />
+          <p className={HELP_CLASS}>成功后暂停分配新任务，同一上游身份共享。默认 0 秒，最长 86400 秒。</p>
+        </div>
         <div className="space-y-2">
           <label className={LABEL_CLASS} htmlFor="reference-upload-timeout">参考图上传超时（秒）</label>
           <Input id="reference-upload-timeout" type="number" min={1} max={3600}
@@ -557,12 +584,29 @@ export function ImageSection() {
           <p className={HELP_CLASS}>每张参考图的上传单独计时，包含重试等待。默认 300 秒。</p>
         </div>
         <div className="space-y-2">
-          <label className={LABEL_CLASS} htmlFor="image-account-retries">失败换号重试次数</label>
-          <Input id="image-account-retries" type="number" min={0} step={1}
-            value={config?.image_account_retries ?? ""}
-            onChange={(e) => setImageAccountRetries(e.target.value)}
-            placeholder="2" className={INPUT_CLASS} />
-          <p className={HELP_CLASS}>仅在可重试的错误发生时更换账号。默认重试 2 次，填 0 关闭。</p>
+          <label className={LABEL_CLASS} htmlFor="image-candidate-limit">单次选号检查上限</label>
+          <Input id="image-candidate-limit" type="number" min={1} max={100} step={1}
+            disabled={config?.image_account_remote_preflight === false || Number(config?.image_account_retries ?? 2) <= 0}
+            value={config?.image_candidate_limit ?? ""}
+            onChange={(e) => setImageCandidateLimit(e.target.value)}
+            placeholder="20" className={INPUT_CLASS} />
+          <p className={HELP_CLASS}>开启远程预检和自动重试后生效。每轮默认检查 20 个身份（含首个），可设 1 至 100。连续 3 个身份返回相同客户端认证错误时提前停止。</p>
+        </div>
+        <div className="space-y-2">
+          <label className={LABEL_CLASS} htmlFor="image-result-timeout">单张生图总超时（秒）</label>
+          <Input id="image-result-timeout" type="number" min={1} max={86400} step={1}
+            value={config?.image_result_timeout_secs ?? ""}
+            onChange={(e) => setImageScheduling("image_result_timeout_secs", e.target.value)}
+            placeholder="300" className={INPUT_CLASS} />
+          <p className={HELP_CLASS}>默认 300 秒。从申请账号到下载成图共用这段时间，包含排队、预检、上传、重试、SSE 和轮询。</p>
+        </div>
+        <div className="space-y-2">
+          <label className={LABEL_CLASS} htmlFor="image-queue-timeout">生图排队超时（秒）</label>
+          <Input id="image-queue-timeout" type="number" min={0} max={86400} step={1}
+            value={config?.image_queue_timeout_secs ?? ""}
+            onChange={(e) => setImageScheduling("image_queue_timeout_secs", e.target.value)}
+            placeholder="0" className={INPUT_CLASS} />
+          <p className={HELP_CLASS}>累计等待账号和代理出口的时间。默认 0，仅受总超时限制；设置后以先到的时限为准。</p>
         </div>
         <div className="space-y-2">
           <label className={LABEL_CLASS}>图片结果轮询超时（秒）</label>
@@ -572,7 +616,7 @@ export function ImageSection() {
             placeholder="300"
             className={INPUT_CLASS}
           />
-          <p className={HELP_CLASS}>SSE 结束后，解析图片地址和查询会话共用这段时间，默认 300 秒。SSE 请求单独限时 300 秒。</p>
+          <p className={HELP_CLASS}>SSE 结束后，解析图片地址和查询原会话最多等待 300 秒（默认），且不超过生图剩余时间。</p>
         </div>
         <div className="space-y-2">
           <label className={LABEL_CLASS}>图片轮询间隔（秒）</label>
@@ -602,47 +646,16 @@ export function ImageSection() {
             placeholder="3"
             className={INPUT_CLASS}
           />
-          <p className={HELP_CLASS}>限制每个账号同时处理的图片请求数量，多图请求会按此上限并行。</p>
+          <p className={HELP_CLASS}>同一上游身份共享并发上限。已知额度时，并发不超过剩余额度。</p>
         </div>
-      </div>
-
-      <div className="space-y-3 rounded-xl border border-stone-200 bg-stone-50/60 p-4">
         <div className="space-y-2">
-          <label className={LABEL_CLASS}>本地保留天数</label>
-          <Input
-            value={String(config?.image_retention_days || "")}
-            onChange={(e) => setImageRetentionDays(e.target.value)}
-            placeholder="30"
-            className={INPUT_CLASS + " md:max-w-xs"}
-          />
-          <p className={HELP_CLASS}>
-            自动删除多少天前的本地图片。下面两项保护开关默认开启，避免清理把"还在用的图"也删掉造成画廊裂图或用户作品凭空消失。
-          </p>
+          <label className={LABEL_CLASS} htmlFor="image-batch-concurrency">单次多图并发</label>
+          <Input id="image-batch-concurrency" type="number" min={1} max={4} step={1}
+            value={config?.image_batch_concurrency ?? ""}
+            onChange={(e) => setImageScheduling("image_batch_concurrency", e.target.value)}
+            placeholder="3" className={INPUT_CLASS} />
+          <p className={HELP_CLASS}>一次请求生成多张图时，最多同时处理的张数。默认 3，填 1 串行，最多 4。每个账号仍受单独的并发上限约束。</p>
         </div>
-        <label className={`flex items-start gap-3 ${TILE_CLASS} text-sm text-stone-700`}>
-          <Checkbox
-            checked={Boolean(config?.cleanup_protect_gallery ?? true)}
-            onCheckedChange={(c) => setCleanupProtectGallery(Boolean(c))}
-          />
-          <div className="space-y-1">
-            <div className="font-medium">保护画廊已发布的图片</div>
-            <div className="text-xs leading-5 text-stone-500">
-              发布到画廊视为用户主动表示"这张图有保留价值"。关闭后画廊瓦片可能因 PNG 被删变成裂图。
-            </div>
-          </div>
-        </label>
-        <label className={`flex items-start gap-3 ${TILE_CLASS} text-sm text-stone-700`}>
-          <Checkbox
-            checked={Boolean(config?.cleanup_protect_user_images ?? true)}
-            onCheckedChange={(c) => setCleanupProtectUserImages(Boolean(c))}
-          />
-          <div className="space-y-1">
-            <div className="font-medium">保护用户「我的作品」</div>
-            <div className="text-xs leading-5 text-stone-500">
-              保留所有有归属密钥的图。匿名 / admin 自己生成的无归属图仍按 mtime 清理。关闭后所有过期图按一刀切删除。
-            </div>
-          </div>
-        </label>
       </div>
     </div>
   );
@@ -757,7 +770,7 @@ export function LogSection() {
       <Input id="log-retention-days" type="number" min={0} max={36500} step={1}
         className={INPUT_CLASS + " md:max-w-xs"} value={config?.log_retention_days ?? 0}
         onChange={(e) => setLogRetentionDays(e.target.value)} />
-      <p className={HELP_CLASS}>0 表示永久保留。填写正整数后，系统每小时清理一次，仅保留最近指定自然日的日志（含今天）。</p>
+      <p className={HELP_CLASS}>日志、已结束的图片任务和本地图片（含公共画廊和「我的作品」）共用此期限。0 表示永久保留。填写正整数后，启动时和每小时清理一次，保留最近指定天数（含今天）。待同步图片和远端副本不会被自动删除。</p>
       <label className={LABEL_CLASS}>控制台日志级别</label>
       <p className={HELP_CLASS}>不选择时使用默认 info / warning / error。</p>
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">

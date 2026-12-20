@@ -13,10 +13,15 @@ import (
 	"github.com/kolesa-team/go-webp/v2/encoder"
 )
 
+const (
+	webReferenceMaxOriginalEdge  = 2048
+	webReferenceMaxOriginalBytes = 3 << 20
+)
+
 var webReferenceSlots = make(chan struct{}, 2)
 
-// Only immutable encoded bytes are shared, and only while the work is in
-// progress. No upload IDs, accounts, URLs or completed entries are cached.
+// Across different requests only work in progress is shared. Completed
+// results are retained only by the originating request's reference map.
 var webReferenceFlights sync.Map // [sha256.Size]byte -> *webReferenceFlight
 
 type webReferenceFlight struct {
@@ -99,10 +104,14 @@ func prepareWebImageReference(ctx context.Context, data []byte) []byte {
 	if ctx.Err() != nil || len(data) > maxImageReferenceBytes {
 		return data
 	}
-	encodeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	cfg, format, err := image.DecodeConfig(webReferenceReader{encodeCtx, bytes.NewReader(data)})
+	cfg, format, err := image.DecodeConfig(webReferenceReader{ctx, bytes.NewReader(data)})
 	if err != nil || (format != "png" && format != "jpeg") {
+		return data
+	}
+	// These are conversion triggers, not resize targets. Small references
+	// bypass hashing, pixel decoding and the shared encoder queue entirely.
+	if max(cfg.Width, cfg.Height) <= webReferenceMaxOriginalEdge && len(data) <= webReferenceMaxOriginalBytes {
+		imageTimingFrom(ctx).add("webp_within_limits", 1)
 		return data
 	}
 	// The static encoder does not carry over animation, EXIF orientation or
@@ -117,7 +126,46 @@ func prepareWebImageReference(ctx context.Context, data []byte) []byte {
 		return data
 	}
 
+	defer imageStage(ctx, "webp_ms")()
+	encodeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	key := sha256.Sum256(data)
+	state := imageRequestFrom(ctx)
+	if state == nil {
+		return sharedWebImageReference(encodeCtx, data, cfg, format, key)
+	}
+	entry, loaded := state.references.LoadOrStore(key, &webReferenceFlight{done: make(chan struct{})})
+	flight := entry.(*webReferenceFlight)
+	if !loaded {
+		state.encoders.Go(func() {
+			defer close(flight.done)
+			// A preflight rejection only stops its waiter, not other outputs
+			// or the next attempt. The owning request cancels and joins us.
+			owner, stop := context.WithTimeout(state.encodingCtx, 10*time.Second)
+			defer stop()
+			result := sharedWebImageReference(owner, data, cfg, format, key)
+			if len(result) < len(data) {
+				flight.encoded = result
+			}
+			// A nil result records "use the original" without pinning it.
+		})
+	} else {
+		defer imageBreakdown(ctx, "webp_shared_wait_ms")()
+	}
+	select {
+	case <-flight.done:
+		if flight.encoded != nil && ctx.Err() == nil {
+			if loaded {
+				imageTimingFrom(ctx).add("webp_reused", 1)
+			}
+			return flight.encoded
+		}
+	case <-ctx.Done():
+	}
+	return data
+}
+
+func sharedWebImageReference(encodeCtx context.Context, data []byte, cfg image.Config, format string, key [sha256.Size]byte) []byte {
 	for encodeCtx.Err() == nil {
 		flight := &webReferenceFlight{done: make(chan struct{})}
 		actual, loaded := webReferenceFlights.LoadOrStore(key, flight)
@@ -134,7 +182,7 @@ func prepareWebImageReference(ctx context.Context, data []byte) []byte {
 			return result
 		}
 		other := actual.(*webReferenceFlight)
-		end := imageBreakdown(ctx, "webp_shared_wait_ms")
+		end := imageBreakdown(encodeCtx, "webp_shared_wait_ms")
 		select {
 		case <-other.done:
 			end()
@@ -142,7 +190,7 @@ func prepareWebImageReference(ctx context.Context, data []byte) []byte {
 				continue
 			}
 			if other.encoded != nil && encodeCtx.Err() == nil {
-				imageTimingFrom(ctx).add("webp_reused", 1)
+				imageTimingFrom(encodeCtx).add("webp_reused", 1)
 				return other.encoded
 			}
 			return data

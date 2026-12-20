@@ -27,7 +27,7 @@ func TestImageTaskInterruptionPreservesTimeoutStage(t *testing.T) {
 func TestCollectImageTaskGenerationsContinuesAfterSlotFailure(t *testing.T) {
 	firstFailure := errors.New("first slot failed")
 	attempts := 0
-	items, err := collectImageTaskGenerations(context.Background(), 3, func(context.Context) ([]upstreamImageResult, error) {
+	items, err := collectImageTaskGenerations(context.Background(), 3, 1, func(context.Context) ([]upstreamImageResult, error) {
 		attempts++
 		if attempts == 1 {
 			return nil, firstFailure
@@ -41,7 +41,7 @@ func TestCollectImageTaskGenerationsContinuesAfterSlotFailure(t *testing.T) {
 
 func TestCollectImageTaskGenerationsHandlesEmptyAndCancellation(t *testing.T) {
 	attempts := 0
-	items, err := collectImageTaskGenerations(context.Background(), 2, func(ctx context.Context) ([]upstreamImageResult, error) {
+	items, err := collectImageTaskGenerations(context.Background(), 2, 1, func(ctx context.Context) ([]upstreamImageResult, error) {
 		attempts++
 		if attempts == 1 {
 			return nil, nil
@@ -54,7 +54,7 @@ func TestCollectImageTaskGenerationsHandlesEmptyAndCancellation(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	attempts = 0
-	items, err = collectImageTaskGenerations(ctx, 3, func(context.Context) ([]upstreamImageResult, error) {
+	items, err = collectImageTaskGenerations(ctx, 3, 1, func(context.Context) ([]upstreamImageResult, error) {
 		attempts++
 		cancel()
 		return nil, errors.New("interrupted")

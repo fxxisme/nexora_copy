@@ -1,7 +1,8 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ChevronLeft, ChevronRight, ImageIcon, LoaderCircle, RefreshCw, Search, Trash2 } from "lucide-react";
+import { ChevronLeft, ChevronRight, ImageIcon, List, LoaderCircle, RefreshCw, Search, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 
 import { DateRangeFilter } from "@/components/date-range-filter";
@@ -18,6 +19,10 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { deleteSystemLogs, fetchSystemLogIds, fetchSystemLogs, type SystemLog } from "@/lib/api";
 import { useAuthGuard } from "@/lib/use-auth-guard";
 
+const ImageView = dynamic(() => import("./image-view"), {
+  loading: () => <div className="flex justify-center py-12"><LoaderCircle className="size-5 animate-spin text-stone-400" /></div>,
+});
+
 const LogType = {
   Call: "call",
   Account: "account",
@@ -28,9 +33,11 @@ const typeLabels: Record<string, string> = {
   [LogType.Account]: "账号管理日志",
 };
 
-function getDetailText(item: SystemLog, key: string) {
-  const value = item.detail?.[key];
-  return typeof value === "string" || typeof value === "number" ? String(value) : "-";
+function getTokenName({ detail }: SystemLog) {
+  for (const name of [detail?.name, detail?.key_name]) {
+    if (typeof name === "string" && name.trim()) return name.trim();
+  }
+  return detail?.subject_id === "admin" || detail?.subject_id === "__admin__" ? "管理员" : "-";
 }
 
 function formatDuration(item: SystemLog) {
@@ -44,7 +51,8 @@ const imageStages = [
   ["requirements_ms", "会话校验"], ["webp_ms", "参考图转 WebP"], ["upload_ms", "上传参考图"],
   ["prepare_ms", "准备会话"], ["submit_ms", "提交请求"], ["sse_ms", "等待 SSE"],
   ["poll_ms", "流结束后查询"], ["prefetch_wait_ms", "等待在途预取"], ["resolve_ms", "解析下载地址"], ["download_ms", "下载成图"],
-  ["validate_ms", "校验候选图"], ["store_ms", "保存成图"], ["metadata_ms", "归属与提示词"], ["result_ms", "编码及用量估算"],
+  ["validate_ms", "校验候选图"], ["png_precompress_ms", "成图 PNG 预压缩"], ["store_ms", "保存成图"],
+  ["result_ms", "编码及用量估算"],
   ["codex_ms", "Codex 生图"], ["other_ms", "其他处理"],
 ] as const;
 
@@ -59,14 +67,22 @@ const putDetails: ImageStageDetail = {
 };
 const sseIntervals: ImageStageDetail = {
   label: "流内等待",
-  fields: [["sse_after_image_ms", "指针出现至流结束"], ["sse_max_gap_ms", "最长无事件间隔"]],
+  fields: [
+    ["sse_after_image_ms", "指针出现至停止读流"], ["sse_second_image_delta_ms", "首个至第二个候选"],
+    ["sse_after_assistant_end_ms", "助手报告结束至停止读流"],
+    ["sse_max_gap_ms", "最长无事件间隔"], ["sse_max_gap_start_ms", "间隔起点（距响应头）"], ["sse_max_read_ms", "最长单次读取"],
+  ],
 };
 const sseDownloads: ImageStageDetail = {
   label: "并行取图",
-  fields: [["sse_prefetch_overlap_ms", "与 SSE 重叠"], ["sse_prefetch_wait_ms", "流结束后等待"]],
+  fields: [["sse_prefetch_overlap_ms", "与 SSE 重叠"], ["sse_after_prefetch_ms", "预下载完成至停止读流"], ["sse_prefetch_wait_ms", "流结束后等待"]],
 };
 
 const imageStageDetails: Record<string, ImageStageDetail> = {
+  bootstrap_ms: {
+    label: "初始化明细",
+    fields: [["bootstrap_shared_wait_ms", "等待共享首页刷新"], ["bootstrap_backoff_ms", "首页重试等待"]],
+  },
   account_preflight_ms: {
     label: "并行明细",
     fields: [
@@ -98,34 +114,96 @@ const imageStageDetails: Record<string, ImageStageDetail> = {
       ["sse_first_event_ms", "首条事件"], ["sse_first_tool_ms", "首次工具信号"], ["sse_first_image_ms", "首个图片指针"],
     ],
   },
+  poll_ms: {
+    label: "轮询明细",
+    fields: [["poll_conversation_ms", "查询会话"], ["poll_tasks_ms", "核对任务列表"], ["poll_wait_ms", "间隔及退避等待"]],
+  },
   download_ms: {
     label: "下载明细",
     fields: [["download_headers_ms", "等待响应头"], ["download_body_ms", "接收图片"]],
+  },
+  png_precompress_ms: {
+    label: "预压缩明细",
+    fields: [
+      ["png_compress_queue_ms", "等待压缩"], ["png_compress_ms", "PNG 压缩"],
+      ["png_sse_overlap_ms", "与 SSE 重叠"], ["png_after_sse_ms", "停止读流后剩余"],
+    ],
   },
   store_ms: {
     label: "保存明细",
     fields: [
       ["store_compress_queue_ms", "等待压缩"], ["store_compress_ms", "PNG 压缩"],
       ["store_write_ms", "本机写盘"], ["store_remote_ms", "远端上传"],
-      ["store_index_ms", "数据库索引"], ["store_cleanup_ms", "过期清理"],
+      ["store_index_ms", "数据库索引"],
     ],
   },
 };
 
+const imageRetryLabels = {
+  connection_timeout: "连接超时", tls: "TLS", prepare: "会话准备", unavailable: "上游不可用",
+  empty_turn: "空回复", tool_parameters: "仅返回生图参数",
+  upload_limit: "上传限流", bootstrap: "初始化", authorization: "授权失败", rate_limit: "生图限流", other: "其他错误",
+};
+
+const sseSkipLabels = {
+  user_mismatch: "输入消息不符", conversation_changed: "会话变更", message_changed: "切换到另一条消息",
+  unlinked_assistant: "无法确认助手回复与成图的关联", assistant_status: "关联助手消息未确认成功", assistant_end: "关联助手消息未结束轮次",
+  target_mismatch: "事件指向其他消息", node_changed: "当前分支变更", structure_changed: "消息结构变更",
+  task_changed: "工具任务类型变更", multiple_pointers: "出现多个图片指针", conflict: "流信息冲突或另有附件",
+  interrupted: "流中断", stream_ended: "流已先结束", unbound_pointer: "未关联到成图消息",
+  missing_id: "成图消息缺少 ID", missing_status: "成图消息未确认成功", missing_end_turn: "成图消息未确认轮次结束",
+  mismatch: "候选与下载记录不符",
+};
+
 const imageCounters = [
-  ["attempts", "上游尝试"], ["account_switches", "换号"], ["preflight_retries", "重复预检"],
+  ["attempts", "上游尝试"], ["submission_attempts", "正式提交尝试"],
+  ["bootstrap_requests", "首页实际请求"], ["bootstrap_cache_hits", "首页缓存命中"], ["bootstrap_shared_waits", "等待共享首页刷新"],
+  ["bootstrap_retries", "首页原地重试"], ["setup_retries", "确认上传或准备会话重试"],
+  ["account_switches", "换号合计"], ["preflight_switches", "预检失败换号"], ["generation_switches", "生图失败换号"],
+  ["image_candidates_checked", "已检查候选"], ["account_recently_verified", "选中近期验证账号"], ["preflight_retries", "追加预检"], ["preflight_failures", "预检失败"],
+  ...Object.entries(imageRetryLabels).map(([key, label]) => [`retry_${key}`, `${label}重试`] as const),
+  ["image_account_unavailable", "无可用候选"], ["image_retry_exhausted", "重试次数耗尽"],
+  ["image_preflight_auth_repeated", "连续客户端认证异常，已停止换号"],
+  ["preflight_disabled", "远程预检已关闭"], ["preflight_quota_synced", "预检额度同步"],
+  ["preflight_quota_stale", "忽略过期额度"], ["preflight_local_denials", "预检后额度不足或限流"],
+  ["image_upload_limited", "参考图上传限流"],
+  ["image_timeout_cooldowns", "生图超时冷却"], ["image_no_candidate_cache_hits", "无候选缓存命中"],
   ["account_preflight_auth_failures", "预检授权失败"], ["preflight_timeouts", "必要预检超时"], ["preflight_check_skipped", "套餐查询降级"],
   ["quota_rechecks_queued", "额度核对已排队"], ["quota_rechecks_deferred", "额度核对转巡检"],
-  ["webp_encodes", "WebP 编码"], ["webp_reused", "复用 WebP"],
+  ["webp_encodes", "WebP 编码"], ["webp_reused", "复用 WebP"], ["webp_within_limits", "参考图未超阈值，使用原图"],
   ["upload_put_retries", "PUT 重试"], ["upload_put_conn_reused", "PUT 复用连接"], ["upload_put_tls_resumed", "PUT 恢复 TLS 会话"],
   ["upload_put_stalls", "PUT 停滞"], ["upload_put_stall_acquire", "获取连接停滞"], ["upload_put_stall_dns", "DNS 停滞"],
   ["upload_put_stall_tcp", "TCP 停滞"], ["upload_put_stall_tls", "TLS 停滞"], ["upload_put_stall_write", "发送停滞"],
   ["upload_put_stall_response", "等待响应停滞"], ["submit_conn_reused", "提交复用连接"], ["sse_events", "SSE 事件"],
   ["sse_direct_hits", "SSE 直取成功"], ["sse_resolve_fallbacks", "地址未就绪转轮询"],
+  ["sse_recoveries", "断流后查询原会话"], ["download_url_refreshes", "重新获取成图地址"],
+  ["proxy_queue_yields", "等待出口时归还账号槽位"],
   ["sse_prefetch_starts", "SSE 并行取图"], ["sse_prefetch_hits", "复用并行下载"],
+  ["sse_final_signals", "成图完成信号"], ["sse_early_returns", "确认成图后提前停止读流"],
+  ["sse_linked_assistant_returns", "其中由关联助手消息确认"], ["sse_sideband_other_id", "辅助事件引用其他消息"],
+  ["sse_target_mismatch_patch", "补丁目标冲突"], ["sse_target_mismatch_snapshot", "完整消息 ID 冲突"],
+  ["sse_target_mismatch_event", "其他事件 ID 冲突"],
+  ["sse_before_asset_edits", "成图前的普通消息更新"], ["sse_metadata_merges", "追加辅助元数据"],
+  ["sse_structure_identity", "消息或作者变更"], ["sse_structure_metadata", "成图相关元数据变更"],
+  ["sse_structure_content", "消息内容结构变更"], ["sse_structure_parent", "父消息或接收方变更"],
+  ["sse_structure_assistant_part", "助手内容片段变更"], ["sse_structure_asset_part", "成图片段变更"],
+  ["sse_structure_op_append", "结构操作：追加"], ["sse_structure_op_add", "结构操作：新增"],
+  ["sse_structure_op_replace", "结构操作：替换"], ["sse_structure_op_remove", "结构操作：移除"],
+  ["sse_structure_op_other", "结构操作：其他"],
+  ["sse_assistant_parent_linked", "助手父消息匹配"], ["sse_assistant_parent_missing", "缺少父消息关联"],
+  ["sse_assistant_parent_conflict", "助手父消息不符"], ["sse_assistant_parent_other", "已关联但非普通文本回复"],
+  ["sse_asset_finished", "成图消息报告成功"], ["sse_asset_end_turn", "成图消息报告轮次结束"],
+  ["sse_assistant_end_after_asset", "后续助手消息报告轮次结束"],
+  ...Object.entries(sseSkipLabels).map(([key, label]) => [`sse_final_skip_${key}`, `未提前结束：${label}`] as const),
   ["sse_prefetch_errors", "并行取图失败"], ["sse_prefetch_discarded", "丢弃未确认候选"],
-  ["poll_requests", "流结束后查询次数"], ["candidates", "候选图片"],
-  ["no_tool_turns", "未调用生图工具"], ["no_tool_retries", "未调用后补试"], ["metadata_errors", "元数据写入失败"],
+  ["poll_requests", "流结束后查询次数"], ["candidates", "候选资源 ID"],
+  ["poll_found", "轮询取得成图标识"], ["poll_errors", "会话查询失败"], ["poll_invalid_response", "会话响应异常"],
+  ["poll_async", "存在异步任务标记"], ["poll_unfinished", "消息未完成"], ["poll_not_terminal", "未确认最终回复"],
+  ["poll_no_anchor", "无法定位当前分支"], ["poll_wrong_turn", "与本次请求不符"], ["poll_pending_asset", "存在未确认的图片"],
+  ["poll_task_checks", "核对异步任务"], ["poll_task_present", "仍有关联任务"], ["poll_task_errors", "任务查询失败"],
+  ["poll_tasks_incomplete", "任务列表不完整"], ["poll_confirming", "等待确认回复稳定"], ["poll_tool_failed", "确认生图工具报错"],
+  ["poll_final_text", "轮询确认仅有文字"], ["poll_final_empty", "轮询确认空回复"],
+  ["no_tool_turns", "未调用生图工具"], ["no_tool_retries", "未调用后补试"],
   // Older records may contain counters from the retired in-stream probes.
   ["probes", "后台查询"],
   ["probe_not_found", "会话暂不可见"], ["probe_no_result", "无标准成图"], ["probe_multiple", "查到多个候选"],
@@ -140,10 +218,69 @@ const imageCounters = [
   ["early_returns", "提前返回"], ["prefetch_hits", "复用预取"],
 ] as const;
 
+const attemptStages: Record<string, string> = {
+  input: "读取参考图", connection: "建立连接", preflight: "账号预检", preflight_me: "预检身份",
+  preflight_plan: "预检套餐", preflight_quota: "预检额度", bootstrap: "初始化", requirements: "会话校验",
+  upload: "上传参考图", upload_allocate: "申请上传地址", upload_put: "上传文件", upload_confirm: "确认上传",
+  prepare: "准备会话", submit: "提交生图", submitted: "等待结果", not_invoked: "核对工具调用",
+  before_submit: "生图准备", download: "下载成图", generation: "生图",
+};
+const attemptPhases: Record<string, string> = {
+  before_submit: "未提交", rejected: "提交被拒绝", unconfirmed: "提交结果未确认",
+  submitted: "已提交", not_invoked: "未调用生图工具", download: "已取得成图标识", unknown: "提交状态未知",
+};
+
+function ImageAttemptFailures({ entries, timing }: { entries: unknown; timing: Record<string, unknown> }) {
+  if (!Array.isArray(entries) || !entries.length) return null;
+  return (
+    <div className="mt-4 border-t border-stone-100 pt-3 text-xs text-stone-600">
+      <div className="mb-2 flex flex-wrap justify-between gap-2">
+        <span className="font-medium text-stone-800">失败明细</span>
+        {typeof timing.setup_backoff_ms === "number" && <span>确认上传和准备会话累计重试等待 {timing.setup_backoff_ms} ms</span>}
+      </div>
+      <ol className="max-h-64 space-y-1.5 overflow-y-auto">
+        {entries.map((entry, index) => (
+          <li key={index} className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md bg-stone-50 px-2 py-2">
+            <span className="tabular-nums">图 {entry.output} · 第 {entry.attempt} 次选号{entry.account_id ? ` · 账号 #${entry.account_id}` : ""}</span>
+            <span>{attemptStages[entry.stage] ?? entry.stage} · {attemptPhases[entry.phase] ?? entry.phase}</span>
+            <span className="font-medium text-amber-800">{entry.http_status ? `HTTP ${entry.http_status} · ` : ""}{entry.reason}</span>
+            {entry.retry && <span>{entry.retry === "step" ? "原步骤重试" : "更换出口"}</span>}
+          </li>
+        ))}
+      </ol>
+      {typeof timing.attempt_failures_omitted === "number" && <p className="mt-1">中间省略 {timing.attempt_failures_omitted} 条，已保留最后一次失败。</p>}
+    </div>
+  );
+}
+
 function ImageTiming({ item }: { item: SystemLog | null }) {
   const raw = item?.detail?.image_timing;
   if (!raw || typeof raw !== "object") return null;
   const timing = raw as Record<string, unknown>;
+  const poolError = item?.detail?.image_pool_error;
+  const failedStep = String(item?.detail?.image_failure_step ?? "");
+  const setupStage = attemptStages[failedStep] ?? "生图准备";
+  const exhausted = Object.entries(imageRetryLabels)
+    .filter(([key]) => Number(timing[`retry_exhausted_${key}`]) > 0)
+    .map(([, label]) => label).join("、");
+  const stopReason = poolError === "image_preflight_auth_repeated" ? "连续 3 个不同身份出现相同客户端认证错误，疑似客户端配置故障，已停止换号。"
+    : poolError === "image_account_unavailable" ? "没有其他符合条件的账号。"
+    : poolError === "image_preflight_failed" ? "账号预检失败，本轮未提交生图请求。"
+    : poolError === "image_retry_exhausted" ? (item?.detail?.image_failure_stage === "preflight" ? "本轮已达到选号检查上限。" : `已达到${exhausted || "该类生图错误"}的重试上限。`)
+    : item?.detail?.error_code === "image_access_blocked" ? `${setupStage}时上游明确拦截访问（HTTP 403），本次未提交生图请求。`
+    : item?.detail?.error_code === "image_access_denied" ? `${setupStage}时上游拒绝访问（HTTP 403），本次未提交生图请求。`
+    : item?.detail?.error_code === "image_access_cooldown" ? "该代理出口处于 60 秒冷却期，本次未提交生图请求，未增加账号失败次数。"
+    : item?.detail?.error_code === "upstream_image_task_error" && Number(timing.poll_tool_failed) > 0 ? "上游生图工具明确报错，已确认无关联任务，未重复提交。"
+    : item?.detail?.error_code === "upstream_image_task_error" ? "上游只返回文字，没有生成图片。可在 upstream_message 查看原文。"
+    : item?.detail?.error_code === "image_poll_timeout" && Number(timing.poll_requests) > 0 && timing.poll_errors === timing.poll_requests ? "查询原会话超时，所有会话查询均失败，未重复提交。"
+    : item?.detail?.error_code === "image_poll_timeout" ? "查询生图结果超时，未取得可用成图，未重复提交。"
+    : item?.detail?.error_code === "content_policy_violation" ? "内容被拒绝，已停止处理。"
+    : item?.detail?.error_code === "no_image_generated" ? "没有取得成图，未重复提交。"
+    : item?.detail?.image_failure_stage === "not_invoked" ? "已确认上游未调用生图工具。"
+    : item?.detail?.image_failure_stage === "download" ? "已取得成图标识，取图失败，未重新生成。"
+    : item?.detail?.image_failure_stage === "submitted" ? "请求已发出，未取得最终结果，已停止重复提交。"
+    : item?.detail?.image_failure_stage === "before_submit" ? "生图请求尚未提交或被上游明确拒绝。"
+    : null;
   const stages = imageStages.flatMap(([key, label]) => {
     if (key === "queue_ms" && ("account_queue_ms" in timing || "proxy_queue_ms" in timing)) return [];
     const ms = timing[key];
@@ -189,6 +326,8 @@ function ImageTiming({ item }: { item: SystemLog | null }) {
           </div>
         ))}
       </div>
+      <ImageAttemptFailures entries={item?.detail?.image_attempt_failures} timing={timing} />
+      {stopReason && <p className="mt-3 text-sm text-amber-800">{stopReason}</p>}
       <div className="mt-4 flex flex-wrap gap-x-4 gap-y-1 border-t border-stone-100 pt-3 text-xs text-stone-600">
         {imageCounters.map(([key, label]) => typeof timing[key] === "number" ? <span key={key}>{label} {String(timing[key])}</span> : null)}
       </div>
@@ -223,9 +362,6 @@ function getStatusVariant(item: SystemLog): "success" | "warning" | "danger" | "
   return "secondary";
 }
 
-// 模块级缓存：路由切换会让 LogsContent 重新挂载，
-// 不缓存的话每次切回都会从 items=[] / isLoading=true 起跳，
-// 表格高度从 0 撑到 N 行，体感"跳一下"。
 type LogsQuery = {
   type: string;
   startDate: string;
@@ -233,28 +369,19 @@ type LogsQuery = {
   requestId: string;
   page: number;
 };
-type LogsCache = LogsQuery & { items: SystemLog[]; total: number };
-let cachedLogs: LogsCache | null = null;
-
-function LogsContent() {
-  // 命中缓存时直接拿来当初始 state；filter 也按上次结果回填，
-  // 避免切回 logs 页 type/startDate/endDate 重置后立即触发一次空查询。
-  const [items, setItems] = useState<SystemLog[]>(() => cachedLogs?.items ?? []);
-  const [total, setTotal] = useState(() => cachedLogs?.total ?? 0);
-  const [query, setQuery] = useState<LogsQuery>(() => ({
-    type: cachedLogs?.type ?? LogType.Call,
-    startDate: cachedLogs?.startDate ?? "",
-    endDate: cachedLogs?.endDate ?? "",
-    requestId: cachedLogs?.requestId ?? "",
-    page: cachedLogs?.page ?? 1,
-  }));
+function LogsContent({ initialRequestId, onOpenImages }: { initialRequestId: string; onOpenImages: (id: string) => void }) {
+  const [items, setItems] = useState<SystemLog[]>([]);
+  const [total, setTotal] = useState(0);
+  const [query, setQuery] = useState<LogsQuery>({
+    type: LogType.Call, startDate: "", endDate: "", requestId: initialRequestId, page: 1,
+  });
   const { type, startDate, endDate, requestId, page } = query;
-  const [requestIdInput, setRequestIdInput] = useState(() => cachedLogs?.requestId ?? "");
+  const [requestIdInput, setRequestIdInput] = useState(initialRequestId);
   const [detailLog, setDetailLog] = useState<SystemLog | null>(null);
   const [detailOpen, setDetailOpen] = useState(false);
   const [lightboxIndex, setLightboxIndex] = useState(0);
   const [lightboxOpen, setLightboxOpen] = useState(false);
-  const [isLoading, setIsLoading] = useState(() => cachedLogs === null);
+  const [isLoading, setIsLoading] = useState(true);
   const [isDeleting, setIsDeleting] = useState(false);
   const [isSelectingAll, setIsSelectingAll] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -263,6 +390,7 @@ function LogsContent() {
   const windowRef = useRef<{ filter: string; page: number; first?: string; last?: string; total: number } | null>(null);
   const selectionRequestRef = useRef(0);
   const detailUrls = getUrls(detailLog);
+  const detailRequestId = detailLog?.detail?.request_id;
   const detailImages = detailUrls.map((url, index) => ({ id: `${index}`, src: url }));
   const isCallLog = type === LogType.Call;
   const pageSize = 10;
@@ -289,7 +417,6 @@ function LogsContent() {
       if (requestSeq !== loadRequestRef.current) return;
       if (data.total < 0 && last) data.total = last.total;
       windowRef.current = { filter, page: data.page, first: data.first_seq, last: data.last_seq, total: data.total };
-      cachedLogs = { items: data.items, total: data.total, type, startDate, endDate, requestId, page: data.page };
       setItems(data.items);
       setTotal(data.total);
       if (data.page !== page) setQuery((current) => ({ ...current, page: data.page }));
@@ -384,62 +511,44 @@ function LogsContent() {
     }
   };
 
-  // 首次挂载且缓存命中（filter 与缓存一致）→ 静默刷新，
-  // 不让表格塌缩成空再撑回；之后用户改 filter / 删除后调用都正常 spinner。
-  const isFirstRunRef = useRef(true);
   useEffect(() => {
-    const isFirst = isFirstRunRef.current;
-    isFirstRunRef.current = false;
-    const cacheMatches =
-      !!cachedLogs &&
-      cachedLogs.type === type &&
-      cachedLogs.startDate === startDate &&
-      cachedLogs.endDate === endDate &&
-      cachedLogs.requestId === requestId &&
-      cachedLogs.page === page;
-    void loadLogs(isFirst && cacheMatches);
+    void loadLogs();
     return cancelPendingRequests;
-  }, [loadLogs, cancelPendingRequests, type, startDate, endDate, requestId, page]);
+  }, [loadLogs, cancelPendingRequests]);
 
   return (
-    <section className="mt-4 space-y-5 sm:mt-6">
-      <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
-        <div className="space-y-1">
-          <div className="text-xs font-semibold tracking-[0.18em] text-stone-500 uppercase">Logs</div>
-          <h1 className="text-2xl font-semibold tracking-tight">日志管理</h1>
-        </div>
-        <div className="flex flex-wrap gap-2">
-          <Select value={type} onValueChange={(value) => changeFilters({ type: value })} disabled={isDeleting}>
-            <SelectTrigger className="h-10 w-[150px] rounded-xl border-stone-200 bg-white"><SelectValue /></SelectTrigger>
-            <SelectContent>
-              <SelectItem value={LogType.Call}>调用日志</SelectItem>
-              <SelectItem value={LogType.Account}>账号管理日志</SelectItem>
-            </SelectContent>
-          </Select>
-          <DateRangeFilter startDate={startDate} endDate={endDate} onChange={(start, end) => changeFilters({ startDate: start, endDate: end })} />
-          <Input
-            type="search"
-            aria-label="请求 ID"
-            placeholder="搜索请求 ID"
-            value={requestIdInput}
-            onChange={(event) => setRequestIdInput(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" && !event.nativeEvent.isComposing && !isLoading && !isDeleting) {
-                event.preventDefault();
-                searchLogs();
-              }
-            }}
-            disabled={isDeleting}
-            className="h-10 w-full rounded-xl border-stone-200 bg-white px-3 sm:w-[280px]"
-          />
-          <Button variant="outline" onClick={clearFilters} className="h-10 rounded-xl border-stone-200 bg-white px-4 text-stone-700">
-            清除筛选条件
-          </Button>
-          <Button onClick={searchLogs} disabled={isLoading || isDeleting} className="h-10 rounded-xl bg-stone-950 px-4 text-white hover:bg-stone-800">
-            {isLoading ? <LoaderCircle className="size-4 animate-spin" /> : <Search className="size-4" />}
-            查询
-          </Button>
-        </div>
+    <section className="space-y-5">
+      <div className="flex flex-wrap gap-2">
+        <Select value={type} onValueChange={(value) => changeFilters({ type: value })} disabled={isDeleting}>
+          <SelectTrigger className="h-10 w-[150px] rounded-xl border-stone-200 bg-white"><SelectValue /></SelectTrigger>
+          <SelectContent>
+            <SelectItem value={LogType.Call}>调用日志</SelectItem>
+            <SelectItem value={LogType.Account}>账号管理日志</SelectItem>
+          </SelectContent>
+        </Select>
+        <DateRangeFilter startDate={startDate} endDate={endDate} onChange={(start, end) => changeFilters({ startDate: start, endDate: end })} />
+        <Input
+          type="search"
+          aria-label="请求 ID"
+          placeholder="搜索请求 ID 或图片文件名"
+          value={requestIdInput}
+          onChange={(event) => setRequestIdInput(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && !event.nativeEvent.isComposing && !isLoading && !isDeleting) {
+              event.preventDefault();
+              searchLogs();
+            }
+          }}
+          disabled={isDeleting}
+          className="h-10 w-full rounded-xl border-stone-200 bg-white px-3 sm:w-[280px]"
+        />
+        <Button variant="outline" onClick={clearFilters} className="h-10 rounded-xl border-stone-200 bg-white px-4 text-stone-700">
+          清除筛选条件
+        </Button>
+        <Button onClick={searchLogs} disabled={isLoading || isDeleting} className="h-10 rounded-xl bg-stone-950 px-4 text-white hover:bg-stone-800">
+          {isLoading ? <LoaderCircle className="size-4 animate-spin" /> : <Search className="size-4" />}
+          查询
+        </Button>
       </div>
 
       <Card className="overflow-hidden rounded-2xl border-white/80 bg-white/90 shadow-sm">
@@ -496,7 +605,7 @@ function LogsContent() {
                       </TableCell>
                       <TableCell className="whitespace-nowrap">{item.time}</TableCell>
                       <TableCell><Badge variant="secondary" className="rounded-md">{typeLabels[item.type] || item.type}</Badge></TableCell>
-                      {isCallLog ? <TableCell>{getDetailText(item, "key_name")}</TableCell> : null}
+                      {isCallLog ? <TableCell>{getTokenName(item)}</TableCell> : null}
                       {isCallLog ? <TableCell>{formatDuration(item)}</TableCell> : null}
                       {isCallLog ? (
                         <TableCell>
@@ -566,6 +675,11 @@ function LogsContent() {
           </DialogHeader>
           <div className="flex-1 overflow-y-auto px-6 py-5">
             <div className="space-y-4">
+              {detailUrls.length > 0 && typeof detailRequestId === "string" && detailRequestId ? (
+                <Button variant="outline" className="rounded-xl" onClick={() => onOpenImages(detailRequestId)}>
+                  <ImageIcon className="size-4" /> 查看关联图片（{detailUrls.length}）
+                </Button>
+              ) : null}
               <ImageTiming item={detailLog} />
               <div className="grid gap-3 rounded-xl border border-stone-200 bg-white p-4 text-sm text-stone-600 md:grid-cols-2">
                 {Object.entries(detailLog?.detail || {})
@@ -613,7 +727,7 @@ function LogsContent() {
           <DialogHeader className="gap-2">
             <DialogTitle>{deletingIds.length === 1 ? "删除日志" : "删除所选日志"}</DialogTitle>
             <DialogDescription className="text-sm leading-6">
-              确认删除 {deletingIds.length} 条日志吗？删除后无法恢复。
+              确认删除 {deletingIds.length} 条日志吗？{isCallLog ? "对应的提示词将一并删除，已生成的图片会保留。" : "删除后无法恢复。"}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -633,8 +747,42 @@ function LogsContent() {
 
 export default function LogsPage() {
   const { isCheckingAuth, session } = useAuthGuard(["admin"]);
+  const [view, setView] = useState<"logs" | "images">("logs");
+  const [requestId, setRequestId] = useState("");
+  const switchView = (next: "logs" | "images", id = "") => {
+    if (view === next) return;
+    setRequestId(id);
+    setView(next);
+  };
   if (isCheckingAuth || !session || session.role !== "admin") {
     return <div className="flex min-h-[40vh] items-center justify-center"><LoaderCircle className="size-5 animate-spin text-stone-400" /></div>;
   }
-  return <LogsContent />;
+  return (
+    <div className="mt-4 space-y-5 sm:mt-6">
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div className="space-y-1">
+          <div className="text-xs font-semibold tracking-[0.18em] text-stone-500 uppercase">Logs</div>
+          <h1 className="text-2xl font-semibold tracking-tight">日志管理</h1>
+        </div>
+        <div role="group" aria-label="日志视图" className="inline-flex gap-1 rounded-xl border border-stone-200 bg-stone-100 p-1">
+          {([["logs", "列表视图", List], ["images", "图片视图", ImageIcon]] as const).map(([key, label, Icon]) => (
+            <button
+              key={key}
+              type="button"
+              aria-pressed={view === key}
+              onClick={() => switchView(key)}
+              className={`inline-flex items-center gap-2 rounded-lg px-3 py-2 text-sm font-medium transition ${view === key ? "bg-white text-stone-950 shadow-sm" : "text-stone-500 hover:text-stone-900"}`}
+            >
+              <Icon className="size-4" />{label}
+            </button>
+          ))}
+        </div>
+      </div>
+      {view === "logs" ? (
+        <LogsContent initialRequestId={requestId} onOpenImages={(id) => switchView("images", id)} />
+      ) : (
+        <ImageView initialRequestId={requestId} onOpenLog={(id) => switchView("logs", id)} />
+      )}
+    </div>
+  );
 }

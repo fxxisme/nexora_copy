@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http/httptest"
@@ -73,8 +74,58 @@ func TestImageTextReplyCallLogKeepsDiagnosticMessage(t *testing.T) {
 	}
 	detail := items[0]["detail"].(map[string]any)
 	if detail["status"] != "failed" || detail["upstream_message"] != upstreamMessage ||
-		detail["error"] != "generate image: 非常抱歉，生成的图片可能违反了关于与第三方内容相似性的防护限制。如果你认为此判断有误，请重试或修改提示语。" {
+		detail["error"] != "仅返回文本" || detail["message"] != publicImageFailed || detail["error_code"] != "upstream_image_task_error" {
 		t.Fatalf("text reply diagnostic = %+v", detail)
+	}
+}
+
+func TestImageQuotaLogMatchesPublicResponseAndKeepsUpstreamReason(t *testing.T) {
+	const endpoint = "/v1/images/edits"
+	const reason = "你的套餐目前额度不足，暂时无法创建图像，不过 明天 16:30 后 会有更多额度可用。"
+	store := NewStore(t.TempDir())
+	defer store.Close()
+	s := &Server{cfg: Config{AuthKey: "admin-key"}, logSvc: &logService{store: store}}
+	s.logSvc.addWithID("legacy", "call", "图生图失败", map[string]any{
+		"call_id": "legacy", "request_id": "original-request",
+		"endpoint": endpoint, "status": "failed", "error": reason, "image_failure_stage": "submitted",
+	})
+	id := s.logCallStart(t.Context(), nil, endpoint, "gpt-image-2", "图生图", "")
+	err := imagePhaseFailure(imageSubmitted, imageTextReplyFailure(reason))
+	s.logCallFailure(id, endpoint, "gpt-image-2", "图生图", err, nil)
+	response := httptest.NewRecorder()
+	writeImageGenerationError(response, err)
+	public := decodeImageErrorBody(t, response, imageSimilarityMessage)
+	if response.Code != 429 || public["code"] != "rate_limit_exceeded" || public["type"] != "rate_limit_error" {
+		t.Fatalf("unexpected public response: %d %s", response.Code, response.Body)
+	}
+	page, err := s.logSvc.listPage(logQuery{errorCode: "insufficient_quota"}, 1, 10)
+	if err != nil || len(page.Items) != 1 || page.Items[0]["id"] != id {
+		t.Fatalf("new quota failure not indexed: %+v, %v", page, err)
+	}
+	check := func(item map[string]any) {
+		t.Helper()
+		detail := item["detail"].(map[string]any)
+		if detail["error"] != reason || detail["image_failure_stage"] != "submitted" ||
+			detail["message"] != public["message"] || detail["error_code"] != "insufficient_quota" {
+			t.Fatalf("quota log mismatch: %+v", detail)
+		}
+	}
+	check(page.Items[0])
+	for _, query := range []string{"page=1", fmt.Sprintf("cursor=%d", page.FirstSeq)} {
+		req := httptest.NewRequest("GET", "/api/logs?type=call&"+query, nil)
+		req.Header.Set("Authorization", "Bearer admin-key")
+		rec := httptest.NewRecorder()
+		s.handleLogs(rec, req)
+		var result logPage
+		if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil || len(result.Items) == 0 || result.Items[len(result.Items)-1]["id"] != "legacy" {
+			t.Fatalf("legacy log missing: %s (%v)", rec.Body, err)
+		}
+		old := result.Items[len(result.Items)-1]
+		check(old)
+		detail := old["detail"].(map[string]any)
+		if _, ok := detail["call_id"]; ok || detail["request_id"] != "original-request" {
+			t.Fatalf("legacy request identity not preserved: %v", detail)
+		}
 	}
 }
 

@@ -41,10 +41,11 @@ func isIdentityVerificationError(err error) bool {
 // A typed response takes precedence over text from an outer wrapper or a
 // previous attempt. Only recognized, fixed descriptions may reach storage.
 func accountErrorReason(err error) AccountStatusReason {
-	if err == nil || errors.Is(err, errImageStoragePUT) || isImageDeliveryFailure(err) || errors.Is(err, context.Canceled) {
+	if err == nil || errors.Is(err, errImageStoragePUT) || isImageDeliveryFailure(err) || errors.Is(err, context.Canceled) || imageSetupDenial(err) != nil {
 		return ""
 	}
 	var preflight *imagePreflightError
+	var homepage *bootstrapResponseError
 	var upstream *upstreamStatusError
 	var oauth *oauthRefreshError
 	var mfa *registerMFAHTTPError
@@ -52,6 +53,9 @@ func accountErrorReason(err error) AccountStatusReason {
 	switch {
 	case errors.As(err, &preflight):
 		return preflight.reason
+	case errors.As(err, &homepage):
+		// The public document request carries no account authorization.
+		return ""
 	case errors.As(err, &upstream):
 		code, message := accountResponseFields(upstream.Body)
 		return httpAccountReason(upstream.StatusCode, code, message)
@@ -198,6 +202,10 @@ func isUpstreamBlockErrorText(err error) bool {
 	if err == nil {
 		return false
 	}
+	var homepage *bootstrapResponseError
+	if errors.As(err, &homepage) {
+		return homepage.status == 403 && classifyForbidden(homepage.body) != forbiddenOther
+	}
 	text := strings.ToLower(err.Error())
 	return (strings.Contains(text, "status=403") || strings.Contains(text, "http 403")) &&
 		(strings.Contains(text, "<html") || strings.Contains(text, "<body") || strings.Contains(text, "meta http-equiv") || strings.Contains(text, "something seems to have gone wrong"))
@@ -339,8 +347,15 @@ func accountFailureReason(err error) string {
 	if err == nil {
 		return ""
 	}
+	if denial := imageSetupDenial(err); denial != nil {
+		return denial.accessReason
+	}
 	var network net.Error
+	var reply *imageTextReplyError
+	var homepage *bootstrapResponseError
 	switch {
+	case errors.As(err, &homepage):
+		return homepage.reason()
 	case errors.Is(err, errImportIdentity):
 		return errImportIdentity.Error()
 	case errors.Is(err, errImportChanged):
@@ -355,8 +370,14 @@ func accountFailureReason(err error) string {
 		return "代理连接失败"
 	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &network) && network.Timeout()):
 		return "请求超时"
+	case isImageBlockedReply(err):
+		return "内容被拒绝"
+	case errors.Is(err, errImageParametersOnly):
+		return "仅返回生图参数"
 	case errors.Is(err, errImageToolNotInvoked):
 		return "未调用生图工具"
+	case errors.As(err, &reply) && reply.toolFailed:
+		return "生图工具执行失败"
 	case isImageTextReplyFailure(err):
 		return "仅返回文本"
 	case errors.Is(err, errNoImageGenerated):
@@ -369,20 +390,106 @@ func accountFailureReason(err error) string {
 	return firstNonEmpty(accountErrorReason(err).label(), "上游请求失败")
 }
 
+// Preserve the original error for account state decisions. A later OAuth
+// rejection must not erase which profile checks failed, or vice versa.
+type accountCheckFailure struct {
+	cause  error
+	checks string
+}
+
+func (e *accountCheckFailure) Error() string { return e.cause.Error() }
+func (e *accountCheckFailure) Unwrap() error { return e.cause }
+
+func accountCheckDetail(err error) string {
+	var checked *accountCheckFailure
+	var api *upstreamStatusError
+	var oauth *oauthRefreshError
+	var stage, code string
+	var status int
+	switch {
+	case errors.As(err, &checked):
+		return checked.checks
+	case errors.As(err, &api):
+		path, _, _ := strings.Cut(api.Path, "?")
+		switch path {
+		case accountMePath:
+			stage = "账号资料"
+		case "/backend-api/conversation/init":
+			stage = "图片额度"
+		case accountCheckPath:
+			stage = "套餐"
+		default:
+			return ""
+		}
+		status = api.StatusCode
+		code, _ = accountResponseFields(api.Body)
+	case errors.As(err, &oauth):
+		stage, status, code = "令牌刷新", oauth.StatusCode, oauth.Code
+	default:
+		return ""
+	}
+	// Never persist upstream text, arbitrary codes, request URLs or query strings.
+	detail := stage + " HTTP " + strconv.Itoa(status)
+	switch code {
+	case "invalid_client", "invalid_grant", "invalid_token", "invalid_refresh_token", "refresh_token_invalidated",
+		"token_invalidated", "token_revoked", "token_expired", "account_deactivated", "identity_verification_required":
+		detail += " " + code
+	}
+	return detail
+}
+
+func withAccountCheckDetails(cause error, checks ...error) error {
+	var details []string
+	for _, check := range checks {
+		if detail := accountCheckDetail(check); detail != "" {
+			details = append(details, detail)
+		}
+	}
+	if len(details) == 0 {
+		return cause
+	}
+	return &accountCheckFailure{cause: cause, checks: strings.Join(details, "；")}
+}
+
+func accountRefreshFailureReason(err error) string {
+	reason := accountFailureReason(err)
+	if detail := accountCheckDetail(err); detail != "" {
+		return reason + "（" + detail + "）"
+	}
+	return reason
+}
+
 func (s *Server) markAccountFailureFor(account Account, err error, image bool, model string) {
 	s.markAccountFailureInZone(account, err, image, model, nil)
 }
 
 func (s *Server) markAccountFailureInZone(account Account, err error, image bool, model string, location *time.Location) {
-	if account.AccessToken == "" || err == nil || errors.Is(err, context.Canceled) {
+	if account.AccessToken == "" || err == nil || errors.Is(err, context.Canceled) || errors.Is(err, errImageAccessCooldown) {
 		return
 	}
 	var timeout *imageTimeoutError
-	diagnosticOnly := errors.Is(err, errImageStoragePUT) || isProxyConnectionFailure(err) || isImageDeliveryFailure(err) || isImageTextReplyFailure(err) || errors.Is(err, errNoImageGenerated) || errors.Is(err, context.DeadlineExceeded) || errors.As(err, &timeout) || (image && isImagePrepareRejection(err))
+	var homepage *bootstrapResponseError
+	accessDenied := image && imageSetupDenial(err) != nil
+	diagnosticOnly := errors.As(err, &homepage) || errors.Is(err, errImageStoragePUT) || isProxyConnectionFailure(err) || isImageDeliveryFailure(err) || isImageTextReplyFailure(err) || errors.Is(err, errNoImageGenerated) || errors.Is(err, context.DeadlineExceeded) || errors.As(err, &timeout) || (image && isImagePrepareRejection(err))
 	now := nowISO()
 	reason := accountErrorReason(err)
 	var preflight *imagePreflightError
 	isPreflight := image && errors.As(err, &preflight)
+	if isPreflight && preflight.localDecision {
+		return
+	}
+	if isPreflight && preflight.exhausted != nil && account.ID > 0 {
+		if syncErr := s.store.syncImagePreflightQuota(context.Background(), account, *preflight.exhausted); syncErr != nil && !isImagePreflightFailure(syncErr) {
+			log.Printf("[image-pool] account_id=%d 保存预检额度失败: %v", account.ID, syncErr)
+		}
+		return
+	}
+	if image && (isImageUploadLimited(err) || isImageResultTimeout(err)) {
+		if updateErr := s.store.recordImageCooldown(account, err, time.Now(), location); updateErr != nil {
+			log.Printf("[image-pool] account_id=%d 保存冷却状态失败: %v", account.ID, updateErr)
+		}
+		return
+	}
 	if !image && isAutoConversationModelNotFound(err, model) {
 		reason = reasonModel
 	}
@@ -401,6 +508,12 @@ func (s *Server) markAccountFailureInZone(account Account, err error, image bool
 					a.ImageQuotaUnknown == account.ImageQuotaUnknown && ptrString(a.RateLimitedAt) == ptrString(account.RateLimitedAt) {
 					mergeRefreshedAccount(a, *preflight.exhausted)
 				}
+				return accounts
+			}
+			// Count the failed call once, independently of account health.
+			// No quota, consecutive-failure or status change for setup denials.
+			if accessDenied || (image && isImageTextReplyFailure(err) && !isImageBlockedReply(err)) {
+				applyAccountFailure(a, err, "", now, location)
 				return accounts
 			}
 			if diagnosticOnly {

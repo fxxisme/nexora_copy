@@ -189,7 +189,7 @@ func (s *Store) mergeLegacyCallLogs() error {
 }
 
 type logQuery struct {
-	typ, startDate, endDate, status, endpoint, model, search string
+	typ, startDate, endDate, status, endpoint, model, search, requestID, errorCode string
 }
 
 func (s *Store) queryLogs(q logQuery, limit int) ([]map[string]any, error) {
@@ -224,6 +224,14 @@ func (s *Store) logQueryWhere(q logQuery) (string, []any) {
 	if q.model != "" {
 		add("model =", q.model)
 	}
+	if q.requestID != "" {
+		add("request_id =", q.requestID)
+		where = append(where, "request_id<>''")
+	}
+	if q.errorCode != "" {
+		add("error_code =", q.errorCode)
+		where = append(where, "error_code<>''")
+	}
 	if q.search != "" {
 		add("search_text LIKE", "%"+strings.ToLower(q.search)+"%")
 	}
@@ -231,7 +239,7 @@ func (s *Store) logQueryWhere(q logQuery) (string, []any) {
 }
 
 func (s *Store) queryLogPage(q logQuery, page, pageSize int) (logPage, error) {
-	defer monitorDB("logs.page", time.Now())
+	defer s.monitorDB("logs.page", time.Now())
 	where, args := s.logQueryWhere(q)
 	var total int
 	if err := s.db.QueryRow("SELECT COUNT(*) FROM app_logs WHERE "+where, args...).Scan(&total); err != nil {
@@ -267,7 +275,7 @@ func (s *Store) queryLogItems(q logQuery, limit, offset int) ([]map[string]any, 
 }
 
 func (s *Store) logWindow(q logQuery, limit, offset int, cursor int64, previous bool) (logPage, error) {
-	defer monitorDB("logs.window", time.Now())
+	defer s.monitorDB("logs.window", time.Now())
 	where, args := s.logQueryWhere(q)
 	order, cmp := " DESC", " < "
 	if previous {

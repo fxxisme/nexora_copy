@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -84,8 +85,9 @@ func (l *logService) addWithID(id, typ, summary string, detail map[string]any) {
 		endpoint := strAny(detail["endpoint"], "")
 		model := strAny(detail["model"], "")
 		search := callLogSearch(item)
-		stmt := "INSERT INTO app_logs (id, payload, event_time, event_day, log_type, outcome, endpoint, model, search_text) VALUES (" + l.store.bind(1) + ", " + l.store.bind(2) + ", " + l.store.bind(3) + ", " + l.store.bind(4) + ", " + l.store.bind(5) + ", " + l.store.bind(6) + ", " + l.store.bind(7) + ", " + l.store.bind(8) + ", " + l.store.bind(9) + ")"
-		if _, err := l.store.db.Exec(stmt, item["id"], string(data), timeValue, day, typ, outcome, endpoint, model, search); err != nil {
+		request, duration, code := logMetrics(detail)
+		stmt := "INSERT INTO app_logs (id,payload,event_time,event_day,log_type,outcome,endpoint,model,search_text,request_id,duration_ms,error_code) VALUES (" + l.store.placeholders(12, 1) + ")"
+		if _, err := l.store.db.Exec(stmt, item["id"], string(data), timeValue, day, typ, outcome, endpoint, model, search, request, duration, code); err != nil {
 			log.Printf("storage append log: %v", err)
 		}
 		return
@@ -108,37 +110,40 @@ type callStart struct {
 }
 
 func (s *Server) logCallStart(ctx context.Context, id *Identity, endpoint, model, action, requestText string, taskID ...string) string {
-	callID := randID(8)
+	requestID, detail := callLogDetail(ctx, id, endpoint, model, action)
 	s.logMu.Lock()
 	if s.callStarts == nil {
 		s.callStarts = make(map[string]callStart)
 	}
 	start := callStart{started: time.Now(), image: imageTimingFrom(ctx)}
-	s.callStarts[callID] = start
+	s.callStarts[requestID] = start
 	s.logMu.Unlock()
-	detail := callLogDetail(ctx, id, callID, endpoint, model, action)
 	detail["status"] = "started"
 	if len(taskID) > 0 && taskID[0] != "" {
 		detail["task_id"] = taskID[0]
 	}
 	if strings.TrimSpace(requestText) != "" {
-		detail["request_text"] = truncateText(requestText, 500)
+		if start.image == nil && !imageRequestIDPattern.MatchString(requestID) {
+			requestText = truncateText(requestText, 500)
+		}
+		detail["request_text"] = requestText
 	}
-	s.logSvc.addWithID(callID, "call", action+"开始", detail)
-	return callID
+	s.logSvc.addWithID(requestID, "call", action+"开始", detail)
+	return requestID
 }
 
-func callLogDetail(ctx context.Context, id *Identity, callID, endpoint, model, action string) map[string]any {
-	detail := map[string]any{"call_id": callID, "endpoint": endpoint, "model": model, "action": action}
-	if requestID := traceIDFromContext(ctx); requestID != "" {
-		detail["request_id"] = requestID
+func callLogDetail(ctx context.Context, id *Identity, endpoint, model, action string) (string, map[string]any) {
+	requestID := traceIDFromContext(ctx)
+	if requestID == "" { // Direct calls outside the HTTP middleware.
+		requestID = newRequestIDForPath(endpoint, time.Now())
 	}
+	detail := map[string]any{"request_id": requestID, "endpoint": endpoint, "model": model, "action": action}
 	if id != nil {
 		detail["subject_id"] = id.ID
 		detail["role"] = id.Role
 		detail["name"] = id.Name
 	}
-	return detail
+	return requestID, detail
 }
 
 func (l *logService) reconcileImageTaskCalls() {
@@ -202,30 +207,36 @@ func (l *logService) reconcileImageTaskCalls() {
 	}
 }
 
-func (s *Server) logCallSuccess(callID, endpoint, model, action string, extra map[string]any) {
-	detail := map[string]any{"call_id": callID, "endpoint": endpoint, "model": model, "action": action, "status": "success"}
-	if duration := s.callDurationMS(callID, detail); duration >= 0 {
+func (s *Server) logCallSuccess(requestID, endpoint, model, action string, extra map[string]any) {
+	detail := map[string]any{"request_id": requestID, "endpoint": endpoint, "model": model, "action": action, "status": "success"}
+	if duration := s.callDurationMS(requestID, detail); duration >= 0 {
 		detail["duration_ms"] = duration
 	}
 	for k, v := range extra {
 		detail[k] = v
 	}
-	s.logSvc.finishCall(callID, action+"完成", detail)
+	s.logSvc.finishCall(requestID, action+"完成", detail)
 }
 
-func (s *Server) logCallFailure(callID, endpoint, model, action string, err error, extra map[string]any) {
-	detail := map[string]any{"call_id": callID, "endpoint": endpoint, "model": model, "action": action, "status": "failed"}
-	if duration := s.callDurationMS(callID, detail); duration >= 0 {
+func (s *Server) logCallFailure(requestID, endpoint, model, action string, err error, extra map[string]any) {
+	detail := map[string]any{"request_id": requestID, "endpoint": endpoint, "model": model, "action": action, "status": "failed"}
+	if duration := s.callDurationMS(requestID, detail); duration >= 0 {
 		detail["duration_ms"] = duration
 	}
 	if err != nil {
 		detail["error"] = err.Error()
+		logImagePoolFailure(detail, err)
 		var timeout *imageTimeoutError
 		if errors.As(err, &timeout) {
 			detail["error"], detail["message"], detail["error_code"] = timeout.message, imageGatewayTimeoutMessage, timeout.code
 		} else if detail["image_timing"] != nil || strings.HasPrefix(endpoint, "/api/image-tasks/") || strings.HasPrefix(endpoint, "/v1/images/") {
-			if apiErr := imageGenerationErrorDetails(err); apiErr.Timeout || errors.Is(err, errImageToolNotInvoked) {
+			if apiErr := classifyImageGenerationError(err); isImageTextReplyFailure(err) || errors.Is(err, errNoImageGenerated) {
+				detail["error"], detail["message"], detail["error_code"] = accountFailureReason(err), apiErr.Message, apiErr.Code
+			} else if apiErr.Timeout || isImageUploadLimited(err) {
 				detail["error"], detail["message"], detail["error_code"] = apiErr.Message, apiErr.Message, apiErr.Code
+			} else if apiErr.Code == "insufficient_quota" {
+				// Keep the upstream explanation (including reset time) in error.
+				addQuotaLogFields(detail, apiErr)
 			}
 		}
 		var textReply *imageTextReplyError
@@ -236,12 +247,42 @@ func (s *Server) logCallFailure(callID, endpoint, model, action string, err erro
 	for k, v := range extra {
 		detail[k] = v
 	}
-	s.logSvc.finishCall(callID, action+"失败", detail)
+	s.logSvc.finishCall(requestID, action+"失败", detail)
 }
 
-func (l *logService) finishCall(callID, summary string, detail map[string]any) {
+func addQuotaLogFields(detail map[string]any, apiErr v1ErrorDetail) {
+	detail["message"] = apiErr.Message
+	if strAny(detail["error_code"], "") == "" {
+		detail["error_code"] = apiErr.Code
+	}
+}
+
+// Present old call logs without rewriting their stored IDs or search indexes.
+func (p logPage) forDisplay() logPage {
+	for _, item := range p.Items {
+		if item["type"] != "call" {
+			continue
+		}
+		detail, _ := item["detail"].(map[string]any)
+		delete(detail, "call_id")
+		if text, ok := detail["request_text"].(string); ok {
+			detail["request_text"] = truncateText(text, 500)
+		}
+		if detail["status"] != "failed" || strAny(detail["message"], "") != "" ||
+			!strings.HasPrefix(strAny(detail["endpoint"], ""), "/v1/images/") {
+			continue
+		}
+		if cause := strAny(detail["error"], ""); isImageQuotaMessage(cause) {
+			addQuotaLogFields(detail, imageQuotaFailure())
+		}
+	}
+	return p
+}
+
+// Recovery uses the original row ID for logs written before ID unification.
+func (l *logService) finishCall(logID, summary string, detail map[string]any) {
 	if l.store != nil {
-		if err := l.store.finishCallLog(callID, summary, detail); err != nil {
+		if err := l.store.finishCallLog(logID, summary, detail); err != nil {
 			log.Printf("storage finish call: %v", err)
 		}
 		return
@@ -252,7 +293,7 @@ func (l *logService) finishCall(callID, summary string, detail map[string]any) {
 		lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
 		for i := len(lines) - 1; i >= 0; i-- {
 			var item map[string]any
-			if json.Unmarshal([]byte(lines[i]), &item) != nil || strAny(item["id"], "") != callID {
+			if json.Unmarshal([]byte(lines[i]), &item) != nil || strAny(item["id"], "") != logID {
 				continue
 			}
 			mergeCallLog(item, summary, detail)
@@ -267,7 +308,7 @@ func (l *logService) finishCall(callID, summary string, detail map[string]any) {
 	}
 	l.mu.Unlock()
 	if !updated {
-		l.addWithID(callID, "call", summary, detail)
+		l.addWithID(logID, "call", summary, detail)
 	}
 }
 
@@ -285,16 +326,16 @@ func mergeCallLog(item map[string]any, summary string, detail map[string]any) {
 
 func callLogSearch(item map[string]any) string {
 	detail, _ := item["detail"].(map[string]any)
-	return strings.ToLower(strings.Join([]string{strAny(item["summary"], ""), strAny(detail["request_text"], ""), strAny(detail["error"], ""), strAny(detail["request_id"], "")}, " "))
+	return strings.ToLower(strings.Join([]string{strAny(item["summary"], ""), truncateText(strAny(detail["request_text"], ""), 500), strAny(detail["error"], ""), strAny(detail["request_id"], "")}, " "))
 }
 
-func (s *Server) callDurationMS(callID string, detail map[string]any) int64 {
-	if callID == "" {
+func (s *Server) callDurationMS(requestID string, detail map[string]any) int64 {
+	if requestID == "" {
 		return -1
 	}
 	s.logMu.Lock()
-	start, ok := s.callStarts[callID]
-	delete(s.callStarts, callID)
+	start, ok := s.callStarts[requestID]
+	delete(s.callStarts, requestID)
 	s.logMu.Unlock()
 	if !ok {
 		return -1
@@ -307,11 +348,11 @@ func (s *Server) callDurationMS(callID string, detail map[string]any) int64 {
 
 // The owner of the call defers this guard. Normal completion already consumed
 // the timer; an early return or panic must not leave a permanent started row.
-func (s *Server) finishPendingCall(callID string) {
-	detail := map[string]any{"status": "failed", "error": "请求未正常结束"}
-	if ms := s.callDurationMS(callID, detail); ms >= 0 {
+func (s *Server) finishPendingCall(requestID string) {
+	detail := map[string]any{"request_id": requestID, "status": "failed", "error": "请求未正常结束"}
+	if ms := s.callDurationMS(requestID, detail); ms >= 0 {
 		detail["duration_ms"] = ms
-		s.logSvc.finishCall(callID, "请求中断", detail)
+		s.logSvc.finishCall(requestID, "请求中断", detail)
 	}
 }
 
@@ -457,55 +498,82 @@ func (l *logService) delete(ids []string) int {
 }
 
 func (s *Server) runMaintenance(ctx context.Context) {
-	logTicker := time.NewTicker(time.Hour)
+	retentionTicker := time.NewTicker(time.Hour)
 	importTicker := time.NewTicker(importStaleAfter / 2)
-	defer logTicker.Stop()
+	defer retentionTicker.Stop()
 	defer importTicker.Stop()
-	cleanupLogs := func() {
-		if _, err := s.cleanupExpiredLogs(time.Now()); err != nil {
-			log.Printf("清理过期日志失败: %v", err)
+	cleanup := func() {
+		if err := s.cleanupExpiredData(ctx, time.Now()); err != nil && ctx.Err() == nil {
+			log.Printf("定时清理失败: %v", err)
 		}
 	}
-	recoverImports := func() {
-		if err := s.store.interruptStaleImports(ctx, time.Now()); err != nil && ctx.Err() == nil {
+	maintainImports := func(now time.Time) {
+		if err := s.store.interruptStaleImports(ctx, now); err != nil && ctx.Err() == nil {
 			log.Printf("更新中断导入任务失败: %v", err)
 		}
 	}
 	if ctx.Err() != nil {
 		return
 	}
-	recoverImports()
-	cleanupLogs()
+	maintainImports(time.Now())
+	cleanup()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-logTicker.C:
-			cleanupLogs()
+		case <-retentionTicker.C:
+			cleanup()
 		case now := <-importTicker.C:
 			s.pruneJobCaches(now)
-			recoverImports()
+			maintainImports(now)
 			pruneIdleBrowsers(now)
 		}
 	}
 }
 
-func (s *Server) cleanupExpiredLogs(now time.Time) (int64, error) {
-	days := int(s.logRetentionDays.Load())
+// All three collections use the same local midnight, even across DST changes.
+// Read the saved settings once and release the lock before scanning files.
+func (s *Server) cleanupExpiredData(ctx context.Context, now time.Time) error {
+	s.settingsMu.RLock()
+	days := s.cfg.LogRetentionDays
+	s.settingsMu.RUnlock()
 	if days <= 0 || days > 36500 {
-		return 0, nil
+		return nil
 	}
-	cutoff := now.AddDate(0, 0, 1-days).Format(time.DateOnly)
-	var removed int64
+	cutoff := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).AddDate(0, 0, 1-days)
+	var failures []error
+	if err := s.cleanupExpiredLogs(ctx, cutoff); err != nil {
+		failures = append(failures, fmt.Errorf("清理过期日志失败: %w", err))
+	}
+	tasks, err := s.store.deleteExpiredTasks(ctx, cutoff)
+	if err != nil {
+		failures = append(failures, fmt.Errorf("清理过期图片任务失败: %w", err))
+	}
+	images, err := s.cleanupOldImages(ctx, cutoff)
+	if err != nil {
+		failures = append(failures, fmt.Errorf("清理本地图片失败: %w", err))
+	}
+	if s.logSvc != nil && ctx.Err() == nil {
+		if tasks > 0 {
+			s.logSvc.add("system", "清理旧图片任务", map[string]any{"removed": tasks, "retention_days": days})
+		}
+		if images > 0 {
+			s.logSvc.add("system", "清理旧图片", map[string]any{"removed": images, "retention_days": days})
+		}
+	}
+	return errors.Join(failures...)
+}
+
+func (s *Server) cleanupExpiredLogs(ctx context.Context, cutoff time.Time) error {
+	day := cutoff.Format(time.DateOnly)
 	for {
-		result, err := s.store.db.Exec("DELETE FROM app_logs WHERE seq IN (SELECT seq FROM app_logs WHERE event_day <> '' AND event_day < "+s.store.bind(1)+" AND outcome <> 'started' ORDER BY event_day,seq LIMIT 500)", cutoff)
+		result, err := s.store.db.ExecContext(ctx, "DELETE FROM app_logs WHERE seq IN (SELECT seq FROM app_logs WHERE event_day <> '' AND event_day < "+s.store.bind(1)+" AND outcome <> 'started' ORDER BY event_day,seq LIMIT 500)", day)
 		if err != nil {
-			return removed, err
+			return err
 		}
 		n, err := result.RowsAffected()
-		removed += n
 		if err != nil || n < 500 {
-			return removed, err
+			return err
 		}
 	}
 }

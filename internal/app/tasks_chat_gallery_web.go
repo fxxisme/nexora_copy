@@ -2,10 +2,12 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"mime/multipart"
 	"net/http"
 	"os"
@@ -74,6 +76,19 @@ func (s *Server) handleImageTasks(w http.ResponseWriter, r *http.Request) {
 }
 
 func projectImageTask(task ImageTask) ImageTask {
+	// Older persisted tasks can contain raw storage, billing or recovery errors.
+	// Filter the response copy, including idempotent requests and polling.
+	if task.Error != "" {
+		switch task.Error {
+		case "生图额度不足，请稍后重试":
+			task.Error = imageSimilarityMessage
+		case "canceled", "画图额度不足", "image file is required", "最多 16 张参考图，总大小不超过 100 MiB",
+			publicImageFailed, imageSimilarityMessage, publicImageRateLimit, publicUploadRateLimit,
+			publicImageRejected, publicImagePrepareRejected, publicContentRejected, imageGatewayTimeoutMessage:
+		default:
+			task.Error = publicImageFailed
+		}
+	}
 	requested := max(1, task.RequestedCount)
 	if task.Mode == "edit" {
 		requested = 1
@@ -157,24 +172,6 @@ func (s *Server) recoverUnfinishedTasks() error {
 	return nil
 }
 
-func (s *Server) cleanupOldTasks() error {
-	days := s.cfg.ImageRetentionDays
-	if days <= 0 {
-		return nil
-	}
-	cutoff := time.Now().AddDate(0, 0, -days)
-	removed, err := s.store.deleteExpiredTasks(cutoff)
-	if err != nil {
-		return fmt.Errorf("清理过期图片任务失败: %w", err)
-	}
-	if removed > 0 {
-		if s.logSvc != nil {
-			s.logSvc.add("system", "清理旧图片任务", map[string]any{"removed": removed, "retention_days": days})
-		}
-	}
-	return nil
-}
-
 func (s *Server) updateTaskStatus(ownerID, id, status, errText string, data []map[string]any) (bool, error) {
 	return s.store.updateImageTask(ownerID, id, func(task *ImageTask) bool {
 		if !isActiveImageTaskStatus(task.Status) {
@@ -229,13 +226,13 @@ func parseTaskCreatedAt(value string) time.Time {
 }
 
 func (s *Server) updateTaskProgress(ownerID, id, code, label string) (bool, error) {
-	return s.store.updateImageTask(ownerID, id, func(task *ImageTask) bool {
-		if !isActiveImageTaskStatus(task.Status) {
-			return false
-		}
-		task.StageCode, task.StageLabel, task.UpdatedAt = code, label, nowISO()
-		return true
-	})
+	db := s.store
+	result, err := db.db.Exec("UPDATE app_image_tasks SET stage_code="+db.bind(1)+",stage_label="+db.bind(2)+",updated_at="+db.bind(3)+" WHERE owner_id="+db.bind(4)+" AND id="+db.bind(5)+" AND status IN ('running','queued','pending')", code, label, nowISO(), ownerID, id)
+	if err != nil {
+		return false, err
+	}
+	changed, err := result.RowsAffected()
+	return changed == 1, err
 }
 
 func (s *Server) settleImageTask(task ImageTask, identity *Identity, charged int, status, errText string, data []map[string]any) (bool, error) {
@@ -291,16 +288,23 @@ func maxInt64(a, b int64) int64 {
 }
 
 func (s *Server) saveImageTaskResults(ctx context.Context, baseURL, prompt string, results []upstreamImageResult) ([]map[string]any, []string, error) {
+	if traceIDFromContext(ctx) == "" {
+		ctx = withTraceID(ctx, newImageRequestID(time.Now()))
+	}
 	data := make([]map[string]any, 0, len(results))
 	rels := make([]string, 0, len(results))
-	for _, result := range results {
+	for i, result := range results {
 		if err := ctx.Err(); err != nil {
 			return data, rels, err
 		}
-		rel, _, err := s.saveImageWithBaseURL(ctx, baseURL, result.Bytes)
+		if result.outputNumber == 0 {
+			result.outputNumber = i + 1
+		}
+		stored, err := s.storeImageResult(ctx, baseURL, result)
 		if err != nil {
 			return data, rels, err
 		}
+		rel := stored.Rel
 		rels = append(rels, rel)
 		data = append(data, map[string]any{
 			"image_rel":      rel,
@@ -329,17 +333,11 @@ func imageTaskInterruption(ctx context.Context, cause error, saving bool) (strin
 	return "", nil
 }
 
-func collectImageTaskGenerations(ctx context.Context, count int, generate func(context.Context) ([]upstreamImageResult, error)) ([]upstreamImageResult, error) {
+func collectImageTaskGenerations(ctx context.Context, count, limit int, generate func(context.Context) ([]upstreamImageResult, error)) ([]upstreamImageResult, error) {
 	results := make([]upstreamImageResult, 0, count)
 	var firstErr error
-	for range count {
-		if err := ctx.Err(); err != nil {
-			return results, imageDeadline(err, "image_generation_timeout", "批量生图")
-		}
-		items, err := generate(ctx)
-		if err == nil && len(items) == 0 {
-			err = errNoImageGenerated
-		}
+	for slot := range imageBatch(ctx, count, limit, generate) {
+		err := slot.err
 		if err != nil {
 			if ctx.Err() != nil {
 				if errors.Is(err, ctx.Err()) {
@@ -352,7 +350,7 @@ func collectImageTaskGenerations(ctx context.Context, count int, generate func(c
 			}
 			continue
 		}
-		results = append(results, items[0])
+		results = append(results, slot.item)
 	}
 	return results, firstErr
 }
@@ -400,16 +398,16 @@ func (s *Server) handleImageTaskGeneration(w http.ResponseWriter, r *http.Reques
 		}
 	}()
 	r = timedImageRequest(r)
-	callID := s.logCallStart(r.Context(), id, "/api/image-tasks/generations", b.Model, "文生图任务", b.Prompt, t.ID)
+	requestID := s.logCallStart(r.Context(), id, "/api/image-tasks/generations", b.Model, "文生图任务", b.Prompt, t.ID)
 	defer func() {
 		if reserved {
-			s.finishPendingCall(callID)
+			s.finishPendingCall(requestID)
 		}
 	}()
 	if err := s.checkContent(b.Prompt); err != nil {
 		t.Status = "error"
-		t.Error = err.Error()
-		s.logCallFailure(callID, "/api/image-tasks/generations", b.Model, "文生图任务", err, nil)
+		t.Error = publicContentRejected
+		s.logCallFailure(requestID, "/api/image-tasks/generations", b.Model, "文生图任务", err, nil)
 		if _, updateErr := s.updateTaskStatus(id.ID, t.ID, t.Status, t.Error, nil); updateErr != nil {
 			writeErr(w, http.StatusInternalServerError, "更新图片任务失败")
 			return
@@ -421,7 +419,7 @@ func (s *Server) handleImageTaskGeneration(w http.ResponseWriter, r *http.Reques
 	charged, chargeErr := s.chargeImageTask(id, t, b.N)
 	if chargeErr != nil {
 		t.Status, t.Error = "error", "扣除画图额度失败："+chargeErr.Error()
-		s.logCallFailure(callID, "/api/image-tasks/generations", b.Model, "文生图任务", errors.New(t.Error), nil)
+		s.logCallFailure(requestID, "/api/image-tasks/generations", b.Model, "文生图任务", errors.New(t.Error), nil)
 		if _, err := s.updateTaskStatus(id.ID, t.ID, t.Status, t.Error, nil); err != nil {
 			writeErr(w, http.StatusInternalServerError, "更新图片任务失败")
 			return
@@ -433,7 +431,7 @@ func (s *Server) handleImageTaskGeneration(w http.ResponseWriter, r *http.Reques
 	if !charged {
 		t.Status = "error"
 		t.Error = "画图额度不足"
-		s.logCallFailure(callID, "/api/image-tasks/generations", b.Model, "文生图任务", errors.New(t.Error), nil)
+		s.logCallFailure(requestID, "/api/image-tasks/generations", b.Model, "文生图任务", errors.New(t.Error), nil)
 		if _, err := s.updateTaskStatus(id.ID, t.ID, t.Status, t.Error, nil); err != nil {
 			writeErr(w, http.StatusInternalServerError, "更新图片任务失败")
 			return
@@ -449,7 +447,7 @@ func (s *Server) handleImageTaskGeneration(w http.ResponseWriter, r *http.Reques
 			stop()
 		}
 		_, _ = s.settleImageTask(t, id, b.N, "canceled", "canceled", nil)
-		s.logCallFailure(callID, "/api/image-tasks/generations", b.Model, "文生图任务", errors.New("canceled"), nil)
+		s.logCallFailure(requestID, "/api/image-tasks/generations", b.Model, "文生图任务", errors.New("canceled"), nil)
 		t.Status, t.Error = "canceled", "canceled"
 		t = projectImageTask(t)
 		writeJSON(w, http.StatusOK, t)
@@ -488,11 +486,11 @@ func (s *Server) handleImageTaskGeneration(w http.ResponseWriter, r *http.Reques
 		if _, err := settle(status, reason.Error(), nil); err != nil {
 			reason = errors.Join(reason, err)
 		}
-		s.logCallFailure(callID, "/api/image-tasks/generations", b.Model, "文生图任务", reason, map[string]any{"task_id": t.ID})
+		s.logCallFailure(requestID, "/api/image-tasks/generations", b.Model, "文生图任务", reason, map[string]any{"task_id": t.ID})
 	}
 	job := imageTaskJob{key: imageTaskKey{t.OwnerID, t.ID}, onDiscard: onDiscard, run: func() {
-		task, identity := t, id
-		defer s.finishPendingCall(callID)
+		task := t
+		defer s.finishPendingCall(requestID)
 		defer s.popTaskCancel(task.OwnerID, task.ID)
 		defer cancel()
 		if updated, err := s.updateTaskStatus(task.OwnerID, task.ID, "running", "", nil); err != nil || !updated {
@@ -502,32 +500,32 @@ func (s *Server) handleImageTaskGeneration(w http.ResponseWriter, r *http.Reques
 				err = errors.New("canceled")
 				settle("canceled", "canceled", nil)
 			}
-			s.logCallFailure(callID, "/api/image-tasks/generations", b.Model, "文生图任务", err, nil)
+			s.logCallFailure(requestID, "/api/image-tasks/generations", b.Model, "文生图任务", err, nil)
 			return
 		}
 		_, _ = s.updateTaskProgress(task.OwnerID, task.ID, "generating", "上游生成中")
 		runCtx := ctx
-		generated, generationErr := collectImageTaskGenerations(runCtx, b.N, func(ctx context.Context) ([]upstreamImageResult, error) {
+		generated, generationErr := collectImageTaskGenerations(s.withImageRetryPolicy(runCtx), b.N, s.imageBatchConcurrency(), func(ctx context.Context) ([]upstreamImageResult, error) {
 			return s.generateImageWithPool(ctx, appendImageQualityPrompt(b.Prompt, b.Quality), b.Model, b.Size, b.Resolution, nil)
 		})
 		if status, err := imageTaskInterruption(runCtx, generationErr, false); err != nil {
 			settle(status, err.Error(), nil)
-			s.logCallFailure(callID, "/api/image-tasks/generations", b.Model, "文生图任务", err, map[string]any{"task_id": task.ID})
+			s.logCallFailure(requestID, "/api/image-tasks/generations", b.Model, "文生图任务", err, map[string]any{"task_id": task.ID})
 			return
 		}
 		if len(generated) == 0 {
 			if generationErr == nil {
 				generationErr = errNoImageGenerated
 			}
-			settle("error", generationErr.Error(), nil)
-			s.logCallFailure(callID, "/api/image-tasks/generations", b.Model, "文生图任务", generationErr, map[string]any{"task_id": task.ID})
+			settle("error", imageGenerationErrorDetails(generationErr).Message, nil)
+			s.logCallFailure(requestID, "/api/image-tasks/generations", b.Model, "文生图任务", generationErr, map[string]any{"task_id": task.ID})
 			return
 		}
 		_, _ = s.updateTaskProgress(task.OwnerID, task.ID, "saving", "保存图片")
-		data, rels, saveErr := s.saveImageTaskResults(runCtx, baseURL, b.Prompt, generated)
+		data, _, saveErr := s.saveImageTaskResults(runCtx, baseURL, b.Prompt, generated)
 		if status, err := imageTaskInterruption(runCtx, saveErr, true); err != nil {
 			settle(status, err.Error(), nil)
-			s.logCallFailure(callID, "/api/image-tasks/generations", b.Model, "文生图任务", err, map[string]any{"task_id": task.ID})
+			s.logCallFailure(requestID, "/api/image-tasks/generations", b.Model, "文生图任务", err, map[string]any{"task_id": task.ID})
 			return
 		}
 		resultErr := errors.Join(generationErr, saveErr)
@@ -535,8 +533,8 @@ func (s *Server) handleImageTaskGeneration(w http.ResponseWriter, r *http.Reques
 			if resultErr == nil {
 				resultErr = errNoImageGenerated
 			}
-			settle("error", resultErr.Error(), nil)
-			s.logCallFailure(callID, "/api/image-tasks/generations", b.Model, "文生图任务", resultErr, map[string]any{"task_id": task.ID})
+			settle("error", imageGenerationErrorDetails(resultErr).Message, nil)
+			s.logCallFailure(requestID, "/api/image-tasks/generations", b.Model, "文生图任务", resultErr, map[string]any{"task_id": task.ID})
 			return
 		}
 		status, errText := "success", ""
@@ -546,20 +544,17 @@ func (s *Server) handleImageTaskGeneration(w http.ResponseWriter, r *http.Reques
 			logFields["status"] = status
 			logFields["failed_count"] = b.N - len(data)
 			if resultErr != nil {
-				errText = resultErr.Error()
-				logFields["error"] = errText
+				errText = imageGenerationErrorDetails(resultErr).Message
+				logFields["error"] = resultErr.Error()
+				logImagePoolFailure(logFields, resultErr)
 			}
 		}
 		if updated, err := settle(status, errText, data); err != nil {
-			s.logCallFailure(callID, "/api/image-tasks/generations", b.Model, "文生图任务", err, map[string]any{"task_id": task.ID, "image_count": len(data)})
+			s.logCallFailure(requestID, "/api/image-tasks/generations", b.Model, "文生图任务", err, map[string]any{"task_id": task.ID, "image_count": len(data)})
 		} else if updated {
-			for _, rel := range rels {
-				s.recordOwner(identity, rel)
-				s.recordPrompt(rel, b.Prompt, false)
-			}
-			s.logCallSuccess(callID, "/api/image-tasks/generations", b.Model, "文生图任务", logFields)
+			s.logCallSuccess(requestID, "/api/image-tasks/generations", b.Model, "文生图任务", logFields)
 		} else {
-			s.logCallFailure(callID, "/api/image-tasks/generations", b.Model, "文生图任务", errors.New("task result discarded after cancellation"), map[string]any{"task_id": task.ID})
+			s.logCallFailure(requestID, "/api/image-tasks/generations", b.Model, "文生图任务", errors.New("task result discarded after cancellation"), map[string]any{"task_id": task.ID})
 		}
 	}}
 	if !runner.submit(job) {
@@ -613,16 +608,16 @@ func (s *Server) handleImageTaskEdit(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	r = timedImageRequest(r)
-	callID := s.logCallStart(r.Context(), id, "/api/image-tasks/edits", model, "图生图任务", prompt, t.ID)
+	requestID := s.logCallStart(r.Context(), id, "/api/image-tasks/edits", model, "图生图任务", prompt, t.ID)
 	defer func() {
 		if reserved {
-			s.finishPendingCall(callID)
+			s.finishPendingCall(requestID)
 		}
 	}()
 	if err := s.checkContent(prompt); err != nil {
 		t.Status = "error"
-		t.Error = err.Error()
-		s.logCallFailure(callID, "/api/image-tasks/edits", model, "图生图任务", err, nil)
+		t.Error = publicContentRejected
+		s.logCallFailure(requestID, "/api/image-tasks/edits", model, "图生图任务", err, nil)
 		if _, updateErr := s.updateTaskStatus(id.ID, t.ID, t.Status, t.Error, nil); updateErr != nil {
 			writeErr(w, http.StatusInternalServerError, "更新图片任务失败")
 			return
@@ -634,7 +629,7 @@ func (s *Server) handleImageTaskEdit(w http.ResponseWriter, r *http.Request) {
 	charged, chargeErr := s.chargeImageTask(id, t, 1)
 	if chargeErr != nil {
 		t.Status, t.Error = "error", "扣除画图额度失败："+chargeErr.Error()
-		s.logCallFailure(callID, "/api/image-tasks/edits", model, "图生图任务", errors.New(t.Error), nil)
+		s.logCallFailure(requestID, "/api/image-tasks/edits", model, "图生图任务", errors.New(t.Error), nil)
 		if _, err := s.updateTaskStatus(id.ID, t.ID, t.Status, t.Error, nil); err != nil {
 			writeErr(w, http.StatusInternalServerError, "更新图片任务失败")
 			return
@@ -646,7 +641,7 @@ func (s *Server) handleImageTaskEdit(w http.ResponseWriter, r *http.Request) {
 	if !charged {
 		t.Status = "error"
 		t.Error = "画图额度不足"
-		s.logCallFailure(callID, "/api/image-tasks/edits", model, "图生图任务", errors.New(t.Error), nil)
+		s.logCallFailure(requestID, "/api/image-tasks/edits", model, "图生图任务", errors.New(t.Error), nil)
 		if _, err := s.updateTaskStatus(id.ID, t.ID, t.Status, t.Error, nil); err != nil {
 			writeErr(w, http.StatusInternalServerError, "更新图片任务失败")
 			return
@@ -670,7 +665,7 @@ func (s *Server) handleImageTaskEdit(w http.ResponseWriter, r *http.Request) {
 		if len(inputs) > 0 {
 			reason = "最多 16 张参考图，总大小不超过 100 MiB"
 		}
-		s.logCallFailure(callID, "/api/image-tasks/edits", model, "图生图任务", errors.New(reason), nil)
+		s.logCallFailure(requestID, "/api/image-tasks/edits", model, "图生图任务", errors.New(reason), nil)
 		if _, err := s.settleImageTask(t, id, 1, "error", reason, nil); err != nil {
 			writeErr(w, http.StatusInternalServerError, "更新图片任务失败")
 			return
@@ -683,7 +678,7 @@ func (s *Server) handleImageTaskEdit(w http.ResponseWriter, r *http.Request) {
 	spoolDir, err := spoolImageTaskInputs(s.dataDir, inputs)
 	if err != nil {
 		s.settleImageTask(t, id, 1, "error", "保存编辑图片失败", nil)
-		s.logCallFailure(callID, "/api/image-tasks/edits", model, "图生图任务", errors.New("保存编辑图片失败"), nil)
+		s.logCallFailure(requestID, "/api/image-tasks/edits", model, "图生图任务", errors.New("保存编辑图片失败"), nil)
 		writeErr(w, http.StatusInternalServerError, "保存编辑图片失败")
 		return
 	}
@@ -703,7 +698,7 @@ func (s *Server) handleImageTaskEdit(w http.ResponseWriter, r *http.Request) {
 			stop()
 		}
 		_, _ = s.settleImageTask(t, id, 1, "canceled", "canceled", nil)
-		s.logCallFailure(callID, "/api/image-tasks/edits", model, "图生图任务", errors.New("canceled"), nil)
+		s.logCallFailure(requestID, "/api/image-tasks/edits", model, "图生图任务", errors.New("canceled"), nil)
 		t.Status, t.Error = "canceled", "canceled"
 		t = projectImageTask(t)
 		writeJSON(w, http.StatusOK, t)
@@ -730,11 +725,11 @@ func (s *Server) handleImageTaskEdit(w http.ResponseWriter, r *http.Request) {
 		if _, err := settle(status, reason.Error(), nil); err != nil {
 			reason = errors.Join(reason, err)
 		}
-		s.logCallFailure(callID, "/api/image-tasks/edits", model, "图生图任务", reason, map[string]any{"task_id": t.ID})
+		s.logCallFailure(requestID, "/api/image-tasks/edits", model, "图生图任务", reason, map[string]any{"task_id": t.ID})
 	}
 	job := imageTaskJob{key: imageTaskKey{t.OwnerID, t.ID}, onDiscard: onDiscard, run: func() {
-		task, identity := t, id
-		defer s.finishPendingCall(callID)
+		task := t
+		defer s.finishPendingCall(requestID)
 		defer s.popTaskCancel(task.OwnerID, task.ID)
 		defer cancel()
 		defer os.RemoveAll(spoolDir)
@@ -745,7 +740,7 @@ func (s *Server) handleImageTaskEdit(w http.ResponseWriter, r *http.Request) {
 				err = errors.New("canceled")
 				settle("canceled", "canceled", nil)
 			}
-			s.logCallFailure(callID, "/api/image-tasks/edits", model, "图生图任务", err, nil)
+			s.logCallFailure(requestID, "/api/image-tasks/edits", model, "图生图任务", err, nil)
 			return
 		}
 		_, _ = s.updateTaskProgress(task.OwnerID, task.ID, "generating", "上游生成中")
@@ -757,41 +752,40 @@ func (s *Server) handleImageTaskEdit(w http.ResponseWriter, r *http.Request) {
 		generationMS := time.Since(generationStart).Milliseconds()
 		if status, interrupted := imageTaskInterruption(runCtx, err, false); interrupted != nil {
 			settle(status, interrupted.Error(), nil)
-			s.logCallFailure(callID, "/api/image-tasks/edits", model, "图生图任务", interrupted, map[string]any{"task_id": task.ID})
+			s.logCallFailure(requestID, "/api/image-tasks/edits", model, "图生图任务", interrupted, map[string]any{"task_id": task.ID})
 			return
 		}
 		if err == nil && len(items) == 0 {
 			err = errors.New("image generation returned no images")
 		}
 		if err != nil {
-			settle("error", err.Error(), nil)
-			s.logCallFailure(callID, "/api/image-tasks/edits", model, "图生图任务", err, map[string]any{"task_id": task.ID})
+			settle("error", imageGenerationErrorDetails(err).Message, nil)
+			s.logCallFailure(requestID, "/api/image-tasks/edits", model, "图生图任务", err, map[string]any{"task_id": task.ID})
 			return
 		}
 		_, _ = s.updateTaskProgress(task.OwnerID, task.ID, "saving", "保存图片")
 		res := items[0]
 		saveStart := time.Now()
-		rel, _, err := s.saveImageWithBaseURL(runCtx, baseURL, res.Bytes)
+		stored, err := s.storeImageResult(runCtx, baseURL, res)
+		rel := stored.Rel
 		saveMS := time.Since(saveStart).Milliseconds()
 		if status, interrupted := imageTaskInterruption(runCtx, err, true); interrupted != nil {
 			settle(status, interrupted.Error(), nil)
-			s.logCallFailure(callID, "/api/image-tasks/edits", model, "图生图任务", interrupted, map[string]any{"task_id": task.ID})
+			s.logCallFailure(requestID, "/api/image-tasks/edits", model, "图生图任务", interrupted, map[string]any{"task_id": task.ID})
 			return
 		}
 		if err != nil {
 			settle("error", err.Error(), nil)
-			s.logCallFailure(callID, "/api/image-tasks/edits", model, "图生图任务", err, map[string]any{"task_id": task.ID})
+			s.logCallFailure(requestID, "/api/image-tasks/edits", model, "图生图任务", err, map[string]any{"task_id": task.ID})
 			return
 		}
 		data := []map[string]any{{"image_rel": rel, "url": "/images/" + rel, "revised_prompt": firstNonEmpty(res.RevisedPrompt, prompt)}}
 		if updated, err := settle("success", "", data); err != nil {
-			s.logCallFailure(callID, "/api/image-tasks/edits", model, "图生图任务", err, map[string]any{"task_id": task.ID})
+			s.logCallFailure(requestID, "/api/image-tasks/edits", model, "图生图任务", err, map[string]any{"task_id": task.ID})
 		} else if updated {
-			s.recordOwner(identity, rel)
-			s.recordPrompt(rel, prompt, true)
-			s.logCallSuccess(callID, "/api/image-tasks/edits", model, "图生图任务", map[string]any{"task_id": task.ID, "image_count": len(data), "generation_ms": generationMS, "save_ms": saveMS})
+			s.logCallSuccess(requestID, "/api/image-tasks/edits", model, "图生图任务", map[string]any{"task_id": task.ID, "image_count": len(data), "generation_ms": generationMS, "save_ms": saveMS})
 		} else {
-			s.logCallFailure(callID, "/api/image-tasks/edits", model, "图生图任务", errors.New("task result discarded after cancellation"), map[string]any{"task_id": task.ID})
+			s.logCallFailure(requestID, "/api/image-tasks/edits", model, "图生图任务", errors.New("task result discarded after cancellation"), map[string]any{"task_id": task.ID})
 		}
 	}}
 	if !runner.submit(job) {
@@ -848,22 +842,25 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewDecoder(r.Body).Decode(&b)
 	model := strAny(b["model"], "auto")
 	requestText := extractPrompt(b)
-	if isImageChatRequest(b) {
+	image := isImageChatRequest(b)
+	r = classifyChatTrace(w, r, image)
+	if image {
+		requestText = extractChatPrompt(b)
 		r = timedImageRequest(r)
 	}
-	callID := s.logCallStart(r.Context(), id, "/api/chat/stream", model, "聊天", requestText)
-	defer s.finishPendingCall(callID)
-	if isImageChatRequest(b) {
-		s.handleChatStreamImage(w, r, id, b, callID)
+	requestID := s.logCallStart(r.Context(), id, "/api/chat/stream", model, "聊天", requestText)
+	defer s.finishPendingCall(requestID)
+	if image {
+		s.handleChatStreamImage(w, r, id, b, requestID)
 		return
 	}
 	if err := s.checkContent(requestText); err != nil {
-		s.logCallFailure(callID, "/api/chat/stream", model, "聊天", err, nil)
-		writeErr(w, 400, err.Error())
+		s.logCallFailure(requestID, "/api/chat/stream", model, "聊天", err, nil)
+		writeErr(w, 400, publicContentRejected)
 		return
 	}
 	if !s.consumeChat(id, 1) {
-		s.logCallFailure(callID, "/api/chat/stream", model, "聊天", errors.New("对话额度不足"), nil)
+		s.logCallFailure(requestID, "/api/chat/stream", model, "聊天", errors.New("对话额度不足"), nil)
 		writeErr(w, 402, "对话额度不足")
 		return
 	}
@@ -873,8 +870,8 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 	messages, err := s.messagesFromBodyWithFiles(b)
 	if err != nil {
 		s.refundChat(id, 1)
-		s.logCallFailure(callID, "/api/chat/stream", model, "聊天", err, nil)
-		writeErr(w, 400, err.Error())
+		s.logCallFailure(requestID, "/api/chat/stream", model, "聊天", err, nil)
+		writeErr(w, 400, publicInvalidInput)
 		return
 	}
 	events, errs := s.streamChatWithRetry(ctx, messages, model, "", "")
@@ -921,21 +918,30 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := <-errs; err != nil {
 		s.refundChat(id, 1)
-		s.logCallFailure(callID, "/api/chat/stream", model, "聊天", err, map[string]any{"stream": true})
-		sse(w, map[string]any{"type": "conversation.error", "error": err.Error(), "done": true})
+		s.logCallFailure(requestID, "/api/chat/stream", model, "聊天", err, map[string]any{"stream": true})
+		sse(w, map[string]any{"type": "conversation.error", "error": textErrorDetails(err).Message, "done": true})
 		sseDone(w)
 		return
 	}
 	doneCID := firstNonEmpty(upstreamCID, cid)
+	logFields := map[string]any{"stream": true, "file_ids": fileIDs, "sediment_ids": sedimentIDs}
 	if doneCID != "" && accountID > 0 && (len(fileIDs) > 0 || len(sedimentIDs) > 0 || toolInvoked == true) {
 		imageText, ok := s.resolveChatStreamImages(ctx, r, id, accountID, doneCID, fileIDs, sedimentIDs, text, len(extractChatImages(b)) > 0)
 		if ok {
 			text = imageText
+			logFields["request_text"] = requestText
 			sse(w, map[string]any{"type": "conversation.delta", "delta": imageText, "text": imageText, "conversation_id": doneCID, "upstream_conversation_id": doneCID, "message_id": upstreamMessageID, "current_node": currentNode, "file_ids": fileIDs, "sediment_ids": sedimentIDs, "blocked": blocked, "tool_invoked": toolInvoked, "turn_use_case": turnUseCase, "done": false})
 		}
 	}
-	s.upsertChatConversationFromStream(id, b, doneCID, upstreamMessageID, currentNode, "", text)
-	s.logCallSuccess(callID, "/api/chat/stream", model, "聊天", map[string]any{"stream": true, "output_tokens": approxTokens(text), "file_ids": fileIDs, "sediment_ids": sedimentIDs})
+	if localID := strings.TrimSpace(strAny(b["conversation_local_id"], "")); localID != "" {
+		if err := s.store.bindConversation(ctx, id.ID, localID, upstreamCID, model, accountID); err != nil {
+			log.Printf("bind streamed conversation: %v", err)
+		}
+	} else {
+		s.upsertChatConversationFromStream(id, b, doneCID, upstreamMessageID, currentNode, accountID, text)
+	}
+	logFields["output_tokens"] = approxTokens(text)
+	s.logCallSuccess(requestID, "/api/chat/stream", model, "聊天", logFields)
 	sse(w, map[string]any{"type": "conversation.done", "text": text, "conversation_id": doneCID, "upstream_conversation_id": doneCID, "message_id": upstreamMessageID, "current_node": currentNode, "file_ids": fileIDs, "sediment_ids": sedimentIDs, "blocked": blocked, "tool_invoked": toolInvoked, "turn_use_case": turnUseCase, "done": true})
 	sseDone(w)
 }
@@ -959,17 +965,15 @@ func (s *Server) resolveChatStreamImages(ctx context.Context, r *http.Request, i
 		return fallbackText, false
 	}
 	data := []map[string]any{}
-	for _, u := range urls {
+	for i, u := range urls {
 		bytes, err := client.download(ctx, u)
 		if err != nil {
 			continue
 		}
-		stored, err := s.storeImage(r.Context(), s.baseURL(r), bytes)
+		stored, err := s.storeOwnedImageResult(r.Context(), s.baseURL(r), upstreamImageResult{Bytes: bytes, outputNumber: i + 1}, id, isEdit)
 		if err != nil {
 			continue
 		}
-		s.recordOwner(id, stored.Rel)
-		s.recordPrompt(stored.Rel, fallbackText, isEdit)
 		data = append(data, map[string]any{"url": stored.URL, "b64_json": base64.StdEncoding.EncodeToString(stored.Data), "revised_prompt": fallbackText})
 	}
 	if len(data) == 0 {
@@ -978,7 +982,7 @@ func (s *Server) resolveChatStreamImages(ctx context.Context, r *http.Request, i
 	return buildChatImageMarkdown(data), true
 }
 
-func (s *Server) handleChatStreamImage(w http.ResponseWriter, r *http.Request, id *Identity, b map[string]any, callID string) {
+func (s *Server) handleChatStreamImage(w http.ResponseWriter, r *http.Request, id *Identity, b map[string]any, requestID string) {
 	model := strAny(b["model"], "gpt-image-2")
 	if !isSupportedImageModel(model) {
 		model = "gpt-image-2"
@@ -986,49 +990,49 @@ func (s *Server) handleChatStreamImage(w http.ResponseWriter, r *http.Request, i
 	prompt := extractChatPrompt(b)
 	if prompt == "" {
 		err := errors.New("prompt is required")
-		s.logCallFailure(callID, "/api/chat/stream", model, "聊天", err, nil)
+		s.logCallFailure(requestID, "/api/chat/stream", model, "聊天", err, nil)
 		writeErr(w, 400, err.Error())
 		return
 	}
 	if err := s.checkContent(prompt); err != nil {
-		s.logCallFailure(callID, "/api/chat/stream", model, "聊天", err, nil)
-		writeErr(w, 400, err.Error())
+		s.logCallFailure(requestID, "/api/chat/stream", model, "聊天", err, nil)
+		writeErr(w, 400, publicContentRejected)
 		return
 	}
 	if !s.consumeImage(id, 1) {
-		s.logCallFailure(callID, "/api/chat/stream", model, "聊天", errors.New("画图额度不足"), nil)
+		s.logCallFailure(requestID, "/api/chat/stream", model, "聊天", errors.New("画图额度不足"), nil)
 		writeErr(w, 402, "画图额度不足")
 		return
 	}
 	ctx := r.Context()
 	w.Header().Set("Content-Type", "text/event-stream")
+	refs := extractChatImages(b)
 	items, err := streamImageChatWithKeepalive(ctx, w, 15*time.Second, func() ([]upstreamImageResult, error) {
-		return s.generateImageWithPool(ctx, prompt, model, strAny(b["size"], ""), strAny(b["resolution"], ""), extractChatImages(b))
+		return s.generateImageWithPool(ctx, prompt, model, strAny(b["size"], ""), strAny(b["resolution"], ""), refs)
 	})
 	cid := "conv_" + randID(8)
 	if err != nil {
 		s.refundImage(id, 1)
-		s.logCallFailure(callID, "/api/chat/stream", model, "聊天", err, map[string]any{"image": true})
-		sse(w, map[string]any{"type": "conversation.error", "error": err.Error(), "done": true})
+		s.logCallFailure(requestID, "/api/chat/stream", model, "聊天", err, map[string]any{"image": true})
+		sse(w, map[string]any{"type": "conversation.error", "error": imageGenerationErrorDetails(err).Message, "done": true})
 		sseDone(w)
 		return
 	}
 	data := []map[string]any{}
 	for _, res := range items {
-		stored, err := s.storeImage(r.Context(), s.baseURL(r), res.Bytes)
+		stored, err := s.storeOwnedImageResult(r.Context(), s.baseURL(r), res, id, len(refs) > 0)
 		if err != nil {
 			s.refundImage(id, 1)
-			sse(w, map[string]any{"type": "conversation.error", "error": err.Error(), "done": true})
+			s.logCallFailure(requestID, "/api/chat/stream", model, "聊天", err, map[string]any{"image": true})
+			sse(w, map[string]any{"type": "conversation.error", "error": imageGenerationErrorDetails(err).Message, "done": true})
 			sseDone(w)
 			return
 		}
-		s.recordOwner(id, stored.Rel)
-		s.recordPrompt(stored.Rel, prompt, len(extractChatImages(b)) > 0)
 		data = append(data, map[string]any{"url": stored.URL, "b64_json": base64.StdEncoding.EncodeToString(stored.Data), "revised_prompt": firstNonEmpty(res.RevisedPrompt, prompt)})
 		break
 	}
 	text := buildChatImageMarkdown(data)
-	s.logCallSuccess(callID, "/api/chat/stream", model, "聊天", map[string]any{"image": true, "image_count": len(data)})
+	s.logCallSuccess(requestID, "/api/chat/stream", model, "聊天", map[string]any{"image": true, "image_count": len(data)})
 	sse(w, map[string]any{"type": "conversation.delta", "delta": text, "text": text, "conversation_id": cid, "done": false})
 	sse(w, map[string]any{"type": "conversation.done", "text": text, "conversation_id": cid, "done": true})
 	sseDone(w)
@@ -1061,8 +1065,8 @@ func streamImageChatWithKeepalive(ctx context.Context, w http.ResponseWriter, in
 	}
 }
 
-func (s *Server) upsertChatConversationFromStream(id *Identity, b map[string]any, upstreamCID, messageID, currentNode, token, assistantText string) {
-	convID := strings.TrimSpace(strAny(b["id"], strAny(b["conversation_local_id"], "")))
+func (s *Server) upsertChatConversationFromStream(id *Identity, b map[string]any, upstreamCID, messageID, currentNode string, accountID int64, assistantText string) {
+	convID := strings.TrimSpace(strAny(b["id"], ""))
 	if convID == "" {
 		return
 	}
@@ -1075,7 +1079,7 @@ func (s *Server) upsertChatConversationFromStream(id *Identity, b map[string]any
 	item["upstream_conversation_id"] = upstreamCID
 	item["upstream_message_id"] = messageID
 	item["current_node"] = currentNode
-	item["upstream_account_token"] = token
+	delete(item, "upstream_account_token")
 	item["updated_at"] = nowISO()
 	if item["created_at"] == nil || strings.TrimSpace(strAny(item["created_at"], "")) == "" {
 		item["created_at"] = nowISO()
@@ -1086,15 +1090,9 @@ func (s *Server) upsertChatConversationFromStream(id *Identity, b map[string]any
 	if assistantText != "" {
 		item["last_text"] = truncateText(assistantText, 500)
 	}
-	_ = s.store.UpdateList("chat_conversations.json", func(items []map[string]any) []map[string]any {
-		out := []map[string]any{item}
-		for _, it := range items {
-			if strAny(it["id"], "") != convID {
-				out = append(out, it)
-			}
-		}
-		return out
-	})
+	if saved, err := s.store.putConversation(context.Background(), s.store.db, item, accountID, false); err != nil || !saved {
+		log.Printf("save streamed conversation failed: %v", err)
+	}
 }
 
 func (s *Server) handleChatAccountTypes(w http.ResponseWriter, r *http.Request) {
@@ -1132,107 +1130,13 @@ func (s *Server) handleChatAccountTypes(w http.ResponseWriter, r *http.Request) 
 	}
 	writeJSON(w, 200, map[string]any{"items": arr})
 }
-func (s *Server) handleChatConversations(w http.ResponseWriter, r *http.Request) {
-	identity, ok := s.requireIdentity(w, r)
-	if !ok {
-		return
-	}
-	if r.Method == http.MethodGet {
-		items := []map[string]any{}
-		for _, it := range s.store.LoadList("chat_conversations.json") {
-			if strAny(it["owner_id"], identity.ID) == identity.ID || identity.Role == "admin" {
-				items = append(items, it)
-			}
-		}
-		writeJSON(w, 200, map[string]any{"items": items})
-		return
-	}
-	if r.Method == http.MethodPost {
-		var b map[string]any
-		if !readBody(w, r, &b) {
-			return
-		}
-		if strings.TrimSpace(strAny(b["id"], "")) == "" {
-			b["id"] = "conv_" + randID(8)
-		}
-		b["owner_id"] = identity.ID
-		b["updated_at"] = nowISO()
-		if strings.TrimSpace(strAny(b["created_at"], "")) == "" {
-			b["created_at"] = nowISO()
-		}
-		conflict := false
-		_ = s.store.UpdateList("chat_conversations.json", func(items []map[string]any) []map[string]any {
-			out := []map[string]any{b}
-			for _, it := range items {
-				if strAny(it["id"], "") == strAny(b["id"], "") {
-					owner := strAny(it["owner_id"], "")
-					if owner != "" && owner != identity.ID && identity.Role != "admin" {
-						conflict = true
-						return items
-					}
-					continue
-				}
-				out = append(out, it)
-			}
-			return out
-		})
-		if conflict {
-			writeErr(w, 403, "不能覆盖其他用户的会话")
-			return
-		}
-		writeJSON(w, 200, map[string]any{"item": b})
-		return
-	}
-	writeErr(w, 405, "method not allowed")
-}
-func (s *Server) handleChatConversationID(w http.ResponseWriter, r *http.Request) {
-	identity, ok := s.requireIdentity(w, r)
-	if !ok {
-		return
-	}
-	id := strings.TrimPrefix(r.URL.Path, "/api/chat/conversations/")
-	items := s.store.LoadList("chat_conversations.json")
-	out := []map[string]any{}
-	deleted := false
-	for _, it := range items {
-		owner := strAny(it["owner_id"], "")
-		if strAny(it["id"], "") == id && (owner == "" || owner == identity.ID || identity.Role == "admin") {
-			deleted = true
-			upstreamCID := strings.TrimSpace(strAny(it["upstream_conversation_id"], ""))
-			upstreamToken := strings.TrimSpace(strAny(it["upstream_account_token"], ""))
-			if upstreamCID != "" && upstreamToken != "" {
-				go func(cid, token string) {
-					ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-					defer cancel()
-					if c, err := s.newUpstreamClientForAccount(Account{AccessToken: token}); err == nil {
-						c.DeleteConversation(ctx, cid)
-					}
-				}(upstreamCID, upstreamToken)
-			}
-			continue
-		}
-		out = append(out, it)
-	}
-	_ = s.store.SaveList("chat_conversations.json", out)
-	writeJSON(w, 200, map[string]any{"ok": deleted})
-}
-
-func (s *Server) publicGalleryItem(r *http.Request, it GalleryItem) map[string]any {
-	return map[string]any{"id": it.ID, "image_rel": it.ImageRel, "image_url": s.imageURL(s.baseURL(r), it.ImageRel), "url": s.imageURL(s.baseURL(r), it.ImageRel), "publisher_name": it.PublisherName, "prompt": it.Prompt, "model": it.Model, "size": it.Size, "width": it.Width, "height": it.Height, "is_edit": it.IsEdit, "created_at": it.CreatedAt, "status": it.Status}
-}
-func (s *Server) handleGalleryFeed(w http.ResponseWriter, r *http.Request) {
-	items := s.store.LoadGallery()
-	out := []map[string]any{}
-	for _, it := range items {
-		if it.Status == "" || it.Status == "visible" {
-			out = append(out, s.publicGalleryItem(r, it))
-		}
-	}
-	writeJSON(w, 200, map[string]any{"items": out, "total": len(out)})
-}
 func (s *Server) handleGalleryPublish(w http.ResponseWriter, r *http.Request) {
 	id, ok := s.requireIdentity(w, r)
 	if !ok {
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeErr(w, 405, "method not allowed")
 		return
 	}
 	var b map[string]any
@@ -1251,91 +1155,26 @@ func (s *Server) handleGalleryPublish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	it := GalleryItem{ID: randID(8), ImageRel: rel, PublisherID: id.ID, PublisherName: id.Name, Prompt: strAny(b["prompt"], ""), Model: strAny(b["model"], "gpt-image-2"), Size: strAny(b["size"], ""), CreatedAt: time.Now().Unix(), Status: "visible"}
-	items := s.store.LoadGallery()
-	items = append([]GalleryItem{it}, items...)
-	_ = s.store.SaveGallery(items)
-	writeJSON(w, 200, map[string]any{"item": s.publicGalleryItem(r, it)})
-}
-func (s *Server) handleGalleryPublishedBatch(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireIdentity(w, r); !ok {
+	it.Width, it.Height = intAny(b["width"], 0), intAny(b["height"], 0)
+	it, err = s.store.publishGallery(r.Context(), id, it)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeErr(w, 404, "图片不存在")
 		return
 	}
-	var b struct {
-		Paths     []string `json:"paths"`
-		ImageRels []string `json:"image_rels"`
-	}
-	_ = json.NewDecoder(r.Body).Decode(&b)
-	set := map[string]bool{}
-	for _, it := range s.store.LoadGallery() {
-		set[it.ImageRel] = true
-	}
-	res := map[string]bool{}
-	for _, p := range append(b.Paths, b.ImageRels...) {
-		rel, err := safeImageRel(p)
-		if err != nil {
-			continue
-		}
-		res[rel] = set[rel]
-	}
-	writeJSON(w, 200, map[string]any{"items": res})
-}
-func (s *Server) handleGalleryPublished(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireIdentity(w, r); !ok {
+	if errors.Is(err, errGalleryNotOwner) {
+		writeErr(w, 403, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"items": s.store.LoadGallery()})
-}
-func (s *Server) handleGalleryItem(w http.ResponseWriter, r *http.Request) {
-	id := strings.TrimPrefix(r.URL.Path, "/api/gallery/items/")
-	action := ""
-	if strings.Contains(id, "/") {
-		parts := strings.SplitN(id, "/", 2)
-		id = parts[0]
-		action = parts[1]
-	}
-	items := s.store.LoadGallery()
-	idx := -1
-	for i, it := range items {
-		if it.ID == id {
-			idx = i
-			break
-		}
-	}
-	if idx < 0 {
-		writeErr(w, 404, "not found")
+	if err != nil {
+		writeErr(w, 500, "发布作品失败")
 		return
 	}
-	if r.Method == http.MethodGet {
-		writeJSON(w, 200, map[string]any{"item": s.publicGalleryItem(r, items[idx])})
+	views, err := s.galleryViews(r, []GalleryItem{it}, id)
+	if err != nil {
+		writeErr(w, 500, "读取画廊图片失败")
 		return
 	}
-	identity, ok := s.requireIdentity(w, r)
-	if !ok {
-		return
-	}
-	if identity.Role != "admin" && items[idx].PublisherID != identity.ID {
-		writeErr(w, 403, "只能修改自己发布的 gallery item")
-		return
-	}
-	if r.Method == http.MethodDelete {
-		items = append(items[:idx], items[idx+1:]...)
-		_ = s.store.SaveGallery(items)
-		writeJSON(w, 200, map[string]any{"ok": true})
-		return
-	}
-	if r.Method == http.MethodPost && action == "hide" {
-		items[idx].Status = "hidden"
-		_ = s.store.SaveGallery(items)
-		writeJSON(w, 200, map[string]any{"ok": true})
-		return
-	}
-	if r.Method == http.MethodPost && action == "unhide" {
-		items[idx].Status = "visible"
-		_ = s.store.SaveGallery(items)
-		writeJSON(w, 200, map[string]any{"ok": true})
-		return
-	}
-	writeErr(w, 405, "method not allowed")
+	writeJSON(w, 200, map[string]any{"item": views[0]})
 }
 
 func (s *Server) handleWeb(w http.ResponseWriter, r *http.Request) {

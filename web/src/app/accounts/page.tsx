@@ -68,28 +68,19 @@ import {
   updateAccountsStatus,
   type Account,
   type AccountGroup,
+  type AccountImportStream,
   type AccountRefreshProgress,
   type AccountStatus,
   type AccountStatusReason,
   type Model,
   type ProxyGroup,
 } from "@/lib/api";
-import { useAccountHealth, queueBreakdown, quotaDisplay } from "@/lib/use-account-health";
+import { useAccountHealth, quotaDisplay } from "@/lib/use-account-health";
 import { useAuthGuard } from "@/lib/use-auth-guard";
 import { cn } from "@/lib/utils";
 
 import { AccountImportDialog } from "./components/account-import-dialog";
 import { AccountGroupsDialog } from "./components/account-groups-dialog";
-function ImagePoolStatus({ stats, failed }: ReturnType<typeof useAccountHealth>) {
-  return (
-    <div className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-1 border-t border-border/60 pt-3 text-xs text-muted-foreground tabular-nums">
-      <span title={queueBreakdown(stats)}>实时排队数 <strong className="text-foreground">{stats?.queued ?? "—"}</strong></span>
-      <span>可用并发数 <strong className="text-teal-600">{stats?.free_slots ?? "—"}</strong></span>
-      <span>已占用并发数 <strong className="text-foreground">{stats?.used_slots ?? "—"}</strong></span>
-      {failed ? <span role="status">统计暂不可用</span> : stats?.queued ? <span>{queueBreakdown(stats)}</span> : null}
-    </div>
-  );
-}
 
 function emailKey(email: string | null | undefined) {
   return email?.trim().toLowerCase() ?? "";
@@ -257,6 +248,20 @@ function accountProxyLabel(account: Account, groups: ProxyGroup[], accountGroups
   const assignment = account.proxy?.trim() || (group?.enabled ? group.proxy : "");
   const label = proxyAssignmentLabel(assignment ?? "", groups);
   return group ? `${group.name} · ${label}` : account.group_id ? `账号组已移除 · ${label}` : label;
+}
+
+function RefreshTokenBadge({ account }: { account: Account }) {
+  const saved = account.has_refresh_token;
+  if (saved == null) return null;
+  return (
+    <Badge
+      variant="outline"
+      className={cn("rounded-md font-medium", saved ? "border-emerald-200 bg-emerald-50 text-emerald-700" : "text-muted-foreground")}
+      title={saved ? "已保存刷新令牌，未校验有效性" : "未保存刷新令牌"}
+    >
+      {saved ? "RT 已保存" : "RT 缺失"}
+    </Badge>
+  );
 }
 
 function TrialBadge({ account }: { account: Account }) {
@@ -436,6 +441,7 @@ function AccountCard({
               2FA {account.mfa_status === "enabled" ? "已启用" : account.mfa_status === "pending" ? "待确认" : "失败"}
             </Badge>
           ) : null}
+          <RefreshTokenBadge account={account} />
         </div>
       </div>
 
@@ -623,6 +629,7 @@ function AccountsPageContent() {
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [refreshProgress, setRefreshProgress] = useState<AccountRefreshProgress | null>(null);
   const [activeRefreshId, setActiveRefreshId] = useState<string | null>(null);
+  const importStreamRef = useRef<AccountImportStream | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
   const [isUpdating, setIsUpdating] = useState(false);
   const [isBatchUpdating, setIsBatchUpdating] = useState(false);
@@ -663,7 +670,7 @@ function AccountsPageContent() {
   }, []);
 
   useEffect(() => {
-    const savedId = window.sessionStorage.getItem("accounts.refreshProgressId");
+    const savedId = window.sessionStorage.getItem("accounts.importProgressId") ?? window.sessionStorage.getItem("accounts.refreshProgressId");
     if (savedId) {
       setActiveRefreshId(savedId);
       setIsRefreshing(true);
@@ -674,49 +681,63 @@ function AccountsPageContent() {
     if (!activeRefreshId) return;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const isImport = window.sessionStorage.getItem("accounts.importProgressId") === activeRefreshId;
+    const stream = importStreamRef.current?.initial.progress_id === activeRefreshId ? importStreamRef.current : null;
+    const finish = (progress: AccountRefreshProgress | null) => {
+      window.sessionStorage.removeItem("accounts.importProgressId");
+      window.sessionStorage.removeItem("accounts.refreshProgressId");
+      importStreamRef.current = null;
+      setRefreshProgress(progress?.import ? null : progress);
+      setActiveRefreshId(null);
+      setIsRefreshing(false);
+      void loadAccounts(true, true);
+      if (!progress) {
+        if (isImport) toast.info("导入进度已清理，请查看号池结果");
+        else toast.error("任务进度已失效，请核对号池中的账号状态");
+      } else if (progress.import) {
+        const result = progress.import;
+        const summary = `最终新增 ${result.added} 个，合并 ${result.merged} 个，刷新成功 ${progress.refreshed} 个，失败 ${progress.failed} 个`;
+        if (result.error) toast.error(result.error);
+        else if (progress.failed) toast.warning(summary);
+        else toast.success(summary);
+      } else if (progress.failed > 0) {
+        toast.error(`刷新成功 ${progress.refreshed} 个，失败 ${progress.failed} 个`);
+      } else {
+        toast.success(`刷新成功 ${progress.refreshed} 个账户`);
+      }
+    };
     const poll = async () => {
       try {
         const progress = await fetchAccountRefreshProgress(activeRefreshId);
         if (stopped) return;
+        if (progress.done) return finish(progress);
         setRefreshProgress(progress);
-        if (progress.done) {
-          window.sessionStorage.removeItem("accounts.refreshProgressId");
-          setActiveRefreshId(null);
-          setIsRefreshing(false);
-          void loadAccounts(true, true);
-          if (progress.import) {
-            const result = progress.import;
-            const summary = `最终新增 ${result.added} 个，合并 ${result.merged} 个，刷新成功 ${progress.refreshed} 个，失败 ${progress.failed} 个`;
-            if (result.error) toast.error(result.error);
-            else if (progress.failed) toast.warning(summary);
-            else toast.success(summary);
-          } else if (progress.failed > 0) {
-            toast.error(`刷新成功 ${progress.refreshed} 个，失败 ${progress.failed} 个`);
-          } else {
-            toast.success(`刷新成功 ${progress.refreshed} 个账户`);
-          }
-          return;
-        }
         timer = setTimeout(() => void poll(), 3000);
       } catch (error) {
         if (stopped) return;
-        const message = error instanceof Error ? error.message : "查询刷新进度失败";
-        if (message === "progress not found") {
-          window.sessionStorage.removeItem("accounts.refreshProgressId");
-          setActiveRefreshId(null);
-          setIsRefreshing(false);
-          setRefreshProgress(null);
-          void loadAccounts(true, true);
-          toast.error("任务进度已失效，请核对号池中的账号状态");
-          return;
-        }
+        if (error instanceof Error && error.message === "progress not found") return finish(null);
         timer = setTimeout(() => void poll(), 5000);
       }
     };
-    void poll();
+    const watch = async () => {
+      if (stream) {
+        try {
+          for await (const progress of stream.updates) {
+            if (stopped) return;
+            if (progress.done) return finish(progress);
+            setRefreshProgress(progress);
+          }
+        } catch {
+          // The import continues on the server. Resume by ID without resubmitting.
+        }
+      }
+      if (!stopped) void poll();
+    };
+    void watch();
     return () => {
       stopped = true;
       if (timer) clearTimeout(timer);
+      if (stream) void stream.updates.return(undefined).catch(() => {});
     };
   }, [activeRefreshId]);
 
@@ -1094,7 +1115,7 @@ function AccountsPageContent() {
           <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
             <span className="font-medium text-foreground">
               {refreshProgress.import
-                ? refreshProgress.import.error ? "导入未完成" : refreshProgress.done ? "导入完成" : refreshProgress.processed === refreshProgress.total ? "正在合并同邮箱账号" : "已入库，正在后台刷新"
+                ? refreshProgress.processed === refreshProgress.total ? "正在合并同邮箱账号" : "已入库，正在后台刷新"
                 : refreshProgress.done ? "账号刷新完成" : "正在刷新账号"}
             </span>
             <span className="font-data tabular-nums text-muted-foreground">
@@ -1103,11 +1124,9 @@ function AccountsPageContent() {
           </div>
           {refreshProgress.import && (
             <div className="text-xs text-muted-foreground">
-              {refreshProgress.import.error ? <span className="text-destructive">{refreshProgress.import.error}</span> : <>
-                {refreshProgress.done ? `最终新增 ${refreshProgress.import.added} · 同邮箱合并 ${refreshProgress.import.merged}` : `本批有效 ${refreshProgress.total - (refreshProgress.import.invalid ?? 0)}`}
-                {" · "}已有 {refreshProgress.import.existing} · 批内去重 {refreshProgress.import.duplicates}
-                {!!refreshProgress.import.invalid && ` · 无效 ${refreshProgress.import.invalid}`}
-              </>}
+              本批有效 {refreshProgress.total - (refreshProgress.import.invalid ?? 0)}
+              {" · "}已有 {refreshProgress.import.existing} · 批内去重 {refreshProgress.import.duplicates}
+              {!!refreshProgress.import.invalid && ` · 无效 ${refreshProgress.import.invalid}`}
             </div>
           )}
           <div className="h-1.5 overflow-hidden rounded-full bg-stone-200" role="progressbar" aria-valuenow={refreshProgress.processed} aria-valuemin={0} aria-valuemax={refreshProgress.total}>
@@ -1115,7 +1134,10 @@ function AccountsPageContent() {
           </div>
           {refreshProgress.errors.length > 0 ? (
             <details className="text-sm text-rose-700">
-              <summary className="cursor-pointer">失败账号（{refreshProgress.failed}）{refreshProgress.import && refreshProgress.failed>refreshProgress.errors.length ? " · 全部明细见导入历史" : ""}</summary>
+              <summary className="cursor-pointer">
+                失败账号（{refreshProgress.failed}）
+                {refreshProgress.failed > refreshProgress.errors.length && ` · 仅显示前 ${refreshProgress.errors.length} 条`}
+              </summary>
               <ul className="mt-2 max-h-48 space-y-1 overflow-y-auto">
                 {refreshProgress.errors.map((item, index) => (
                   <li key={`${item.account}-${index}`} className="break-words">
@@ -1270,7 +1292,6 @@ function AccountsPageContent() {
             );
           })}
         </div>
-        <ImagePoolStatus {...health} />
       </section>
 
       <section className="border-b border-border py-4" aria-label="系统可用模型">
@@ -1448,12 +1469,13 @@ function AccountsPageContent() {
         <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-border py-3">
           <AccountImportDialog
             disabled={showProgress}
-            onImported={(progressId) => {
+            onImported={(progressId, stream) => {
               if (progressId) {
                 setIsRefreshing(true);
-                setRefreshProgress(null);
+                importStreamRef.current = stream ?? null;
+                setRefreshProgress(stream?.initial ?? null);
                 setActiveRefreshId(progressId);
-                window.sessionStorage.setItem("accounts.refreshProgressId", progressId);
+                window.sessionStorage.setItem("accounts.importProgressId", progressId);
               }
               cancelPendingSelection();
               setSelectedIds([]);
@@ -1634,22 +1656,25 @@ function AccountsPageContent() {
                           >
                             <Copy className="size-3.5" /> 账号凭据
                           </button>
-                          {account.mfa_status ? (
-                            <div className="mt-1 flex items-center gap-2 text-xs text-muted-foreground">
-                              <span>2FA {account.mfa_status === "enabled" ? "已启用" : account.mfa_status === "pending" ? "待确认" : "失败"}</span>
-                              {canCopyMFACode(account) ? (
-                                <button
-                                  type="button"
-                                  title="复制当前 2FA 验证码"
-                                  aria-label="复制当前 2FA 验证码"
-                                  onClick={() => void copyMFACode(account)}
-                                  className="cursor-pointer hover:text-foreground"
-                                >
-                                  <KeyRound className="size-3.5" />
-                                </button>
-                              ) : null}
-                            </div>
-                          ) : null}
+                          <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground empty:hidden">
+                            {account.mfa_status ? (
+                              <span className="inline-flex items-center gap-2">
+                                2FA {account.mfa_status === "enabled" ? "已启用" : account.mfa_status === "pending" ? "待确认" : "失败"}
+                                {canCopyMFACode(account) ? (
+                                  <button
+                                    type="button"
+                                    title="复制当前 2FA 验证码"
+                                    aria-label="复制当前 2FA 验证码"
+                                    onClick={() => void copyMFACode(account)}
+                                    className="cursor-pointer hover:text-foreground"
+                                  >
+                                    <KeyRound className="size-3.5" />
+                                  </button>
+                                ) : null}
+                              </span>
+                            ) : null}
+                            <RefreshTokenBadge account={account} />
+                          </div>
                         </td>
                         <td className="px-4 py-3">
                           <span className="font-data tabular-nums text-sm font-semibold text-foreground">

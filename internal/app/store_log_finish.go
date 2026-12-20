@@ -29,6 +29,8 @@ func (s *Store) finishCallLog(id, summary string, detail map[string]any) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.db.Exec("UPDATE app_logs SET payload="+s.bind(1)+", outcome="+s.bind(2)+", search_text="+s.bind(3)+" WHERE seq="+s.bind(4)+" AND outcome='started'", string(data), strAny(detail["status"], ""), callLogSearch(item), seq)
+	merged, _ := item["detail"].(map[string]any)
+	request, duration, code := logMetrics(merged)
+	_, err = s.db.Exec("UPDATE app_logs SET payload="+s.bind(1)+", outcome="+s.bind(2)+", search_text="+s.bind(3)+",request_id="+s.bind(4)+",duration_ms="+s.bind(5)+",error_code="+s.bind(6)+" WHERE seq="+s.bind(7)+" AND outcome='started'", string(data), strAny(merged["status"], ""), callLogSearch(item), request, duration, code, seq)
 	return err
 }

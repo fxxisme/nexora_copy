@@ -13,17 +13,21 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
-	_ "github.com/jackc/pgx/v5/stdlib"
 	_ "modernc.org/sqlite"
 )
 
 type Store struct {
-	imageQueue imageFIFO
-	dir        string
-	db         *sql.DB
-	backend    string
-	dsn        string
+	imageQueue   imageFIFO
+	imageCursors sync.Map // imageCursorKey -> last leased upstream identity
+	imageMiss    imageMissCache
+	poolConfig   poolSettings
+	queryStats   queryMonitor
+	dir          string
+	db           *sql.DB
+	backend      string
+	dsn          string
 }
 
 func NewStore(dir string) *Store {
@@ -40,6 +44,16 @@ func OpenStore(dir string) (*Store, error) {
 		return nil, err
 	}
 	return openStore(dir, backend, databaseURL)
+}
+
+// OpenStoreURL initializes a specific migration target independently of the
+// running service's environment.
+func OpenStoreURL(dir, databaseURL string) (*Store, error) {
+	backend, dsn, err := resolveStoreConfig("", databaseURL)
+	if err != nil {
+		return nil, err
+	}
+	return openStore(dir, backend, dsn)
 }
 
 func resolveStoreConfig(configuredBackend, configuredURL string) (string, string, error) {
@@ -96,16 +110,10 @@ func openStore(dir, backend, databaseURL string) (*Store, error) {
 	var err error
 	connectDSN := s.dsn
 	if backend == "sqlite" {
-		connectDSN = (&url.URL{Scheme: "file", Path: s.dsn, RawQuery: "_txlock=immediate&_pragma=busy_timeout(5000)"}).String()
+		connectDSN = (&url.URL{Scheme: "file", Path: s.dsn, RawQuery: "_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"}).String()
 	}
-	s.db, err = sql.Open(driver, connectDSN)
-	if err != nil {
+	if err = s.openPool(driver, connectDSN); err != nil {
 		return nil, err
-	}
-	if backend == "sqlite" {
-		s.db.SetMaxOpenConns(1)
-	} else {
-		s.db.SetMaxOpenConns(10)
 	}
 	if err = s.db.Ping(); err == nil && backend == "sqlite" {
 		_, err = s.db.Exec("PRAGMA busy_timeout = 5000")
@@ -143,6 +151,9 @@ func openStore(dir, backend, databaseURL string) (*Store, error) {
 	if err == nil {
 		err = s.migrateImageIndex()
 	}
+	if err == nil {
+		err = s.runMigrations()
+	}
 	if err != nil {
 		s.db.Close()
 		return nil, fmt.Errorf("open %s storage: %w", backend, err)
@@ -161,10 +172,8 @@ func (s *Store) bind(n int) string {
 
 func (s *Store) initSchema() error {
 	statements := []string{
-		`CREATE TABLE IF NOT EXISTS app_import_jobs (id TEXT PRIMARY KEY,started BIGINT NOT NULL,updated BIGINT NOT NULL,done BOOLEAN NOT NULL,payload TEXT NOT NULL)`,
-		`CREATE INDEX IF NOT EXISTS app_import_jobs_started ON app_import_jobs(started DESC,id)`,
-		`CREATE INDEX IF NOT EXISTS app_import_jobs_pending ON app_import_jobs(updated) WHERE done=FALSE`,
-		`CREATE TABLE IF NOT EXISTS app_import_failures (job_id TEXT NOT NULL REFERENCES app_import_jobs(id) ON DELETE CASCADE,position BIGINT NOT NULL,account TEXT NOT NULL,reason TEXT NOT NULL,PRIMARY KEY(job_id,position))`,
+		`CREATE TABLE IF NOT EXISTS app_import_progress (id TEXT PRIMARY KEY,updated BIGINT NOT NULL,done BOOLEAN NOT NULL,payload TEXT NOT NULL)`,
+		`CREATE INDEX IF NOT EXISTS app_import_progress_expiry ON app_import_progress(done,updated)`,
 		"CREATE TABLE IF NOT EXISTS app_documents (name TEXT PRIMARY KEY, payload TEXT NOT NULL)",
 		"CREATE TABLE IF NOT EXISTS app_migrations (name TEXT PRIMARY KEY)",
 		"CREATE TABLE IF NOT EXISTS app_accounts (token_hash TEXT PRIMARY KEY, ordinal BIGINT NOT NULL, payload TEXT NOT NULL)",
@@ -195,7 +204,7 @@ func (s *Store) initSchema() error {
 	return nil
 }
 
-var legacyDocuments = []string{"accounts.json", "auth_keys.json", "gallery.json", "image_tasks.json", "image_owners.json", "image_prompts.json", "image_tags.json", "chat_conversations.json", "cpa_pools.json", "sub2api_servers.json", "register.json", "ddg_aliases.json", "outlook_token_used.json"}
+var legacyDocuments = []string{"accounts.json", "auth_keys.json", "gallery.json", "image_tasks.json", "image_tags.json", "chat_conversations.json", "cpa_pools.json", "sub2api_servers.json", "register.json", "ddg_aliases.json", "outlook_token_used.json"}
 
 func (s *Store) importLegacy() error {
 	tx, err := s.db.Begin()
@@ -415,7 +424,7 @@ func (s *Store) LoadAuthKeys() []UserKey {
 }
 
 func (s *Store) LoadAuthKeysWithError() ([]UserKey, error) {
-	items, err := loadAuthKeyRows(s)
+	items, err := readAuthKeyRows(s.db, "")
 	if err != nil {
 		return nil, err
 	}
@@ -430,15 +439,6 @@ func (s *Store) UpdateAuthKeys(fn func([]UserKey) []UserKey) error {
 	return replaceAuthKeyRows(s, func(items []UserKey) []UserKey { return fn(normalizeKeys(items)) })
 }
 
-func (s *Store) LoadGallery() []GalleryItem {
-	return loadDocument(s, "gallery.json", []GalleryItem{})
-}
-func (s *Store) SaveGallery(items []GalleryItem) error {
-	return s.SaveDocument("gallery.json", items)
-}
-func (s *Store) UpdateGallery(fn func([]GalleryItem) []GalleryItem) error {
-	return updateDocument(s, "gallery.json", []GalleryItem{}, fn)
-}
 func (s *Store) LoadTasks() []ImageTask {
 	tasks, err := s.readImageTaskRows(s.db, "ORDER BY ordinal,owner_id,id")
 	if err != nil {
@@ -452,30 +452,6 @@ func (s *Store) SaveTasks(items []ImageTask) error {
 }
 func (s *Store) UpdateTasks(fn func([]ImageTask) []ImageTask) error {
 	return s.replaceImageTaskRows(fn)
-}
-func (s *Store) LoadOwners() map[string]string {
-	return loadDocument(s, "image_owners.json", map[string]string{})
-}
-func (s *Store) SaveOwners(items map[string]string) error {
-	return s.SaveDocument("image_owners.json", items)
-}
-func (s *Store) UpdateOwners(fn func(map[string]string) map[string]string) error {
-	return updateDocument(s, "image_owners.json", map[string]string{}, fn)
-}
-func (s *Store) LoadPrompts() map[string]map[string]any {
-	return loadDocument(s, "image_prompts.json", map[string]map[string]any{})
-}
-func (s *Store) SavePrompts(items map[string]map[string]any) error {
-	return s.SaveDocument("image_prompts.json", items)
-}
-func (s *Store) UpdatePrompts(fn func(map[string]map[string]any) map[string]map[string]any) error {
-	return updateDocument(s, "image_prompts.json", map[string]map[string]any{}, fn)
-}
-func (s *Store) LoadTags() map[string][]string {
-	return loadDocument(s, "image_tags.json", map[string][]string{})
-}
-func (s *Store) SaveTags(items map[string][]string) error {
-	return s.SaveDocument("image_tags.json", items)
 }
 func (s *Store) LoadList(name string) []map[string]any {
 	return loadDocument(s, name, []map[string]any{})

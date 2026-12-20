@@ -27,17 +27,59 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodGet:
-		writeJSON(w, 200, map[string]any{"config": s.configMap(false)})
+		s.settingsMu.RLock()
+		config := s.configMap(false)
+		s.settingsMu.RUnlock()
+		writeJSON(w, 200, map[string]any{"config": config})
 	case http.MethodPost:
 		var body map[string]any
 		if !readBody(w, r, &body) {
 			return
 		}
-		delete(body, "image_queue_timeout_secs")
+		if raw, ok := body["image_preflight_retries"]; ok {
+			if _, current := body["image_candidate_limit"]; !current {
+				v, valid := raw.(float64)
+				if !valid || v < 0 || v >= maxImageCandidateLimit || v != float64(int(v)) {
+					writeErr(w, http.StatusBadRequest, "预检换号重试次数无效")
+					return
+				}
+				body["image_candidate_limit"] = v + 1
+			}
+			delete(body, "image_preflight_retries")
+		}
+		for _, setting := range []struct {
+			key, label string
+			min, max   int
+		}{
+			{"image_queue_timeout_secs", "生图排队超时（秒）", 0, 86400},
+			{"image_result_timeout_secs", "单张生图总超时（秒）", 1, 86400},
+			{"image_batch_concurrency", "单次多图并发", 1, 4},
+			{"image_candidate_limit", "单次选号检查上限", 1, maxImageCandidateLimit},
+		} {
+			if raw, ok := body[setting.key]; ok {
+				v, valid := raw.(float64)
+				if !valid || v < float64(setting.min) || v > float64(setting.max) || v != float64(int(v)) {
+					writeErr(w, http.StatusBadRequest, fmt.Sprintf("%s必须是 %d 至 %d 的整数", setting.label, setting.min, setting.max))
+					return
+				}
+			}
+		}
+		if raw, ok := body["image_account_remote_preflight"]; ok {
+			if _, valid := raw.(bool); !valid {
+				writeErr(w, http.StatusBadRequest, "生图前远程预检必须是布尔值")
+				return
+			}
+		}
+		if raw, ok := body["image_success_cooldown_secs"]; ok {
+			if v, valid := raw.(float64); !valid || v < 0 || v > 86400 || v != float64(int(v)) {
+				writeErr(w, http.StatusBadRequest, "生图成功冷却时间必须是 0 至 86400 的整数秒")
+				return
+			}
+		}
 		if raw, ok := body["image_account_retries"]; ok {
 			value, valid := raw.(float64)
 			if !valid || value < 0 || value != float64(int(value)) {
-				writeErr(w, http.StatusBadRequest, "失败换号重试次数必须是非负整数")
+				writeErr(w, http.StatusBadRequest, "生图自动重试配置必须是非负整数")
 				return
 			}
 		}
@@ -62,8 +104,12 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		s.settingsMu.Lock()
+		defer s.settingsMu.Unlock()
 		for k, v := range body {
-			s.cfg.Extra[k] = v
+			if !isRemovedSetting(k) {
+				s.cfg.Extra[k] = v
+			}
 		}
 		if v, ok := body["proxy"]; ok {
 			proxy := strings.TrimSpace(strAny(v, ""))
@@ -102,15 +148,30 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			}
 			s.setAccountQuotaRefreshInterval(s.cfg.RefreshAccountIntervalMinute)
 		}
-		if v, ok := body["image_retention_days"]; ok {
-			s.cfg.ImageRetentionDays = intAny(v, s.cfg.ImageRetentionDays)
-		}
 		s.imageSettingsMu.Lock()
+		if v, ok := body["image_account_remote_preflight"].(bool); ok {
+			s.cfg.ImageAccountRemotePreflight = &v
+		}
+		if v, ok := body["image_success_cooldown_secs"]; ok {
+			s.cfg.ImageSuccessCooldownSecs = intAny(v, 0)
+		}
+		if v, ok := body["image_candidate_limit"]; ok {
+			s.cfg.ImageCandidateLimit = intAny(v, defaultImageCandidateLimit)
+		}
 		if v, ok := body["image_account_retries"]; ok {
 			s.cfg.ImageAccountRetries = intAny(v, s.cfg.ImageAccountRetries)
 		}
 		if v, ok := body["image_account_concurrency"]; ok {
 			s.cfg.ImageAccountConcurrency = max(1, intAny(v, s.cfg.ImageAccountConcurrency))
+		}
+		if v, ok := body["image_queue_timeout_secs"]; ok {
+			s.cfg.ImageQueueTimeoutSecs = intAny(v, 0)
+		}
+		if v, ok := body["image_result_timeout_secs"]; ok {
+			s.cfg.ImageResultTimeoutSecs = intAny(v, defaultImageResultSeconds)
+		}
+		if v, ok := body["image_batch_concurrency"]; ok {
+			s.cfg.ImageBatchConcurrency = intAny(v, defaultImageBatchConcurrency)
 		}
 		if v, ok := body["image_upload_timeout_secs"]; ok {
 			s.cfg.ImageUploadTimeoutSecs = min(3600, max(1, intAny(v, s.cfg.ImageUploadTimeoutSecs)))
@@ -140,7 +201,10 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, "保存应用设置失败")
 			return
 		}
-		s.logRetentionDays.Store(int64(s.cfg.LogRetentionDays))
+		if settings, ok := body["image_storage"].(imageStorageSettings); ok && s.imageSyncWake != nil {
+			s.storageSettings.Store(&settings)
+			s.notifyImageSync()
+		}
 		writeJSON(w, 200, map[string]any{"config": s.configMap(false)})
 	default:
 		writeErr(w, 405, "method not allowed")
@@ -186,7 +250,7 @@ func (s *Server) handleSystemStatus(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "读取系统统计失败")
 		return
 	}
-	status := map[string]any{"ok": true, "version": s.version(), "storage": s.store.backend, "transport": transport, "curl_impersonate_bin": bin, "curl_impersonate_executable": binOK, "accounts": accounts, "tasks": tasks, "performance": s.store.performanceStatus()}
+	status := map[string]any{"ok": true, "version": s.version(), "storage": s.store.backend, "transport": transport, "curl_impersonate_bin": bin, "curl_impersonate_executable": binOK, "accounts": accounts, "tasks": tasks, "performance": s.store.databaseDiagnostics(r.Context())}
 	status["image_task_runner"] = s.imageTaskRunnerStatus()
 	writeJSON(w, 200, status)
 }
@@ -623,6 +687,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 		endpoint:  strings.TrimSpace(params.Get("endpoint")),
 		model:     strings.TrimSpace(params.Get("model")),
 		search:    strings.TrimSpace(params.Get("q")),
+		requestID: strings.TrimSpace(params.Get("request_id")), errorCode: strings.TrimSpace(params.Get("error_code")),
 	}
 	if params.Get("ids_only") == "true" {
 		ids, err := s.logSvc.listIDs(query)
@@ -647,7 +712,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 		if len(window.Items) > 0 {
 			window.Page = max(1, page)
 			window.Total = -1
-			writeJSON(w, 200, window)
+			s.writeLogPage(w, r, window)
 			return
 		}
 	}
@@ -656,7 +721,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "读取日志失败")
 		return
 	}
-	writeJSON(w, http.StatusOK, result)
+	s.writeLogPage(w, r, result)
 }
 func (s *Server) handleLogsDelete(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAdmin(w, r); !ok {

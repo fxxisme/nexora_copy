@@ -201,23 +201,27 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			batch.summary.Added, batch.summary.Existing = added, skipped
-			s.accountRefreshJobs.setImport(jobID, batch.summary, false)
+			s.accountRefreshJobs.setImport(jobID, batch.summary)
 			for i := range invalid {
 				s.accountRefreshJobs.record(jobID, &invalid[i])
 			}
 			p, _ := s.accountRefreshJobs.get(jobID)
-			return s.store.startImportHistory(tx, p, invalid)
+			return s.store.startImportProgress(tx, p)
 		}); err != nil {
 			s.accountRefreshJobs.discard(jobID)
 			writeErr(w, http.StatusInternalServerError, "保存账号失败: "+err.Error())
 			return
 		}
 		if r.URL.Query().Get("async") == "1" {
+			if r.URL.Query().Get("stream") == "1" {
+				s.streamAccountImport(w, r, jobID, &batch, signupTokens)
+				return
+			}
 			go s.runImportJob(context.WithoutCancel(r.Context()), jobID, &batch)
 			writeJSON(w, http.StatusAccepted, map[string]any{"progress_id": jobID, "total": total, "added": added, "skipped": skipped, "duplicates": duplicates, "signup_tokens": signupTokens, "items": []Account{}})
 			return
 		}
-		refreshed, errs, err := s.runImportJob(r.Context(), jobID, &batch)
+		progress, errs, err := s.runImportJob(r.Context(), jobID, &batch)
 		if err != nil {
 			writeErr(w, 500, "导入未完成: "+err.Error())
 			return
@@ -225,7 +229,12 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 		for _, row := range invalid {
 			errs = append(errs, map[string]any{"account": row.Account, "error": row.Error})
 		}
-		s.writeAccountItems(w, r, map[string]any{"progress_id": jobID, "total": total, "added": batch.summary.Added, "skipped": skipped, "duplicates": duplicates, "merged": batch.summary.Merged, "refreshed": refreshed, "signup_tokens": signupTokens, "errors": errs})
+		s.writeAccountItems(w, r, map[string]any{
+			"progress_id": jobID, "total": total, "added": batch.summary.Added, "skipped": skipped,
+			"duplicates": duplicates, "merged": batch.summary.Merged, "refreshed": progress.Refreshed,
+			"signup_tokens": signupTokens, "errors": errs, "done": true, "import": progress.Import,
+			"processed": progress.Processed, "failed": progress.Failed,
+		})
 	case http.MethodDelete:
 		selection, ok := readAccountEmailSelection(w, r, false)
 		if !ok {
@@ -256,14 +265,14 @@ type accountImportBatch struct {
 	summary     accountImportProgress
 }
 
-func (s *Server) runImportJob(ctx context.Context, id string, batch *accountImportBatch) (refreshed int, failures []map[string]any, resultErr error) {
+func (s *Server) runImportJob(ctx context.Context, id string, batch *accountImportBatch) (progress accountRefreshProgress, failures []map[string]any, resultErr error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	batch.jobID = id
-	results := make(chan *accountRefreshFailure, importFailureBatchSize)
+	results := make(chan *accountRefreshFailure, importProgressBatchSize)
 	stopped := make(chan error, 1)
 	go func() {
-		stopped <- s.trackImportProgress(id, results, &batch.summary, cancel)
+		stopped <- s.trackImportProgress(id, results, cancel)
 	}()
 	defer func() {
 		if recover() != nil {
@@ -275,15 +284,20 @@ func (s *Server) runImportJob(ctx context.Context, id string, batch *accountImpo
 		close(results)
 		if err := <-stopped; err != nil {
 			resultErr = err
+			batch.summary.Error = errImportCheckpoint.Error()
+			if errors.Is(err, errImportClosed) {
+				batch.summary.Error = importInterrupted
+			}
 		}
+		progress = s.accountRefreshJobs.takeImport(id, batch.summary)
 	}()
-	return s.finishImport(ctx, batch, func(a Account, err error) {
+	_, failures, resultErr = s.finishImport(ctx, batch, func(a Account, err error) {
 		var failure *accountRefreshFailure
 		if errors.Is(err, errImportClosed) {
 			cancel()
 		}
 		if err != nil {
-			failure = &accountRefreshFailure{Account: firstNonEmpty(ptrString(a.Email), fmt.Sprintf("账号 #%d", a.ID)), Error: accountFailureReason(err)}
+			failure = &accountRefreshFailure{Account: firstNonEmpty(ptrString(a.Email), fmt.Sprintf("账号 #%d", a.ID)), Error: accountRefreshFailureReason(err)}
 			if a.ID == 0 {
 				failure.Account = "导入记录"
 				failure.Error = "读取账号失败或账号已变更"
@@ -291,6 +305,7 @@ func (s *Server) runImportJob(ctx context.Context, id string, batch *accountImpo
 		}
 		results <- failure
 	})
+	return
 }
 
 func (s *Server) finishImport(ctx context.Context, batch *accountImportBatch, report func(Account, error)) (int, []map[string]any, error) {
@@ -345,7 +360,7 @@ func (s *Server) finishImport(ctx context.Context, batch *accountImportBatch, re
 			successful = append(successful, verifiedImportRow{id: id, email: row.targetEmail, refreshedAt: row.refreshedAt})
 			continue
 		}
-		errs = append(errs, map[string]any{"email": ptrString(items[i].Email), "error": accountFailureReason(result)})
+		errs = append(errs, map[string]any{"email": ptrString(items[i].Email), "error": accountRefreshFailureReason(result)})
 	}
 	if len(successful) != 0 && ctx.Err() != nil {
 		return refreshed, errs, ctx.Err()
@@ -928,7 +943,10 @@ func (s *Server) refreshAccountData(ctx context.Context, a Account, onToken func
 			// A rejected OAuth client only makes the account unusable when
 			// the account API has also rejected its current access token.
 			applyFailure = isOAuthClientRejection(refreshErr) || isIdentityVerificationError(refreshErr) || isAccountDeactivatedError(refreshErr)
-			return fmt.Errorf("oauth refresh after account authentication failure: %w", refreshErr)
+			return withAccountCheckDetails(fmt.Errorf("oauth refresh after account authentication failure: %w", refreshErr), err, refreshErr)
+		}
+		if refreshErr != nil {
+			err = withAccountCheckDetails(err, err, refreshErr)
 		}
 	}
 	if err == nil {
@@ -969,7 +987,7 @@ func (s *Server) recordRefreshFailureForJob(observed Account, err error, applyFa
 				current[i].LastRefreshAt == observed.LastRefreshAt && current[i].Status == observed.Status &&
 				current[i].StatusReason == observed.StatusReason && current[i].ImportPendingStatus == observed.ImportPendingStatus &&
 				ptrString(current[i].RateLimitedAt) == ptrString(observed.RateLimitedAt) && current[i].QuotaCheckedAt == observed.QuotaCheckedAt {
-				current[i].LastRefreshAt, current[i].LastRefreshError = nowISO(), accountFailureReason(err)
+				current[i].LastRefreshAt, current[i].LastRefreshError = nowISO(), accountRefreshFailureReason(err)
 				if current[i].ImportPendingStatus != "" {
 					current[i].LastError = current[i].LastRefreshError
 				}

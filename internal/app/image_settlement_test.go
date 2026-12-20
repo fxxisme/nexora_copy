@@ -2,10 +2,84 @@ package app
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 )
+
+func TestImageDispatchRotatesEligibleIdentities(t *testing.T) {
+	for _, backend := range []string{"sqlite", "postgres"} {
+		t.Run(backend, func(t *testing.T) {
+			dsn := ""
+			if backend == "postgres" {
+				dsn = postgresTestSchema(t)
+			}
+			store, err := openStore(t.TempDir(), backend, dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			now := time.Now().UTC()
+			recent := now.Add(-time.Minute).Format(time.RFC3339Nano)
+			old := now.Add(-time.Hour).Format(time.RFC3339Nano)
+			expired := "fixture." + base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"exp":%d}`, now.Add(-time.Hour).Unix()))) + ".fixture"
+			if err := store.SaveAccounts([]Account{
+				{AccessToken: expired, ExpiresAt: now.Add(time.Hour).Unix(), Quota: 3, LastSuccessAt: recent},
+				{AccessToken: "expired-metadata", ExpiresAt: now.Add(-time.Hour).UnixMilli(), Quota: 3},
+				{AccessToken: "unknown", ImageQuotaUnknown: true, LastSuccessAt: recent},
+				{AccessToken: "refresh-failed", Quota: 3, QuotaConfirmedAt: recent, LastRefreshError: "timeout", LastRefreshAt: nowISO()},
+				{AccessToken: "unverified", Quota: 3},
+				{AccessToken: "old", Quota: 3, LastSuccessAt: old},
+				{AccessToken: "confirmed", Quota: 3, QuotaConfirmedAt: recent, LastErrorAt: old, LastUsedAt: &old},
+				{AccessToken: "success", Quota: 3, LastSuccessAt: recent, LastUsedAt: &recent},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			// Rebuild the derived field from the old schema, including JWT
+			// precedence and the codec's numeric millisecond representation.
+			if _, err := store.db.Exec("ALTER TABLE app_account_records DROP COLUMN access_expires_unix"); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.migrateStructuredAccounts(); err != nil {
+				t.Fatal(err)
+			}
+			health, err := store.accountHealth(t.Context(), 1, now)
+			if err != nil || health.Available != 6 || health.FreeSlots != 6 {
+				t.Fatalf("health out of sync with eligibility: %+v err=%v", health, err)
+			}
+			seen := map[string]bool{}
+			for i := range 6 {
+				a, err := store.acquireImageAccount(t.Context(), false, "", seen, 1, time.Minute)
+				if err != nil || seen[accountImageKey(a)] || a.ImageQuotaUnknown != (i == 5) || a.AccessToken == expired || a.AccessToken == "expired-metadata" {
+					t.Fatalf("wrong eligible identity at position %d: %d err=%v", i, a.ID, err)
+				}
+				seen[accountImageKey(a)] = true
+				if err := store.releaseImageAccount(a); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := store.acquireImageAccount(t.Context(), false, "", seen, 1, time.Minute); !errors.Is(err, errNoImageAccount) {
+				t.Fatalf("selected an expired credential: %v", err)
+			}
+			id := store.LoadAccounts()[0].ID
+			if err := store.UpdateAccountByID(id, func(rows []Account) []Account {
+				rows[0].AccessToken = "updated"
+				return rows
+			}); err != nil {
+				t.Fatal(err)
+			}
+			a, err := store.acquireImageAccount(t.Context(), false, "", seen, 1, time.Minute)
+			if err != nil || a.ID != id {
+				t.Fatalf("updated credential still excluded: %v", err)
+			}
+			if err := store.releaseImageAccount(a); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
 
 func TestImageDispatchAndSettlement(t *testing.T) {
 	store := NewStore(t.TempDir())
@@ -33,8 +107,9 @@ func checkImageDispatchAndSettlement(t *testing.T, store *Store) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	const limit = 3 // The known balance, not the concurrency setting, must cap this account.
 	reserve := func() Account {
-		a, err := store.acquireImageAccount(t.Context(), false, "", nil, 2, time.Minute)
+		a, err := store.acquireImageAccount(t.Context(), false, "", nil, limit, time.Minute)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -43,6 +118,20 @@ func checkImageDispatchAndSettlement(t *testing.T, store *Store) {
 	a, b, fallback := reserve(), reserve(), reserve()
 	if a.AccessToken != "known" || b.ID != a.ID || fallback.AccessToken != "unknown" {
 		t.Fatal("wrong quota priority or busy fallback")
+	}
+	health, err := store.accountHealth(t.Context(), limit, time.Now())
+	if err != nil || health.Available != 1 || health.UsedSlots != 3 || health.FreeSlots != 2 {
+		t.Fatalf("reserved quota counted as free: %+v err=%v", health, err)
+	}
+	exclude := map[string]bool{accountImageKey(fallback): true}
+	if _, err := store.acquireImageAccount(t.Context(), false, "", exclude, limit, time.Minute); !errors.Is(err, errImageSlotsBusy) {
+		t.Fatalf("fully reserved balance should wait for settlement: %v", err)
+	}
+	if err := store.releaseImageAccount(b); err != nil {
+		t.Fatal(err)
+	}
+	if b = reserve(); b.ID != a.ID {
+		t.Fatal("an unsuccessful attempt must release its quota reservation")
 	}
 	if a.Password != nil || a.Mailbox != nil || a.FP["user-agent"] != "test" {
 		t.Fatal("invalid dispatch projection")

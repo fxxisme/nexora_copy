@@ -1,11 +1,12 @@
 package app
 
 import (
+	"context"
 	"strings"
 	"time"
 )
 
-func (s *Store) deleteExpiredTasks(cutoff time.Time) (int64, error) {
+func (s *Store) deleteExpiredTasks(ctx context.Context, cutoff time.Time) (int64, error) {
 	const terminal = "status IN ('success','partial_success','error','canceled')"
 	const batch = 250
 	var removed int64
@@ -17,7 +18,7 @@ func (s *Store) deleteExpiredTasks(cutoff time.Time) (int64, error) {
 			query += " AND (owner_id,id)>(" + s.placeholders(2, 1) + ")"
 			args = []any{owner, id}
 		}
-		rows, err := s.db.Query(query+" ORDER BY owner_id,id LIMIT 250", args...)
+		rows, err := s.db.QueryContext(ctx, query+" ORDER BY owner_id,id LIMIT 250", args...)
 		if err != nil {
 			return removed, err
 		}
@@ -32,7 +33,7 @@ func (s *Store) deleteExpiredTasks(cutoff time.Time) (int64, error) {
 			}
 			n++
 			// Legacy timestamps may have offsets or use the space-separated format.
-			if t, err := parseTimeAny(raw); err == nil && !t.After(cutoff) {
+			if t, err := parseTimeAny(raw); err == nil && t.Before(cutoff) {
 				tuples = append(tuples, "("+s.placeholders(3, len(args)+1)+")")
 				args = append(args, owner, id, raw)
 			}
@@ -41,7 +42,7 @@ func (s *Store) deleteExpiredTasks(cutoff time.Time) (int64, error) {
 			return removed, err
 		}
 		if len(args) > 0 {
-			res, err := s.db.Exec("DELETE FROM app_image_tasks WHERE "+terminal+" AND (owner_id,id,updated_at) IN (VALUES "+strings.Join(tuples, ",")+")", args...)
+			res, err := s.db.ExecContext(ctx, "DELETE FROM app_image_tasks WHERE "+terminal+" AND (owner_id,id,updated_at) IN (VALUES "+strings.Join(tuples, ",")+")", args...)
 			if err != nil {
 				return removed, err
 			}

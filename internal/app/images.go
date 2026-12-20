@@ -4,14 +4,13 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
-	"crypto/md5"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 )
@@ -31,129 +30,176 @@ func (s *Server) saveImageWithBaseURL(ctx context.Context, baseURL string, data 
 	return stored.Rel, stored.URL, err
 }
 
-// storeImage returns the exact bytes saved so inline API results match the
-// uploaded image. Reference images do not pass through this storage path.
+func writeStoredImageFile(ctx context.Context, path string, data []byte, staged bool) error {
+	defer imageBreakdown(ctx, "store_write_ms")()
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return err
+	}
+	if !staged {
+		return os.WriteFile(path, data, 0644)
+	}
+	tmp := path + ".tmp"
+	defer os.Remove(tmp)
+	if err := os.WriteFile(tmp, data, 0644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// Inline results match the immediately available copy. Dual storage compresses
+// only the remote copy, after the local file and its sync job are durable.
 func (s *Server) storeImage(ctx context.Context, baseURL string, data []byte) (storedImage, error) {
+	return s.storeImageResult(ctx, baseURL, upstreamImageResult{Bytes: data})
+}
+
+func newGeneratedImageEntry(ctx context.Context, result upstreamImageResult) imageStorageEntry {
+	now := time.Now()
+	requestID := traceIDFromContext(ctx)
+	base := requestID
+	// Text streams may unexpectedly return images after sending their headers.
+	// Keep their original trace for lookup, but never use an arbitrary ID as a path.
+	if !imageRequestIDPattern.MatchString(base) {
+		base = newImageRequestID(now)
+	}
+	imageID := fmt.Sprintf("task_%s-%d", base, max(1, result.outputNumber))
+	return imageStorageEntry{
+		RequestID: firstNonEmpty(requestID, base), ImageID: imageID,
+		Rel:  imageID + imageFileExtension(result.Bytes),
+		Size: int64(len(result.Bytes)), CreatedAt: now.Format(time.RFC3339),
+	}
+}
+
+func (s *Server) storeImageResult(ctx context.Context, baseURL string, result upstreamImageResult) (storedImage, error) {
+	return s.storeOwnedImageResult(ctx, baseURL, result, nil, false)
+}
+
+func (s *Server) storeOwnedImageResult(ctx context.Context, baseURL string, result upstreamImageResult, id *Identity, isEdit bool) (storedImage, error) {
+	defer imageStage(ctx, "store_ms")()
+	data := result.Bytes
+	entry := newGeneratedImageEntry(ctx, result)
+	if id != nil {
+		entry.OwnerID = id.ID
+	}
+	entry.IsEdit = isEdit
+	rel := entry.Rel
 	settings := s.imageStorageSettings()
+	if s.imageSyncWake != nil && (settings.Mode == "both" || settings.Mode == "r2_both" ||
+		settings.Mode == "local" && settings.CompressGeneratedBeforeUpload && generatedPNG(data)) {
+		return s.queueStoredImage(ctx, settings, baseURL, entry, data)
+	}
+	data, err := settings.prepareGeneratedImage(ctx, data, result.preparedPNG)
+	if err != nil {
+		return storedImage{}, imageDeadline(err, "image_storage_timeout", "压缩生成图片")
+	}
 	webdav := settings.Mode == "webdav" || settings.Mode == "both"
 	r2 := settings.Mode == "r2" || settings.Mode == "r2_both"
-	if webdav || r2 {
-		data = compressPNGForUpload(ctx, data)
-	}
-	s.maybeCleanupOldImages()
-	sum := md5.Sum(data)
-	relDir := filepath.Join(time.Now().Format("2006"), time.Now().Format("01"), time.Now().Format("02"))
-	name := fmt.Sprintf("%d_%x%s", time.Now().Unix(), sum, imageFileExtension(data))
-	rel := filepath.ToSlash(filepath.Join(relDir, name))
 	if settings.Mode == "local" || settings.Mode == "both" || settings.Mode == "r2_both" {
-		path := filepath.Join(s.imagesDir, relDir, name)
-		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-			return storedImage{}, err
-		}
-		if err := os.WriteFile(path, data, 0644); err != nil {
+		path := filepath.Join(s.imagesDir, rel)
+		if err := writeStoredImageFile(ctx, path, data, false); err != nil {
 			return storedImage{}, err
 		}
 	}
-	if webdav {
-		if err := settings.put(ctx, rel, data); err != nil {
-			return storedImage{}, err
+	if webdav || r2 {
+		put := settings.put
+		if r2 {
+			put = settings.r2Put
+		}
+		endRemote := imageBreakdown(ctx, "store_remote_ms")
+		err := put(ctx, rel, data)
+		endRemote()
+		if err != nil {
+			return storedImage{}, imageDeadline(err, "image_storage_timeout", "保存生成图片")
 		}
 	}
-	if r2 {
-		if err := settings.r2Put(ctx, rel, data); err != nil {
-			return storedImage{}, err
-		}
-	}
-	entry := imageStorageEntry{Rel: rel, Size: int64(len(data)), CreatedAt: time.Now().Format(time.RFC3339), WebDAV: webdav, R2: r2}
+	entry.Size, entry.WebDAV, entry.R2 = int64(len(data)), webdav, r2
 	if r2 {
 		entry.R2Key = settings.r2Key(rel)
 	}
-	if err := s.updateImageIndex(rel, &entry); err != nil {
+	endIndex := imageBreakdown(ctx, "store_index_ms")
+	err = s.updateImageIndex(rel, &entry)
+	endIndex()
+	if err != nil {
 		return storedImage{}, err
 	}
 	return storedImage{Rel: rel, URL: s.imageURLForEntry(baseURL, rel, entry), Data: data}, nil
 }
-func (s *Server) recordOwner(id *Identity, rel string) {
-	if id == nil {
-		return
+
+func (s *Server) cleanupOldImages(ctx context.Context, cutoff time.Time) (int, error) {
+	if s.imagesDir == "" {
+		return 0, nil
 	}
-	_ = s.store.UpdateOwners(func(owners map[string]string) map[string]string {
-		owners[rel] = id.ID
-		return owners
-	})
-}
-func (s *Server) recordPrompt(rel, prompt string, isEdit bool) {
-	_ = s.store.UpdatePrompts(func(ps map[string]map[string]any) map[string]map[string]any {
-		ps[rel] = map[string]any{"prompt": prompt, "is_edit": isEdit, "created_at": time.Now().Unix()}
-		return ps
-	})
-}
-func (s *Server) maybeCleanupOldImages() {
-	s.imageCleanupMu.Lock()
-	if time.Since(s.lastImageCleanup) < time.Hour {
-		s.imageCleanupMu.Unlock()
-		return
+	pending, err := s.store.pendingImageSyncPaths(ctx)
+	if err != nil {
+		return 0, err
 	}
-	s.lastImageCleanup = time.Now()
-	s.imageCleanupMu.Unlock()
-	s.cleanupOldImages()
-}
-func (s *Server) cleanupOldImages() int {
-	days := s.cfg.ImageRetentionDays
-	if days <= 0 {
-		days = 30
-	}
-	cutoff := time.Now().Add(-time.Duration(days) * 24 * time.Hour)
-	protected := map[string]bool{}
-	if s.cfg.CleanupProtectGallery {
-		for _, it := range s.store.LoadGallery() {
-			if rel := relClean(it.ImageRel); rel != "" {
-				protected[rel] = true
-			}
-		}
-	}
-	if s.cfg.CleanupProtectUserImages {
-		for rel, owner := range s.store.LoadOwners() {
-			owner = strings.ToLower(strings.TrimSpace(owner))
-			if rel = relClean(rel); rel != "" && owner != "" && owner != "admin" && owner != "__admin__" {
-				protected[rel] = true
-			}
-		}
-	}
+	var dirs []string
 	removed := 0
-	_ = filepath.WalkDir(s.imagesDir, func(path string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+	var firstErr error
+	err = filepath.WalkDir(s.imagesDir, func(path string, d os.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil {
+			if !os.IsNotExist(err) && firstErr == nil {
+				firstErr = err
+			}
 			return nil
 		}
-		st, err := d.Info()
-		if err != nil || st.ModTime().After(cutoff) {
+		if d.IsDir() {
+			if path != s.imagesDir {
+				dirs = append(dirs, path)
+			}
+			return nil
+		}
+		if !d.Type().IsRegular() || !isImageFile(path) {
 			return nil
 		}
 		rel, err := filepath.Rel(s.imagesDir, path)
-		if err == nil && protected[filepath.ToSlash(rel)] {
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		if pending[rel] {
 			return nil
 		}
-		if os.Remove(path) == nil {
-			removed++
+		st, err := d.Info()
+		if err != nil {
+			if !os.IsNotExist(err) && firstErr == nil {
+				firstErr = err
+			}
+			return nil
+		}
+		if !st.ModTime().Before(cutoff) {
+			return nil
+		}
+		unlock, err := s.imageSyncLocks.acquire(ctx, rel)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		if err := os.Remove(path); err != nil {
+			if !os.IsNotExist(err) && firstErr == nil {
+				firstErr = err
+			}
+			return nil
+		}
+		removed++
+		if err := s.store.forgetExpiredLocal(rel); err != nil && firstErr == nil {
+			firstErr = err
 		}
 		return nil
 	})
-	// 清理空目录，深目录优先
-	dirs := []string{}
-	_ = filepath.WalkDir(s.imagesDir, func(path string, d os.DirEntry, err error) error {
-		if err == nil && d.IsDir() && path != s.imagesDir {
-			dirs = append(dirs, path)
+	if err != nil {
+		return removed, err
+	}
+	// WalkDir visits parents first; reverse the list to remove empty directories.
+	for i := len(dirs) - 1; i >= 0; i-- {
+		if ctx.Err() != nil {
+			return removed, ctx.Err()
 		}
-		return nil
-	})
-	sort.Slice(dirs, func(i, j int) bool { return len(dirs[i]) > len(dirs[j]) })
-	for _, d := range dirs {
-		_ = os.Remove(d)
+		_ = os.Remove(dirs[i])
 	}
-	if removed > 0 && s.logSvc != nil {
-		s.logSvc.add("system", "清理旧图片", map[string]any{"removed": removed, "retention_days": days})
-	}
-	return removed
+	return removed, firstErr
 }
 
 func relFromURL(u string) string {
@@ -191,46 +237,36 @@ func (s *Server) imagePath(rel string) (string, error) {
 	return target, nil
 }
 
-func (s *Server) listImages(r *http.Request, ownerFilter string) map[string]any {
-	owners := s.store.LoadOwners()
-	prompts := s.store.LoadPrompts()
-	tags := s.store.LoadTags()
-	items := []map[string]any{}
-	indexed := s.imageIndex()
-	seen := map[string]bool{}
-	appendItem := func(rel string, size int64, createdAt string, local bool, entry imageStorageEntry) {
-		owner := owners[rel]
-		if ownerFilter != "" && ((ownerFilter == "__unowned__" && owner != "") || (ownerFilter != "__unowned__" && owner != ownerFilter)) {
+func (s *Server) listImages(r *http.Request, owner string) map[string]any {
+	result, err := s.imagePage(r, owner)
+	if err != nil {
+		log.Printf("list images: %v", err)
+		return map[string]any{"items": []map[string]any{}}
+	}
+	return result
+}
+func (s *Server) writeImagePage(w http.ResponseWriter, r *http.Request, owner string) {
+	f := imageFilter(r, owner)
+	if _, _, err := s.store.imageFilterSQL(f); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	if r.URL.Path == "/api/images" && r.URL.Query().Get("paths_only") == "true" {
+		paths, err := s.store.imagePaths(r.Context(), f)
+		if err != nil {
+			writeErr(w, 500, "读取图片路径失败")
 			return
 		}
-		pr := prompts[rel]
-		url := s.imageURLForEntry(s.baseURL(r), rel, entry)
-		items = append(items, map[string]any{"rel": rel, "path": rel, "name": filepath.Base(rel), "date": createdAt[:10], "size": size, "url": url, "thumbnail_url": url, "created_at": createdAt, "tags": tags[rel], "owner_id": owner, "prompt": strAny(pr["prompt"], ""), "storage": imageStorageMode(local, entry)})
+		writeJSON(w, 200, map[string]any{"paths": paths})
+		return
 	}
-	filepath.WalkDir(s.imagesDir, func(path string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !isImageFile(path) {
-			return nil
-		}
-		rel, _ := filepath.Rel(s.imagesDir, path)
-		rel = filepath.ToSlash(rel)
-		seen[rel] = true
-		st, err := d.Info()
-		if err == nil {
-			appendItem(rel, st.Size(), st.ModTime().Format(time.RFC3339), true, indexed[rel])
-		}
-		return nil
-	})
-	for rel, entry := range indexed {
-		if !seen[rel] && (entry.WebDAV || entry.R2) && isImageFile(rel) {
-			createdAt := entry.CreatedAt
-			if len(createdAt) < 10 {
-				createdAt = time.Now().Format(time.RFC3339)
-			}
-			appendItem(rel, entry.Size, createdAt, false, entry)
-		}
+	result, err := s.imagePage(r, owner)
+	if err != nil {
+		log.Printf("list images: %v", err)
+		writeErr(w, 500, "读取图片失败")
+		return
 	}
-	sort.Slice(items, func(i, j int) bool { return strAny(items[i]["created_at"], "") > strAny(items[j]["created_at"], "") })
-	return map[string]any{"items": items}
+	writeJSON(w, 200, result)
 }
 
 func imageStorageMode(local bool, entry imageStorageEntry) string {
@@ -252,7 +288,7 @@ func (s *Server) handleImages(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAdmin(w, r); !ok {
 		return
 	}
-	writeJSON(w, 200, s.listImages(r, r.URL.Query().Get("owner")))
+	s.writeImagePage(w, r, r.URL.Query().Get("owner"))
 }
 func (s *Server) handleMyImages(w http.ResponseWriter, r *http.Request) {
 	id, ok := s.requireIdentity(w, r)
@@ -263,22 +299,51 @@ func (s *Server) handleMyImages(w http.ResponseWriter, r *http.Request) {
 	if id.Role == "admin" {
 		owner = "admin"
 	}
-	writeJSON(w, 200, s.listImages(r, owner))
+	s.writeImagePage(w, r, owner)
 }
 func (s *Server) handleImageOwners(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAdmin(w, r); !ok {
 		return
 	}
-	owners := s.store.LoadOwners()
-	counts := map[string]int{}
-	for _, o := range owners {
-		counts[o]++
+	rows, err := s.store.db.QueryContext(r.Context(), `SELECT owner_id,COUNT(*) FROM app_image_index WHERE listed=TRUE GROUP BY owner_id`)
+	if err != nil {
+		writeErr(w, 500, "读取图片归属失败")
+		return
 	}
-	items := []map[string]any{{"id": "__admin__", "name": "管理员", "deleted": false, "count": counts["admin"]}, {"id": "__unowned__", "name": "未归属", "deleted": false, "count": 0}}
-	for _, k := range s.store.LoadAuthKeys() {
-		if k.Role == "user" {
-			items = append(items, map[string]any{"id": k.ID, "name": k.Name, "deleted": false, "count": counts[k.ID]})
+	defer rows.Close()
+	counts := map[string]int{}
+	for rows.Next() {
+		var owner string
+		var count int
+		if err = rows.Scan(&owner, &count); err != nil {
+			writeErr(w, 500, "读取图片归属失败")
+			return
 		}
+		counts[owner] += count
+	}
+	if rows.Err() != nil {
+		writeErr(w, 500, "读取图片归属失败")
+		return
+	}
+	rows.Close()
+	items := []map[string]any{{"id": "__admin__", "name": "管理员", "deleted": false, "count": counts["admin"]}, {"id": "__unowned__", "name": "未归属", "deleted": false, "count": counts[""]}}
+	users, err := s.store.db.QueryContext(r.Context(), `SELECT key_id,name FROM app_auth_keys WHERE role='user' ORDER BY ordinal,key_id`)
+	if err != nil {
+		writeErr(w, 500, "读取用户失败")
+		return
+	}
+	defer users.Close()
+	for users.Next() {
+		var id, name string
+		if err = users.Scan(&id, &name); err != nil {
+			writeErr(w, 500, "读取用户失败")
+			return
+		}
+		items = append(items, map[string]any{"id": id, "name": name, "deleted": false, "count": counts[id]})
+	}
+	if users.Err() != nil {
+		writeErr(w, 500, "读取用户失败")
+		return
 	}
 	writeJSON(w, 200, map[string]any{"items": items})
 }
@@ -293,15 +358,22 @@ func (s *Server) handleImageDelete(w http.ResponseWriter, r *http.Request) {
 	if !readBody(w, r, &b) {
 		return
 	}
-	owners := s.store.LoadOwners()
 	removed := 0
 	for _, p := range b.Paths {
 		rel, err := safeImageRel(p)
 		if err != nil {
 			continue
 		}
-		if id.Role != "admin" && owners[rel] != id.ID {
-			continue
+		if id.Role != "admin" {
+			var owned bool
+			err := s.store.db.QueryRowContext(r.Context(), "SELECT EXISTS(SELECT 1 FROM app_image_index WHERE rel="+s.store.bind(1)+" AND owner_id="+s.store.bind(2)+")", rel, id.ID).Scan(&owned)
+			if err != nil {
+				writeErr(w, 500, "读取图片归属失败")
+				return
+			}
+			if !owned {
+				continue
+			}
 		}
 		path, err := s.imagePath(rel)
 		if err != nil {
@@ -318,14 +390,12 @@ func (s *Server) handleImageDelete(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := s.deleteStoredImage(r.Context(), rel); err == nil {
 			removed++
-			delete(owners, rel)
+
 		} else {
-			_ = s.store.SaveOwners(owners)
 			writeErr(w, http.StatusBadGateway, err.Error())
 			return
 		}
 	}
-	_ = s.store.SaveOwners(owners)
 	writeJSON(w, 200, map[string]any{"removed": removed})
 }
 func (s *Server) handleImageDownload(w http.ResponseWriter, r *http.Request) {
@@ -388,19 +458,26 @@ func (s *Server) handleImageTags(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAdmin(w, r); !ok {
 		return
 	}
-	tags := s.store.LoadTags()
 	if r.Method == http.MethodGet {
-		set := map[string]bool{}
-		for _, ts := range tags {
-			for _, t := range ts {
-				set[t] = true
-			}
+		rows, err := s.store.db.QueryContext(r.Context(), "SELECT DISTINCT tag FROM app_image_tags ORDER BY tag")
+		if err != nil {
+			writeErr(w, 500, "读取标签失败")
+			return
 		}
+		defer rows.Close()
 		arr := []string{}
-		for t := range set {
-			arr = append(arr, t)
+		for rows.Next() {
+			var tag string
+			if err := rows.Scan(&tag); err != nil {
+				writeErr(w, 500, "读取标签失败")
+				return
+			}
+			arr = append(arr, tag)
 		}
-		sort.Strings(arr)
+		if rows.Err() != nil {
+			writeErr(w, 500, "读取标签失败")
+			return
+		}
 		writeJSON(w, 200, map[string]any{"tags": arr})
 		return
 	}
@@ -412,8 +489,16 @@ func (s *Server) handleImageTags(w http.ResponseWriter, r *http.Request) {
 		if !readBody(w, r, &b) {
 			return
 		}
-		tags[relClean(b.Path)] = b.Tags
-		_ = s.store.SaveTags(tags)
+		rel, err := safeImageRel(b.Path)
+		if err != nil {
+			writeErr(w, 400, "无效图片路径")
+			return
+		}
+		b.Tags = unique(b.Tags)
+		if err = s.store.setImageTags(r.Context(), rel, b.Tags); err != nil {
+			writeErr(w, 500, "保存标签失败")
+			return
+		}
 		writeJSON(w, 200, map[string]any{"ok": true, "tags": b.Tags})
 		return
 	}
@@ -424,19 +509,15 @@ func (s *Server) handleImageTagDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tag, _ := url.PathUnescape(strings.TrimPrefix(r.URL.Path, "/api/images/tags/"))
-	tags := s.store.LoadTags()
-	n := 0
-	for rel, ts := range tags {
-		out := []string{}
-		for _, t := range ts {
-			if t == tag {
-				n++
-			} else {
-				out = append(out, t)
-			}
-		}
-		tags[rel] = out
+	res, err := s.store.db.ExecContext(r.Context(), "DELETE FROM app_image_tags WHERE tag="+s.store.bind(1), tag)
+	if err != nil {
+		writeErr(w, 500, "删除标签失败")
+		return
 	}
-	_ = s.store.SaveTags(tags)
+	n, err := res.RowsAffected()
+	if err != nil {
+		writeErr(w, 500, "删除标签失败")
+		return
+	}
 	writeJSON(w, 200, map[string]any{"ok": true, "removed_from": n})
 }

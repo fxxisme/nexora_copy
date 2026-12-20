@@ -1,4 +1,5 @@
 import { httpRequest, request } from "@/lib/request";
+import { readImportProgress } from "@/lib/account-import";
 import webConfig from "@/constants/common-env";
 import { getStoredAuthKey } from "@/store/auth";
 
@@ -153,6 +154,7 @@ export type Account = {
   password_status?: "confirmed" | "unverified";
   registration_completed?: boolean;
   refresh_token?: string | null;
+  has_refresh_token?: boolean;
   id_token?: string | null;
   created_at?: string | null;
   updated_at?: string | null;
@@ -239,10 +241,13 @@ export type SettingsConfig = {
   };
   refresh_account_interval_minute?: number | string;
   log_retention_days?: number | string;
-  image_retention_days?: number | string;
-  cleanup_protect_gallery?: boolean;
-  cleanup_protect_user_images?: boolean;
+  image_account_remote_preflight?: boolean;
+  image_success_cooldown_secs?: number | string;
+  image_candidate_limit?: number | string;
   image_account_retries?: number | string;
+  image_queue_timeout_secs?: number | string;
+  image_result_timeout_secs?: number | string;
+  image_batch_concurrency?: number | string;
   image_poll_timeout_secs?: number | string;
   image_upload_timeout_secs?: number | string;
   image_poll_interval_secs?: number | string;
@@ -260,6 +265,7 @@ export type SettingsConfig = {
 export type ImageStorageSettings = {
   enabled: boolean;
   compress_reference_before_upload?: boolean;
+  compress_generated_before_upload?: boolean;
   /** @deprecated Older servers returned a single switch for both uploads. */
   compress_before_upload?: boolean;
   mode: "local" | "webdav" | "both" | "r2" | "r2_both";
@@ -344,6 +350,9 @@ export type BackupDetail = {
 
 export type ManagedImage = {
   rel: string;
+  request_id?: string;
+  has_log?: boolean;
+  image_id?: string;
   path?: string;
   name: string;
   date: string;
@@ -358,7 +367,7 @@ export type ManagedImage = {
   // 后端在 list_images 里打的标记：true 表示该 owner_id 落在 admin 集合里。
   // 前端用它把 badge 显示成"管理员"，避免暴露具体 admin 密钥 id。
   is_admin_owner?: boolean;
-  // 生成时记下来的 prompt 原文（image_prompts.json）。老数据为空字符串。
+  // 来自对应调用日志的原始提示词；日志清理后为空。
   // 给"我的作品"页一键复用 / 发布画廊用；为空时前端弹窗手填。
   prompt?: string;
 };
@@ -666,19 +675,30 @@ export function previewAccounts(tokens: string[], sourceType: string, accountRec
   });
 }
 
-export type ImportHistoryRow = AccountRefreshProgress & {started:number; updated:number};
-export function importHistory(page:number) {
-  return httpRequest<{items:ImportHistoryRow[]; more:boolean}>(`/api/accounts/import/history?page=${page}`);
-}
-export function importFailures(id:string,page:number) {
-  return httpRequest<{items:AccountRefreshProgress["errors"]; more:boolean}>(`/api/accounts/import/history?id=${encodeURIComponent(id)}&page=${page}`);
-}
+export type AccountImportStream = {
+  initial: AccountRefreshProgress;
+  updates: AsyncGenerator<AccountRefreshProgress>;
+};
 
-export async function createAccounts(tokens: string[], sourceType = "web", accountRecords: AccountImportRecord[] = []) {
-  return httpRequest<AccountMutationResponse>("/api/accounts/import?compact=1&async=1", {
-    method: "POST",
-    body: { tokens, source_type: sourceType, account_records: accountRecords },
-  });
+export async function createAccounts(tokens: string[], sourceType = "web", accountRecords: AccountImportRecord[] = []): Promise<AccountMutationResponse & { stream?: AccountImportStream }> {
+  const response = await request.post<ReadableStream<Uint8Array>>(
+    "/api/accounts/import?compact=1&async=1&stream=1",
+    { tokens, source_type: sourceType, account_records: accountRecords },
+    { adapter: "fetch", responseType: "stream" },
+  );
+  if (!response.data) throw new Error("未收到导入进度");
+  // Servers predating streamed progress respond with a single JSON object.
+  if (!String(response.headers["content-type"]).includes("application/x-ndjson")) {
+    return new Response(response.data).json();
+  }
+  const updates = readImportProgress(response.data);
+  const first = await updates.next();
+  if (first.done) throw new Error("未收到导入进度");
+  const initial = first.value;
+  return {
+    progress_id: initial.progress_id, total: initial.total, signup_tokens: initial.signup_tokens,
+    items: [], stream: { initial, updates },
+  };
 }
 
 export async function deleteAccounts(emails: string[]) {
@@ -1006,29 +1026,33 @@ export function getBackupDownloadUrl(key: string) {
   return `/api/backups/download?${params.toString()}`;
 }
 
-export async function fetchManagedImages(filters: { start_date?: string; end_date?: string; owner?: string }) {
+type ImageFilters = { start_date?: string; end_date?: string; owner?: string; tags?: string[]; request_id?: string };
+type ImagePage = { items: ManagedImage[]; total: number; page: number; page_size: number; has_more: boolean };
+
+function imageParams(filters: ImageFilters & { page?: number; page_size?: number }) {
   const params = new URLSearchParams();
   if (filters.start_date) params.set("start_date", filters.start_date);
   if (filters.end_date) params.set("end_date", filters.end_date);
   if (filters.owner) params.set("owner", filters.owner);
-  return httpRequest<{ items: ManagedImage[]; groups: Array<{ date: string; items: ManagedImage[] }> }>(
-    `/api/images${params.toString() ? `?${params.toString()}` : ""}`,
-  );
+  if (filters.request_id) params.set("request_id", filters.request_id);
+  if (filters.page) params.set("page", String(filters.page));
+  if (filters.page_size) params.set("page_size", String(filters.page_size));
+  for (const tag of filters.tags ?? []) params.append("tag", tag);
+  return params;
 }
 
-/**
- * 拉登录用户自己的图。后端按 identity.id 自动过滤 image_owners.json：
- *  - user 角色：只返回 owner == 自己的图
- *  - admin 角色：返回所有 admin 生成的图（owner=__admin__ 桶）
- * 给 web "我的作品" 页用，跟 Android 端 listMyImages 同一接口。
- */
-export async function fetchMyWorks(filters: { start_date?: string; end_date?: string } = {}) {
-  const params = new URLSearchParams();
-  if (filters.start_date) params.set("start_date", filters.start_date);
-  if (filters.end_date) params.set("end_date", filters.end_date);
-  return httpRequest<{ items: ManagedImage[]; groups: Array<{ date: string; items: ManagedImage[] }> }>(
-    `/api/me/images${params.toString() ? `?${params.toString()}` : ""}`,
-  );
+export function fetchManagedImages(filters: ImageFilters & { page: number; page_size: number }) {
+  return httpRequest<ImagePage>(`/api/images?${imageParams(filters)}`);
+}
+
+export function fetchMatchingImagePaths(filters: ImageFilters) {
+  const params = imageParams(filters);
+  params.set("paths_only", "true");
+  return httpRequest<{ paths: string[] }>(`/api/images?${params}`);
+}
+
+export function fetchMyWorks(filters: { start_date?: string; end_date?: string; page?: number; page_size?: number } = {}) {
+  return httpRequest<ImagePage>(`/api/me/images?${imageParams(filters)}`);
 }
 
 export async function fetchImageOwners() {
@@ -1082,14 +1106,30 @@ export async function deleteImageTag(tag: string) {
   });
 }
 
-export type SystemLogFilters = { type?: string; start_date?: string; end_date?: string; q?: string };
+export type SystemLogFilters = { type?: string; start_date?: string; end_date?: string; q?: string; request_id?: string; error_code?: string };
 
-export async function fetchSystemLogs(filters: SystemLogFilters & { page?: number; page_size?: number; cursor?: string; direction?: "prev" | "next" }) {
+export function imageRequestIdFromSearch(search: string) {
+  const imageRequest = search.match(/(?:^|\/)(?:task_)?(\d{14}[a-f0-9]{26})(?:-[1-9]\d*(?:\.(?:png|jpe?g|webp|gif))?)?(?:[?#].*)?$/);
+  return imageRequest?.[1];
+}
+
+function logParams(filters: SystemLogFilters) {
   const params = new URLSearchParams();
   if (filters.type) params.set("type", filters.type);
   if (filters.start_date) params.set("start_date", filters.start_date);
   if (filters.end_date) params.set("end_date", filters.end_date);
-  if (filters.q) params.set("q", filters.q);
+  if (filters.error_code) params.set("error_code", filters.error_code);
+  const search = filters.q?.trim() ?? "";
+  const imageRequest = imageRequestIdFromSearch(search);
+  if (filters.request_id) params.set("request_id", filters.request_id);
+  else if (imageRequest) params.set("request_id", imageRequest);
+  else if (/^[a-f0-9]{32}$/.test(search)) params.set("request_id", search);
+  else if (search) params.set("q", search);
+  return params;
+}
+
+export async function fetchSystemLogs(filters: SystemLogFilters & { page?: number; page_size?: number; cursor?: string; direction?: "prev" | "next" }) {
+  const params = logParams(filters);
   if (filters.page) params.set("page", String(filters.page));
   if (filters.page_size) params.set("page_size", String(filters.page_size));
   if (filters.cursor) params.set("cursor", filters.cursor);
@@ -1098,11 +1138,8 @@ export async function fetchSystemLogs(filters: SystemLogFilters & { page?: numbe
 }
 
 export async function fetchSystemLogIds(filters: SystemLogFilters) {
-  const params = new URLSearchParams({ ids_only: "true" });
-  if (filters.type) params.set("type", filters.type);
-  if (filters.start_date) params.set("start_date", filters.start_date);
-  if (filters.end_date) params.set("end_date", filters.end_date);
-  if (filters.q) params.set("q", filters.q);
+  const params = logParams(filters);
+  params.set("ids_only", "true");
   return httpRequest<{ ids: string[] }>(`/api/logs?${params.toString()}`);
 }
 
@@ -1596,7 +1633,7 @@ export async function publishGalleryItem(body: {
 }
 
 /**
- * 批量查"哪些 rel 发过画廊"。给"我的作品"页 / admin 图片管理页 reload 时
+ * 批量查"哪些 rel 发过画廊"。给"我的作品"页 / 管理员日志图片视图 reload 时
  * 一次播种 publishStates，否则刷新后角标会丢（state 是前端 Map，重 mount 即清空）。
  *
  * 后端只返回查到记录的 rel，未发布的 rel 不在 items key 里。
@@ -1640,9 +1677,9 @@ export type ChatAccountType = string;
 export type ChatAccountTypeItem = ChatAccountType | { type?: string; label?: string };
 
 export type ChatStreamEvent =
-  | { type: "conversation.id"; conversation_id: string; upstream_conversation_id?: string; message_id?: string; current_node?: string; upstream_account_token?: string }
+  | { type: "conversation.id"; conversation_id: string; upstream_conversation_id?: string; message_id?: string; current_node?: string }
   | { type: "delta"; text: string; conversation_id?: string; upstream_conversation_id?: string; message_id?: string; current_node?: string }
-  | { type: "done"; conversation_id?: string; upstream_conversation_id?: string; message_id?: string; current_node?: string; upstream_account_token?: string }
+  | { type: "done"; conversation_id?: string; upstream_conversation_id?: string; message_id?: string; current_node?: string }
   | { type: "error"; message: string };
 
 export type ChatConversation = {
@@ -1650,12 +1687,16 @@ export type ChatConversation = {
   title: string;
   messages: ChatPersistedMessage[];
   upstream_conversation_id: string;
-  created_at: number;
-  updated_at: number;
+  created_at: string | number;
+  updated_at: string | number;
 };
 
 export async function listChatConversations() {
-  return httpRequest<{ items: ChatConversation[] }>("/api/chat/conversations");
+  return httpRequest<{ items: Omit<ChatConversation, "messages">[] }>("/api/chat/conversations?summary=true");
+}
+
+export function fetchChatConversation(id: string) {
+  return httpRequest<{ item: ChatConversation }>(`/api/chat/conversations/${encodeURIComponent(id)}`);
 }
 
 export async function fetchChatAccountTypes() {
@@ -1699,17 +1740,16 @@ function normalizeChatStreamEvent(payload: unknown): ChatStreamEvent | null {
   const upstreamConversationId = typeof item.upstream_conversation_id === "string" ? item.upstream_conversation_id : undefined;
   const messageId = typeof item.message_id === "string" ? item.message_id : undefined;
   const currentNode = typeof item.current_node === "string" ? item.current_node : undefined;
-  const upstreamAccountToken = typeof item.upstream_account_token === "string" ? item.upstream_account_token : undefined;
 
   if (type === "conversation.id") {
-    return { type: "conversation.id", conversation_id: conversationId || upstreamConversationId || "", upstream_conversation_id: upstreamConversationId, message_id: messageId, current_node: currentNode, upstream_account_token: upstreamAccountToken };
+    return { type: "conversation.id", conversation_id: conversationId || upstreamConversationId || "", upstream_conversation_id: upstreamConversationId, message_id: messageId, current_node: currentNode };
   }
   if (type === "delta" || type === "conversation.delta") {
     const text = typeof item.delta === "string" ? item.delta : typeof item.text === "string" ? item.text : "";
     return { type: "delta", text, conversation_id: conversationId, upstream_conversation_id: upstreamConversationId, message_id: messageId, current_node: currentNode };
   }
   if (type === "done" || type === "conversation.done") {
-    return { type: "done", conversation_id: conversationId, upstream_conversation_id: upstreamConversationId, message_id: messageId, current_node: currentNode, upstream_account_token: upstreamAccountToken };
+    return { type: "done", conversation_id: conversationId, upstream_conversation_id: upstreamConversationId, message_id: messageId, current_node: currentNode };
   }
   if (type === "error" || type === "conversation.error") {
     const message = typeof item.message === "string" ? item.message : typeof item.error === "string" ? item.error : "对话失败";
@@ -1725,6 +1765,7 @@ export async function* streamChat(
     size?: string;
     resolution?: string;
     conversation_id?: string;
+    conversation_local_id?: string;
     force_switch_account?: boolean;
     account_type?: ChatAccountType;
   },

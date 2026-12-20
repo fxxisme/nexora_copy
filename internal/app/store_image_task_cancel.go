@@ -61,13 +61,13 @@ func (s *Store) cancelImageTasks(identity Identity, ids []string) ([]string, []i
 			continue
 		}
 		if !task.QuotaSettled && task.ChargedCount > 0 && task.OwnerID != "admin" {
-			key, ok, err := s.loadAuthKeyTx(tx, task.OwnerID)
+			key, ok, err := s.loadQuotaTx(tx, task.OwnerID)
 			if err != nil {
 				return nil, nil, nil, nil, err
 			}
 			if ok {
 				updateImageTaskQuota(&key, task.ChargedCount, true)
-				if err := s.saveAuthKeyTx(tx, key); err != nil {
+				if err := s.saveQuotaTx(tx, key); err != nil {
 					return nil, nil, nil, nil, err
 				}
 			}

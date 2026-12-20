@@ -166,7 +166,7 @@ func TestSettingsKeepDeploymentParametersOutOfJSON(t *testing.T) {
 		"auth-key": "old-admin", "DATABASE_URL": "deployment-only",
 		"CHATGPT2API_IMAGE_TASK_WORKERS": 16, "custom_business": true,
 	}}}
-	request := httptest.NewRequest(http.MethodPost, "/api/settings", strings.NewReader(`{"base_url":"https://images.example.test","image_retention_days":30}`))
+	request := httptest.NewRequest(http.MethodPost, "/api/settings", strings.NewReader(`{"base_url":"https://images.example.test","log_retention_days":7,"image_retention_days":30,"cleanup_protect_gallery":true,"cleanup_protect_user_images":true}`))
 	request.Header.Set("Authorization", "Bearer admin-key")
 	response := httptest.NewRecorder()
 	s.handleSettings(response, request)
@@ -174,6 +174,14 @@ func TestSettingsKeepDeploymentParametersOutOfJSON(t *testing.T) {
 		t.Fatalf("save business settings: HTTP %d", response.Code)
 	}
 	saved := readJSONFile(filepath.Join(root, "config.json"), map[string]any{})
+	if saved["log_retention_days"] != float64(7) || s.cfg.LogRetentionDays != 7 {
+		t.Fatal("shared retention was not saved")
+	}
+	for _, key := range []string{"image_retention_days", "cleanup_protect_gallery", "cleanup_protect_user_images"} {
+		if _, exists := saved[key]; exists || strings.Contains(response.Body.String(), key) {
+			t.Fatalf("obsolete setting %s was saved or returned", key)
+		}
+	}
 	for key := range saved {
 		if isDeploymentConfigKey(key) {
 			t.Fatalf("deployment parameter %s was persisted", key)

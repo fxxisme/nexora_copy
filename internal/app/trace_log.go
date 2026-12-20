@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"reflect"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -18,6 +19,44 @@ type traceContextKey struct{}
 
 func newTraceID() string {
 	return randID(16)
+}
+
+var imageRequestIDPattern = regexp.MustCompile(`^[0-9]{14}[0-9a-f]{26}$`)
+
+func newImageRequestID(start time.Time) string {
+	return start.Format("20060102150405") + randID(13)
+}
+
+func newRequestIDForPath(path string, start time.Time) string {
+	switch path {
+	case "/v1/images/generations", "/v1/images/edits", "/api/image-tasks/generations", "/api/image-tasks/edits":
+		return newImageRequestID(start)
+	default:
+		return newTraceID()
+	}
+}
+
+func setRequestTrace(w http.ResponseWriter, r *http.Request, id string) *http.Request {
+	w.Header().Set("X-Request-Id", id)
+	w.Header().Set("X-Oneapi-Request-Id", id)
+	return r.WithContext(withTraceID(r.Context(), id))
+}
+
+// Chat and Responses share their routes with text requests. Classify once
+// after decoding, before creating a call log or flushing any stream headers.
+func classifyChatTrace(w http.ResponseWriter, r *http.Request, image bool) *http.Request {
+	tw, _ := w.(*traceResponseWriter)
+	if image {
+		start := time.Now()
+		if tw != nil {
+			start = tw.start
+		}
+		r = setRequestTrace(w, r, newImageRequestID(start))
+	}
+	if tw != nil {
+		tw.beginTrace(r)
+	}
+	return r
 }
 
 func withTraceID(ctx context.Context, id string) context.Context {
@@ -193,8 +232,18 @@ func traceHeaderPreview(headers any) string {
 
 type traceResponseWriter struct {
 	http.ResponseWriter
-	status int
-	bytes  int
+	start    time.Time
+	traceCtx context.Context
+	status   int
+	bytes    int
+}
+
+func (w *traceResponseWriter) beginTrace(r *http.Request) {
+	w.traceCtx = r.Context()
+	traceLogf(w.traceCtx, "┌─ client request %s %s remote=%s ua=%q", r.Method, r.URL.RequestURI(), r.RemoteAddr, truncateText(r.UserAgent(), 160))
+	if clientID := firstNonEmpty(r.Header.Get("X-Request-Id"), r.Header.Get("X-Trace-Id"), r.Header.Get("X-Oneapi-Request-Id")); strings.TrimSpace(clientID) != "" {
+		traceLogf(w.traceCtx, "│  client request id=%q", truncateText(clientID, 200))
+	}
 }
 
 func (w *traceResponseWriter) WriteHeader(status int) {

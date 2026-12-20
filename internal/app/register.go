@@ -325,6 +325,10 @@ func (s *registerService) recordFailure(jobID string, task int, err error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// A worker finishing after reset must not repopulate the cleared history.
+	if jobID != s.cfg.Stats.JobID {
+		return
+	}
 	s.cfg.Failures = append(s.cfg.Failures, registerFailure{
 		Time: nowISO(), JobID: jobID, Task: task, Reason: truncateText(err.Error(), 500),
 	})
@@ -614,18 +618,23 @@ func (s *registerService) stop() RegisterConfig {
 	return s.snapshotLocked()
 }
 
-func (s *registerService) reset() RegisterConfig {
+func (s *registerService) reset() (RegisterConfig, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.logs = nil
+	previous := s.cfg
 	s.cfg.Enabled = false
+	s.cfg.Failures = nil
 	s.cfg.Stats = RegisterStats{Threads: maxInt(s.cfg.Threads, 1), UpdatedAt: nowISO()}
+	if err := s.saveLocked(); err != nil {
+		s.cfg = previous
+		return RegisterConfig{}, err
+	}
+	s.clearLogsLocked()
 	if s.cancel != nil {
 		s.cancel()
 		s.cancel = nil
 	}
-	_ = s.saveLocked()
-	return s.snapshotLocked()
+	return s.snapshotLocked(), nil
 }
 
 func (s *registerService) repairAbnormal() RegisterConfig {
@@ -741,7 +750,11 @@ func (s *Server) handleRegisterReset(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 405, "method not allowed")
 		return
 	}
-	cfg := s.register.reset()
+	cfg, err := s.register.reset()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "重置注册统计、日志和失败记录失败")
+		return
+	}
 	cfg.Stats.PendingRepair = s.pendingRepairCount()
 	writeJSON(w, 200, map[string]any{"register": cfg})
 }
@@ -836,14 +849,8 @@ func (s *Server) requireRegisterEventsAdmin(w http.ResponseWriter, r *http.Reque
 	if subtle.ConstantTimeCompare([]byte(token), []byte(s.cfg.AuthKey)) == 1 {
 		return true
 	}
-	h := hashKey(token)
-	for _, k := range s.store.LoadAuthKeys() {
-		if !k.Enabled || k.Role != "admin" || k.KeyHash == "" {
-			continue
-		}
-		if subtle.ConstantTimeCompare([]byte(k.KeyHash), []byte(h)) == 1 {
-			return true
-		}
+	if k, err := s.store.authenticateKey(r.Context(), hashKey(token)); err == nil && k.Role == "admin" {
+		return true
 	}
 	writeErr(w, 403, "需要管理员权限才能执行这个操作")
 	return false

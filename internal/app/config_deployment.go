@@ -37,6 +37,14 @@ func readDeploymentAuthKey(root string) (string, error) {
 	return strings.TrimSpace(env[adminAuthEnv]), nil
 }
 
+func isRemovedSetting(key string) bool {
+	switch key {
+	case "image_retention_days", "cleanup_protect_gallery", "cleanup_protect_user_images":
+		return true
+	}
+	return false
+}
+
 func prepareDeploymentConfig(root string, cfg *Config) error {
 	if cfg.AuthKey == "" {
 		legacy, _ := cfg.Extra["auth-key"].(string)
@@ -54,7 +62,7 @@ func prepareDeploymentConfig(root string, cfg *Config) error {
 	cleaned := make(map[string]any, len(cfg.Extra))
 	changed := false
 	for key, value := range cfg.Extra {
-		if isDeploymentConfigKey(key) {
+		if isDeploymentConfigKey(key) || isRemovedSetting(key) {
 			changed = true
 			continue
 		}
@@ -66,7 +74,7 @@ func prepareDeploymentConfig(root string, cfg *Config) error {
 		// legacy config must not prevent startup; the fields are ignored in
 		// memory and will also be excluded from all subsequent settings saves.
 		if err := writeBusinessConfig(filepath.Join(root, "config.json"), cleaned); err != nil {
-			log.Printf("Nexora could not remove legacy deployment fields from config.json: %v", err)
+			log.Printf("Nexora could not remove obsolete fields from config.json: %v", err)
 		}
 	}
 	return nil

@@ -21,6 +21,8 @@ type tableSpec struct {
 	key  string
 }
 
+// Import checkpoints only belong to workers on the source service; a snapshot
+// cannot resume those workers on the destination.
 var tables = []tableSpec{
 	{"app_account_groups", "id"},
 	{"app_proxy_groups", "id"},
@@ -30,11 +32,18 @@ var tables = []tableSpec{
 	{"app_documents", "name"},
 	{"app_migrations", "name"},
 	{"app_accounts", "token_hash"},
+	{"app_legacy_archive", "source,object_key"},
+	{"app_chat_conversations", "id"},
+	{"app_gallery", "id"},
+	{"app_image_tags", "rel,tag"},
 	{"app_account_records", "id"},
+	{"app_account_history", "seq"},
 	{"app_image_account_leases", "id"},
 	{"app_image_task_owners", "owner_id"},
 	{"app_image_tasks", "owner_id,id"},
+	{"app_image_task_results", "owner_id,task_id,position"},
 	{"app_image_index", "rel"},
+	{"app_image_sync_jobs", "rel"},
 	{"app_auth_keys", "key_id"},
 	{"app_logs", "seq"},
 }
@@ -67,6 +76,10 @@ func migrate(sourcePath, destinationURL string) error {
 	if err := source.Ping(); err != nil {
 		return fmt.Errorf("open SQLite snapshot: %w", err)
 	}
+	plan, hasEmailArchive, err := sourceTables(source)
+	if err != nil {
+		return fmt.Errorf("inspect SQLite snapshot: %w", err)
+	}
 	destination, err := sql.Open("pgx", destinationURL)
 	if err != nil {
 		return err
@@ -88,7 +101,7 @@ func migrate(sourcePath, destinationURL string) error {
 		return err
 	}
 	defer os.RemoveAll(tempDir)
-	store, err := app.OpenStore(tempDir)
+	store, err := app.OpenStoreURL(tempDir, destinationURL)
 	if err != nil {
 		return fmt.Errorf("initialize PostgreSQL schema: %w", err)
 	}
@@ -100,20 +113,27 @@ func migrate(sourcePath, destinationURL string) error {
 		return err
 	}
 	defer tx.Rollback()
+	if hasEmailArchive {
+		// This historical snapshot is created only when an installation has
+		// merged duplicate emails. Do not apply the live table's constraints.
+		if _, err := tx.Exec(`CREATE TABLE app_account_email_archive AS SELECT * FROM app_account_records WITH NO DATA`); err != nil {
+			return fmt.Errorf("initialize email archive: %w", err)
+		}
+	}
 	for i := len(tables) - 1; i >= 0; i-- {
 		if _, err := tx.Exec("DELETE FROM " + tables[i].name); err != nil {
 			return fmt.Errorf("clear initialized %s: %w", tables[i].name, err)
 		}
 	}
-	for _, table := range tables {
-		if optionalStructuredTable(table.name) && !sourceTableExists(source, table.name) {
-			continue
-		}
+	for _, table := range plan {
 		count, err := copyTable(source, tx, table)
 		if err != nil {
 			return err
 		}
 		fmt.Printf("copied %s: %d rows\n", table.name, count)
+	}
+	if _, err := tx.Exec("SELECT setval(pg_get_serial_sequence('app_account_history','seq'),COALESCE((SELECT MAX(seq) FROM app_account_history),1),EXISTS(SELECT 1 FROM app_account_history))"); err != nil {
+		return fmt.Errorf("reset account history sequence: %w", err)
 	}
 	if _, err := tx.Exec("SELECT setval(pg_get_serial_sequence('app_logs', 'seq'), COALESCE((SELECT MAX(seq) FROM app_logs), 1), EXISTS(SELECT 1 FROM app_logs))"); err != nil {
 		return fmt.Errorf("reset log sequence: %w", err)
@@ -121,10 +141,7 @@ func migrate(sourcePath, destinationURL string) error {
 	if _, err := tx.Exec("SELECT setval(pg_get_serial_sequence('app_account_records','id'),COALESCE((SELECT MAX(id) FROM app_account_records),1),EXISTS(SELECT 1 FROM app_account_records))"); err != nil {
 		return fmt.Errorf("reset account sequence: %w", err)
 	}
-	for _, table := range tables {
-		if optionalStructuredTable(table.name) && !sourceTableExists(source, table.name) {
-			continue
-		}
+	for _, table := range plan {
 		columns, err := tableColumns(source, table.name)
 		if err != nil {
 			return err
@@ -208,7 +225,7 @@ func canonicalValue(column string, value any) any {
 	if bytes, ok := value.([]byte); ok {
 		value = string(bytes)
 	}
-	if map[string]bool{"webdav": true, "r2": true, "enabled": true, "is_signup_token": true, "image_quota_unknown": true, "registration_completed": true, "terminal": true, "quota_settled": true}[column] {
+	if strings.HasSuffix(column, "_unlimited") || map[string]bool{"listed": true, "done": true, "is_edit": true, "webdav": true, "r2": true, "enabled": true, "is_signup_token": true, "image_quota_unknown": true, "registration_completed": true, "terminal": true, "quota_settled": true}[column] {
 		if number, ok := value.(int64); ok {
 			return number != 0
 		}
@@ -256,15 +273,55 @@ func digestTable(db queryer, table tableSpec, columns []string) (int, [32]byte, 
 	return count, digest, nil
 }
 
+// Build one plan for copying and verifying. Older snapshots can predate
+// structured tables, but reading a failed catalog must never look like absence.
+func sourceTables(db *sql.DB) ([]tableSpec, bool, error) {
+	rows, err := db.Query(`SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'app_*'`)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	present := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, false, err
+		}
+		present[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	parents := map[string]string{
+		"app_account_history":      "app_account_records",
+		"app_image_account_leases": "app_account_records", "app_image_task_results": "app_image_tasks",
+		"app_image_sync_jobs": "app_image_index",
+	}
+	var plan []tableSpec
+	for _, table := range tables {
+		if !present[table.name] {
+			if optionalStructuredTable(table.name) {
+				continue
+			}
+			return nil, false, fmt.Errorf("missing required table %s", table.name)
+		}
+		if parent := parents[table.name]; parent != "" && !present[parent] {
+			fmt.Printf("skipping %s without legacy parent table %s\n", table.name, parent)
+			continue
+		}
+		plan = append(plan, table)
+	}
+	hasEmailArchive := present["app_account_email_archive"]
+	if hasEmailArchive {
+		plan = append(plan, tableSpec{"app_account_email_archive", "id"})
+	}
+	return plan, hasEmailArchive, nil
+}
+
 func optionalStructuredTable(name string) bool {
 	switch name {
-	case "app_image_index", "app_account_records", "app_image_account_leases", "app_image_task_owners", "app_image_tasks":
+	case "app_legacy_archive", "app_account_history", "app_chat_conversations", "app_gallery", "app_image_tags", "app_image_task_results", "app_image_index", "app_image_sync_jobs", "app_account_records", "app_image_account_leases", "app_image_task_owners", "app_image_tasks":
 		return true
 	}
 	return false
-}
-func sourceTableExists(source *sql.DB, name string) bool {
-	var count int
-	err := source.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?", name).Scan(&count)
-	return err == nil && count > 0
 }

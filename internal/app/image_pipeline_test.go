@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"image/color"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -19,7 +20,7 @@ import (
 
 func TestImagePreparationPipeline(t *testing.T) {
 	image := string(testPNG(t))
-	for _, scenario := range []string{"success", "slow homepage", "slow second reference", "plan denied", "plan throttled", "plan denied without reference", "identity denied", "zero quota", "session failed", "upload failed"} {
+	for _, scenario := range []string{"success", "slow homepage", "homepage retry", "slow second reference", "plan denied", "plan throttled", "plan denied without reference", "identity denied", "zero quota", "session failed", "upload failed"} {
 		t.Run(scenario, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				start := time.Now()
@@ -28,13 +29,13 @@ func TestImagePreparationPipeline(t *testing.T) {
 				homeMS, prepareMS, overlapMS := int64(600), int64(3000), int64(2300)
 				allocOverlapMS, planWaitMS := int64(500), int64(100)
 				switch scenario {
-				case "slow homepage":
+				case "slow homepage", "homepage retry":
 					homeMS, prepareMS, overlapMS = 1200, 3200, 2600
 					allocOverlapMS, planWaitMS = 300, 0
 				case "plan denied without reference":
 					refs = nil
 				case "slow second reference":
-					refs = append(refs, testPNG(t))
+					refs = append(refs, webReferenceLongPNG(t, color.NRGBA{A: 255}))
 					key := sha256.Sum256(refs[1])
 					flight := &webReferenceFlight{done: make(chan struct{})}
 					webReferenceFlights.Store(key, flight)
@@ -42,7 +43,7 @@ func TestImagePreparationPipeline(t *testing.T) {
 					time.AfterFunc(1800*time.Millisecond, func() { close(flight.done) })
 					prepareMS, overlapMS = 3800, 5300
 				}
-				var boot, files, checks, puts, canceled, prepares, turns atomic.Int32
+				var boot, probes, files, checks, puts, canceled, prepares, turns atomic.Int32
 				original := imagePUTClient
 				defer func() { imagePUTClient = original }()
 				imagePUTClient = &http.Client{Transport: imageInputTransport(func(r *http.Request) (*http.Response, error) {
@@ -65,16 +66,19 @@ func TestImagePreparationPipeline(t *testing.T) {
 				client := &UpstreamClient{token: "fixture", client: upstreamDoerFunc(func(r *fhttp.Request) (*fhttp.Response, error) {
 					switch r.URL.Path {
 					case accountMePath:
+						probes.Add(1)
 						time.Sleep(800 * time.Millisecond)
 						if scenario == "identity denied" {
 							return upstreamTestResponse(401, `{}`), nil
 						}
 					case "/backend-api/conversation/init":
+						probes.Add(1)
 						time.Sleep(900 * time.Millisecond)
 						if scenario == "zero quota" {
 							return upstreamTestResponse(200, `{"limits_progress":[{"feature_name":"image_gen","remaining":0}]}`), nil
 						}
 					case accountCheckPath:
+						probes.Add(1)
 						if scenario == "identity denied" || scenario == "zero quota" {
 							return waitCancel(r.Context())
 						}
@@ -86,14 +90,21 @@ func TestImagePreparationPipeline(t *testing.T) {
 							return upstreamTestResponse(429, `{}`), nil
 						}
 					case "/":
-						boot.Add(1)
-						if elapsed() != 0 || r.Header.Get("Authorization") != "" || r.Header.Get("ChatGPT-Account-Id") != "" {
-							t.Errorf("expected public homepage to start with preflight at 0ms, got %dms", elapsed())
+						attempt := boot.Add(1)
+						wantStart := int64(0)
+						if scenario == "homepage retry" && attempt == 2 {
+							wantStart = 300
+						}
+						if elapsed() != wantStart || r.Header.Get("Authorization") != "" || r.Header.Get("ChatGPT-Account-Id") != "" {
+							t.Errorf("public homepage request at %dms, want %dms without account headers", elapsed(), wantStart)
+						}
+						if scenario == "homepage retry" && attempt == 1 {
+							return upstreamTestResponse(503, "<html>private-detail</html>"), nil
 						}
 						if scenario == "plan throttled" {
 							return waitCancel(r.Context())
 						}
-						time.Sleep(time.Duration(homeMS) * time.Millisecond)
+						time.Sleep(time.Duration(homeMS-wantStart) * time.Millisecond)
 					case "/backend-api/sentinel/chat-requirements/prepare":
 						checks.Add(1)
 						if elapsed() != max(900, homeMS) {
@@ -172,10 +183,20 @@ func TestImagePreparationPipeline(t *testing.T) {
 				defer cancel()
 				s := &Server{}
 				got, _, err := s.generateImageWithReservedEgress(ctx, client, Account{}, "edit", "gpt-image-2", "", "", refs)
-				if boot.Load() != 1 || ctx.Err() != nil {
+				wantBoot := int32(1)
+				if scenario == "homepage retry" {
+					wantBoot = 2
+					m := imageTimingFrom(ctx)
+					if probes.Load() != 3 || files.Load() != 1 || m.values["bootstrap_retries"] != 1 || m.values["bootstrap_backoff_ms"] != 300 ||
+						len(m.failures) != 1 || m.failures[0].Stage != "bootstrap" || m.failures[0].HTTPStatus != 503 || m.failures[0].Retry != "step" ||
+						strings.Contains(m.failures[0].Reason, "private-detail") {
+						t.Fatalf("probes=%d files=%d timing=%v history=%+v", probes.Load(), files.Load(), m.values, m.failures)
+					}
+				}
+				if boot.Load() != wantBoot || ctx.Err() != nil {
 					t.Fatalf("bootstrap=%d parent=%v error=%v", boot.Load(), ctx.Err(), err)
 				}
-				if scenario == "success" || strings.HasPrefix(scenario, "slow ") {
+				if scenario == "success" || scenario == "homepage retry" || strings.HasPrefix(scenario, "slow ") {
 					detail := map[string]any{}
 					total := imageTimingFrom(ctx).write(detail)
 					timing := detail["image_timing"].(map[string]int64)

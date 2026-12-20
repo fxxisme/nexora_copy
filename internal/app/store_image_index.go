@@ -10,7 +10,8 @@ import (
 	"os"
 )
 
-const imageIndexColumns = "rel,size,created_at,webdav,r2,r2_key,r2_thumbnail_key"
+const imageStorageColumns = "rel,size,created_at,webdav,r2,r2_key,r2_thumbnail_key"
+const imageIndexColumns = imageStorageColumns + ",request_id,image_id,owner_id,is_edit"
 const imageIndexSchema = `CREATE TABLE IF NOT EXISTS app_image_index (rel TEXT PRIMARY KEY, size BIGINT NOT NULL, created_at TEXT NOT NULL, webdav BOOLEAN NOT NULL, r2 BOOLEAN NOT NULL, r2_key TEXT NOT NULL, r2_thumbnail_key TEXT NOT NULL)`
 
 func (s *Store) migrateImageIndex() error {
@@ -25,6 +26,26 @@ func (s *Store) migrateImageIndex() error {
 		}
 	}
 	if _, err = tx.Exec(imageIndexSchema); err != nil {
+		return err
+	}
+	if err = s.addMissingColumns(tx, "app_image_index", "listed BOOLEAN NOT NULL DEFAULT TRUE",
+		"request_id TEXT NOT NULL DEFAULT ''", "image_id TEXT NOT NULL DEFAULT ''",
+		"owner_id TEXT NOT NULL DEFAULT ''", "is_edit BOOLEAN NOT NULL DEFAULT FALSE"); err != nil {
+		return err
+	}
+	// Legacy rows retain their original paths and have no verifiable request ID.
+	if err = execStatements(tx,
+		`CREATE INDEX IF NOT EXISTS app_image_index_owner_idx ON app_image_index(owner_id,created_at DESC,rel DESC)`,
+		`CREATE INDEX IF NOT EXISTS app_image_request_idx ON app_image_index(request_id) WHERE request_id<>''`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS app_image_id_idx ON app_image_index(image_id) WHERE image_id<>''`); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(`CREATE TABLE IF NOT EXISTS app_image_sync_jobs (
+		rel TEXT PRIMARY KEY REFERENCES app_image_index(rel) ON DELETE CASCADE,
+		target TEXT NOT NULL, attempts INTEGER NOT NULL, next_at BIGINT NOT NULL)`); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(`CREATE INDEX IF NOT EXISTS app_image_sync_due ON app_image_sync_jobs(target,next_at,rel)`); err != nil {
 		return err
 	}
 	var done bool
@@ -96,17 +117,22 @@ func (s *Store) migrateImageIndex() error {
 	return nil
 }
 
-type imageIndexExecer interface {
+type storeExecer interface {
 	Exec(string, ...any) (sql.Result, error)
 }
 
-func (s *Store) putImageIndex(db imageIndexExecer, e imageStorageEntry) error {
-	_, err := db.Exec("INSERT INTO app_image_index ("+imageIndexColumns+") VALUES ("+s.placeholders(7, 1)+") ON CONFLICT(rel) DO UPDATE SET size=excluded.size,created_at=excluded.created_at,webdav=excluded.webdav,r2=excluded.r2,r2_key=excluded.r2_key,r2_thumbnail_key=excluded.r2_thumbnail_key", e.Rel, e.Size, e.CreatedAt, e.WebDAV, e.R2, e.R2Key, e.R2ThumbnailKey)
+func (s *Store) putImageIndex(db storeExecer, e imageStorageEntry) error {
+	_, err := db.Exec("INSERT INTO app_image_index ("+imageIndexColumns+") VALUES ("+s.placeholders(11, 1)+`) ON CONFLICT(rel) DO UPDATE SET
+		listed=TRUE,size=excluded.size,created_at=excluded.created_at,webdav=excluded.webdav,r2=excluded.r2,
+		r2_key=excluded.r2_key,r2_thumbnail_key=excluded.r2_thumbnail_key,
+		request_id=COALESCE(NULLIF(app_image_index.request_id,''),excluded.request_id),
+		image_id=COALESCE(NULLIF(app_image_index.image_id,''),excluded.image_id)`,
+		e.Rel, e.Size, e.CreatedAt, e.WebDAV, e.R2, e.R2Key, e.R2ThumbnailKey, e.RequestID, e.ImageID, e.OwnerID, e.IsEdit)
 	return err
 }
 func scanImageEntry(row sqlScanner) (imageStorageEntry, error) {
 	var e imageStorageEntry
-	err := row.Scan(&e.Rel, &e.Size, &e.CreatedAt, &e.WebDAV, &e.R2, &e.R2Key, &e.R2ThumbnailKey)
+	err := row.Scan(&e.Rel, &e.Size, &e.CreatedAt, &e.WebDAV, &e.R2, &e.R2Key, &e.R2ThumbnailKey, &e.RequestID, &e.ImageID, &e.OwnerID, &e.IsEdit)
 	return e, err
 }
 func (s *Store) imageEntry(rel string) (imageStorageEntry, error) {

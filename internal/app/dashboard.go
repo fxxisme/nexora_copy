@@ -34,7 +34,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, err := s.store.db.QueryContext(r.Context(), `SELECT status,COUNT(*),
 	 `+accountQuotaStatsSQL+`
-	 FROM app_account_records GROUP BY status`)
+	 FROM `+imageQuotaSummarySource+` GROUP BY status`)
 	if err != nil {
 		writeErr(w, 500, "读取账号统计失败")
 		return

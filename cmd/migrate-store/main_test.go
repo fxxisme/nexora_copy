@@ -57,6 +57,23 @@ func TestMigrateStructuredAndLegacySQLiteToPostgres(t *testing.T) {
 				t.Fatal(err)
 			}
 			file := filepath.Join(dir, "chatgpt2api.db")
+			if !legacy {
+				raw, err := sql.Open("sqlite", file)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, query := range []string{
+					`CREATE TABLE app_account_email_archive AS SELECT * FROM app_account_records`,
+					`INSERT INTO app_import_progress(id,updated,done,payload) VALUES ('orphan',1,FALSE,'{}'),('old',1,TRUE,'{}')`,
+					`INSERT INTO app_image_index(rel,size,created_at,webdav,r2,r2_key,r2_thumbnail_key,listed,owner_id,is_edit) VALUES('missing.png',1,'',0,0,'','',0,'owner',1)`,
+					`INSERT INTO app_image_sync_jobs(rel,target,attempts,next_at) VALUES('missing.png','fixture',1,0)`,
+				} {
+					if _, err := raw.Exec(query); err != nil {
+						t.Fatal(err)
+					}
+				}
+				raw.Close()
+			}
 			if legacy {
 				raw, err := sql.Open("sqlite", file)
 				if err != nil {
@@ -76,8 +93,22 @@ func TestMigrateStructuredAndLegacySQLiteToPostgres(t *testing.T) {
 				}
 				raw.Close()
 			}
+			t.Setenv("DATABASE_URL", "sqlite://"+filepath.Join(t.TempDir(), "other.db"))
 			if err := migrate(file, destination); err != nil {
 				t.Fatal(err)
+			}
+			t.Setenv("DATABASE_URL", destination)
+			if !legacy {
+				var matched int
+				if err := db.QueryRow(`SELECT COUNT(*) FROM ` + schema + `.app_import_progress`).Scan(&matched); err != nil || matched != 0 {
+					t.Fatalf("copied temporary import progress: rows=%d error=%v", matched, err)
+				}
+				if err := db.QueryRow(`SELECT COUNT(*) FROM `+schema+`.app_account_email_archive WHERE email=$1 AND registration_completed=TRUE`, email).Scan(&matched); err != nil || matched != 1 {
+					t.Fatalf("archive migration: rows=%d error=%v", matched, err)
+				}
+				if err := db.QueryRow(`SELECT COUNT(*) FROM ` + schema + `.app_image_index i JOIN ` + schema + `.app_image_sync_jobs j USING(rel) WHERE i.listed=FALSE AND i.owner_id='owner' AND i.is_edit=TRUE AND j.attempts=1`).Scan(&matched); err != nil || matched != 1 {
+					t.Fatalf("catalog migration: rows=%d error=%v", matched, err)
+				}
 			}
 			result, err := app.OpenStore(t.TempDir())
 			if err != nil {

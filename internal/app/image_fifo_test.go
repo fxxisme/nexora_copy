@@ -98,16 +98,16 @@ func TestImageFIFOSettingsAndSlotCounts(t *testing.T) {
 	}
 	s := &Server{root: t.TempDir(), store: store, cfg: Config{AuthKey: "test", Extra: map[string]any{}, ImageAccountConcurrency: 1}}
 	cfg, err := loadConfig(filepath.Join(s.root, "config.json"))
-	if err != nil || cfg.ImageAccountRetries != 2 {
-		t.Fatalf("default retries=%d err=%v", cfg.ImageAccountRetries, err)
+	if err != nil || cfg.ImageAccountRetries != 2 || cfg.ImageCandidateLimit != 20 || !cfg.remoteImagePreflight() || cfg.ImageSuccessCooldownSecs != 0 || cfg.ImageQueueTimeoutSecs != 0 || cfg.ImageResultTimeoutSecs != 300 || cfg.ImageBatchConcurrency != 3 {
+		t.Fatalf("default retries=%d/%d err=%v", cfg.ImageAccountRetries, cfg.ImageCandidateLimit, err)
 	}
 	s.cfg.ImageAccountRetries = cfg.ImageAccountRetries
-	req := httptest.NewRequest("POST", "/api/settings", strings.NewReader(`{"image_account_concurrency":2,"image_account_retries":0,"image_queue_timeout_secs":17}`))
+	req := httptest.NewRequest("POST", "/api/settings", strings.NewReader(`{"image_account_concurrency":2,"image_account_retries":0,"image_candidate_limit":12,"image_account_remote_preflight":false,"image_success_cooldown_secs":30,"image_queue_timeout_secs":17,"image_result_timeout_secs":125,"image_batch_concurrency":4}`))
 	req.Header.Set("Authorization", "Bearer test")
 	rec := httptest.NewRecorder()
 	s.handleSettings(rec, req)
 	cfg, err = loadConfig(filepath.Join(s.root, "config.json"))
-	if err != nil || rec.Code != 200 || cfg.ImageAccountRetries != 0 || cfg.ImageAccountConcurrency != 2 || strings.Contains(rec.Body.String(), "image_queue_timeout_secs") {
+	if err != nil || rec.Code != 200 || cfg.remoteImagePreflight() || cfg.ImageSuccessCooldownSecs != 30 || cfg.ImageAccountRetries != 0 || cfg.ImageCandidateLimit != 12 || cfg.ImageAccountConcurrency != 2 || cfg.ImageQueueTimeoutSecs != 17 || cfg.ImageResultTimeoutSecs != 125 || cfg.ImageBatchConcurrency != 4 {
 		t.Fatalf("settings code=%d retries=%d err=%v", rec.Code, cfg.ImageAccountRetries, err)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
@@ -245,11 +245,11 @@ func TestImageAccountRetryLimitAndRelease(t *testing.T) {
 	for _, tc := range []struct {
 		limit, want   int
 		retry, cancel bool
-	}{{0, 1, true, false}, {2, 3, true, false}, {2, 1, false, false}, {10, 4, true, false}, {2, 1, true, true}} {
+	}{{0, 1, true, false}, {2, 3, true, false}, {2, 1, false, false}, {10, 3, true, false}, {2, 1, true, true}} {
 		s := &Server{store: store, cfg: Config{ImageAccountRetries: tc.limit, ImageAccountConcurrency: 1}}
 		seen := map[int64]bool{}
 		ctx, cancel := context.WithCancel(t.Context())
-		failure := errors.New("mock failure")
+		failure := &upstreamStatusError{StatusCode: 503, Path: "/backend-api/files"}
 		_, err := s.withImageAccount(ctx, "gpt-image-2", "", func(attempt context.Context, a *Account) ([]upstreamImageResult, error, bool) {
 			if seen[a.ID] {
 				t.Fatal("same account retried")
@@ -262,7 +262,7 @@ func TestImageAccountRetryLimitAndRelease(t *testing.T) {
 			return nil, failure, tc.retry
 		})
 		cancel()
-		wantErr := failure
+		var wantErr error = failure
 		if tc.cancel {
 			wantErr = context.Canceled
 		}

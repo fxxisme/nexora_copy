@@ -111,7 +111,7 @@ func (c *UpstreamClient) codexHeaders(path, installationID string) map[string]st
 	return h
 }
 
-func (c *UpstreamClient) GenerateCodexImage(ctx context.Context, prompt, model, size string, refs [][]byte) ([]upstreamImageResult, error) {
+func (c *UpstreamClient) GenerateCodexImage(ctx context.Context, prompt, model, size string, refs [][]byte) (output []upstreamImageResult, resultErr error) {
 	if strings.TrimSpace(c.token) == "" {
 		return nil, errors.New("access token is required for codex image generation")
 	}
@@ -151,10 +151,16 @@ func (c *UpstreamClient) GenerateCodexImage(ctx context.Context, prompt, model, 
 		"store":           false,
 		"client_metadata": map[string]any{"x-codex-installation-id": installationID},
 	}
-	resp, err := c.do(ctx, http.MethodPost, path, c.codexHeaders(path, installationID), body, true)
-	if err != nil {
+	if err := beginImageSubmission(ctx); err != nil {
 		return nil, err
 	}
+	c.imageConversationStarted = true
+	imageTimingFrom(ctx).add("submission_attempts", 1)
+	resp, err := c.do(ctx, http.MethodPost, path, c.codexHeaders(path, installationID), body, true)
+	if err != nil {
+		return nil, imageSubmitFailure(err)
+	}
+	defer func() { resultErr = imagePhaseFailure(imageSubmitted, resultErr) }()
 	defer resp.Body.Close()
 	items := []map[string]any{}
 	completed := []map[string]any{}

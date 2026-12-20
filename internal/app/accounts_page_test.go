@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"testing"
@@ -26,10 +27,11 @@ func TestAccountPagePostgres(t *testing.T) {
 func checkAccountPages(t *testing.T, s *Store) {
 	t.Helper()
 	email, created := "a_b@example.com", "2026-12-16T00:00:00+08:00"
+	rt, blank := "saved-test-refresh-token", "   "
 	if err := s.SaveAccounts([]Account{
 		{AccessToken: "unknown", Quota: 100, ImageQuotaUnknown: true},
-		{AccessToken: "small", Quota: 1},
-		{AccessToken: "big", Quota: 5, Email: &email, CreatedAt: &created, TrialState: "discount", TrialPromoLabel: "Team 50%"},
+		{AccessToken: "small", Quota: 1, RefreshToken: &blank},
+		{AccessToken: "big", Quota: 5, Email: &email, CreatedAt: &created, TrialState: "discount", TrialPromoLabel: "Team 50%", RefreshToken: &rt},
 		{AccessToken: "pro", Type: "pro"},
 		{AccessToken: "ban", Status: "banned"},
 		{AccessToken: "bad", Status: "abnormal"},
@@ -88,6 +90,21 @@ func checkAccountPages(t *testing.T, s *Store) {
 	if len(compact) != 1 || compact[0].AccessToken != "" || compact[0].Quota != 5 {
 		t.Fatal("compact page or exact search failed")
 	}
+	// Both presence and absence must be explicit on the wire, without the RT.
+	payload, err := json.Marshal(get(accountPageQuery{Compact: true, SkipStats: true})["items"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var listed []map[string]any
+	if err := json.Unmarshal(payload, &listed); err != nil || len(listed) != 4 {
+		t.Fatalf("compact results: %d, error: %v", len(listed), err)
+	}
+	for _, row := range listed {
+		_, exposed := row["refresh_token"]
+		if exposed || row["has_refresh_token"] != (row["email"] == email) {
+			t.Fatal("compact page must report only the correct refresh token presence")
+		}
+	}
 	if get(accountPageQuery{Search: "bi"})["total"] != 0 {
 		t.Fatal("unexpected partial token match")
 	}
@@ -111,7 +128,7 @@ func checkCleanupAndLogCursor(t *testing.T, s *Store) {
 	if err := s.SaveTasks(tasks); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := s.deleteExpiredTasks(time.Now().Add(-time.Hour)); err != nil || n != 253 || len(s.LoadTasks()) != 2 {
+	if n, err := s.deleteExpiredTasks(t.Context(), time.Now().Add(-time.Hour)); err != nil || n != 253 || len(s.LoadTasks()) != 2 {
 		t.Fatalf("cleanup: %d %v", n, err)
 	}
 	l := &logService{store: s}

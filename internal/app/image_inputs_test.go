@@ -233,9 +233,14 @@ func TestImageDNSRespectsRequestDeadline(t *testing.T) {
 }
 
 func TestImageEditDNSTimeoutLogsOnlySafeDetails(t *testing.T) {
+	t.Run("disabled", func(t *testing.T) { testImageEditDNSTimeout(t, 0, 1) })
+	t.Run("enabled", func(t *testing.T) { testImageEditDNSTimeout(t, 2, 2) })
+}
+
+func testImageEditDNSTimeout(t *testing.T, retries, expected int) {
 	store := NewStore(t.TempDir())
 	defer store.Close()
-	s := &Server{cfg: Config{AuthKey: "fixture"}, store: store, logSvc: &logService{store: store}, mux: http.NewServeMux()}
+	s := &Server{cfg: Config{AuthKey: "fixture", ImageAccountRetries: retries}, store: store, logSvc: &logService{store: store}, mux: http.NewServeMux()}
 	s.mux.HandleFunc("/v1/images/edits", s.handleV1ImagesEdits)
 	calls := 0
 	var secondCanceled atomic.Bool
@@ -261,18 +266,22 @@ func TestImageEditDNSTimeoutLogsOnlySafeDetails(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer fixture")
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, req)
-	var body struct{ Error imageGenerationAPIError }
+	var body struct {
+		Message string
+		Error   v1ErrorDetail
+	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || rec.Code != 400 || body.Error.Code != "image_url_fetch_failed" ||
-		body.Error.Message != "参考图下载失败" || body.Error.Param != "image_url" || calls != 2 || !secondCanceled.Load() {
+		body.Message != body.Error.Message || body.Error.Message != "参考图下载失败" || body.Error.Param != "image_url" || calls != expected || !secondCanceled.Load() {
 		t.Fatalf("unexpected edit response: %d %s, lookups=%d", rec.Code, rec.Body, calls)
 	}
 	id := rec.Header().Get("X-Request-Id")
-	page, err := s.logSvc.listPage(logQuery{typ: "call", search: id}, 1, 10)
+	page, err := s.logSvc.listPage(logQuery{typ: "call", requestID: id}, 1, 10)
 	if err != nil || id == "" || page.Total != 1 || len(page.Items) != 1 {
 		t.Fatalf("missing call log: %v", err)
 	}
+	assertCallLogRequestID(t, page.Items[0], id)
 	detail, _ := page.Items[0]["detail"].(map[string]any)
-	if detail["dns_reason"] != "timeout" || detail["dns_attempts"] != float64(2) || detail["dns_duration_ms"] == nil ||
+	if detail["dns_reason"] != "timeout" || detail["dns_attempts"] != float64(expected) || detail["dns_duration_ms"] == nil ||
 		!strings.Contains(strAny(detail["error"], ""), "reference image 1: image_url fetch failed: DNS timeout") {
 		t.Fatalf("incorrect DNS diagnostics: %v", detail)
 	}
@@ -336,18 +345,19 @@ func TestImageEditURLFailuresReturn400BeforeGeneration(t *testing.T) {
 			s.Handler().ServeHTTP(rec, req)
 			t.Logf("HTTP %d: %s", rec.Code, rec.Body)
 			var body struct {
-				Error  imageGenerationAPIError `json:"error"`
-				Detail json.RawMessage         `json:"detail"`
+				Message string          `json:"message"`
+				Error   v1ErrorDetail   `json:"error"`
+				Detail  json.RawMessage `json:"detail"`
 			}
 			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 				t.Fatal(err)
 			}
-			wantMessage := tc.logMessage
+			wantMessage := "图片链接无效，请提供可公开访问的图片链接"
 			if tc.code == "image_url_fetch_failed" {
 				wantMessage = "参考图下载失败"
 			}
 			if rec.Code != http.StatusBadRequest || body.Detail != nil || body.Error.Type != "invalid_request_error" ||
-				body.Error.Param != tc.param || body.Error.Code != tc.code || body.Error.Message != wantMessage {
+				body.Error.Param != tc.param || body.Error.Code != tc.code || body.Message != wantMessage || body.Error.Message != wantMessage {
 				t.Fatalf("status=%d body=%s", rec.Code, rec.Body)
 			}
 			id := rec.Header().Get("X-Request-Id")

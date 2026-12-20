@@ -133,36 +133,68 @@ Web 图生图在并行预检身份、额度和套餐时，同时加载不带账�
 
 对话准备请求用 `attachment_mime_types` 传实际上传的 MIME（去重、排序）。仅有 1～2 个不同的上传 ID 时附带 `prepare_image_upload_ids`，更多图片时省略这个字段，正式消息仍按原顺序带齐所有参考图。`metadata.attachments` 中使用 `mime_type`、`source: "local"`，上游提供时也带上 `library_file_id`。
 
-Web 生图在 SSE 期间不查询会话详情，也没有按时间或静默间隔触发的探测。收到会话 ID 和首个有效的结构化图片指针后，最多启动一次并行取图，只请求该文件或附件的下载地址和图片内容。继续读取 SSE，保留最终用量、工具状态和拒绝信息。SSE 请求由 HTTP 传输层单独限时 300 秒；调用方取消请求后，同时停止读流和取图。
+每张图从申请账号到下载成图共用 `image_result_timeout_secs`，默认 300 秒。预检、上传、换号、SSE、轮询和下载都不会重置截止时间。上游提交结果不确定时不重发请求；断流且已有会话 ID 时，丢弃未经最终确认的候选，只查询原会话。
+
+Web 生图在 SSE 期间不查询会话详情，也没有按时间或静默间隔触发的探测。收到会话 ID 和首个有效的结构化图片指针后，最多启动一次并行取图，只请求该文件或附件的下载地址和图片内容。读流期间保留已收到的用量、工具状态和拒绝信息。SSE 单次 HTTP 请求最多 300 秒，且受剩余总时间限制。调用方取消请求后，同时停止读流和取图。
 
 1. 排除输入图片、占位符、预览与明确标为非生成的资源。除明确的 `image_gen` 消息外，也识别没有任务类型但在 `multimodal_text` 中包含结构化图片指针的工具消息，以及图片内容补丁。普通文本里的 ID 不触发并行下载。
-2. 并行取图从启动起限时 10 秒，最多读取 32 MiB，单边不超过 16384 像素，总像素不超过 4096²。完整解码通过后保留原始字节。收到 `[DONE]` 后，会话、资源类型及首选 ID 均一致，且没有拦截、拒绝或冲突的工具状态时，复用结果或等待同一次下载完成。会话或候选变更时丢弃旧图。GIF 附件优先于静态图。
+2. 并行取图从启动起限时 10 秒，最多读取 32 MiB，单边不超过 16384 像素，总像素不超过 4096²。完整解码通过后保留原始字节。只有当前会话的唯一有效候选与已校验图片一致、且已确认轮次完成时才提前停止读流。若先收到终态，下载完成时即可唤醒读流，无需等待下一条事件。提前结束时使用已收到的用量，缺少用量时沿用现有估算。其他情况等 `[DONE]` 后复核，复用结果或等待同一次下载完成。会话或候选变更时丢弃旧图，拦截和拒绝优先，GIF 附件优先于静态图。
 3. 若流结束前地址或文件尚未发布，结束后重新解析该候选。并行取图超过限制或解码失败时回到常规下载路径；发现过损坏图片的候选重新下载后仍须通过解码。缺少有效 ID、流中断需核实候选、地址短暂重试后仍返回 404 或无下载地址时，按 `image_poll_initial_wait_secs` 等待后查询原会话，默认 `0` 秒。优先采用当前分支的结果；会话尚未同步且没有拦截或额度错误时，可再次解析待发布的候选。不会因此重新提交生图。
-4. 首次查询后仍无结果或地址尚未就绪时，按 `image_poll_interval_secs` 继续查询，默认 `4` 秒。查询会话遇到 404、429、5xx 或网络错误会退避并考虑 `Retry-After`。鉴权失败、实际下载图片时返回的 404 不会触发会话轮询。
-5. 从流结束起，解析地址和结果轮询共用 `image_poll_timeout_secs`（默认 300 秒），回退和重试均不重置计时。已取得地址的常规下载由传输层单独限时。
+4. 首次查询后仍无结果或地址尚未就绪时，按 `image_poll_interval_secs` 继续查询，默认 `4` 秒。查询会话遇到 404、429、5xx 或网络错误会退避并考虑 `Retry-After`。外部签名地址在下载时返回 401、403、404 或 410，按原文件或附件 ID 重新解析一次地址，不会触发重新生图。
+5. 从流结束起，解析地址和结果轮询共用 `image_poll_timeout_secs`（默认 300 秒），回退和重试均不重置计时。已取得地址的常规下载受传输层超时和单张图总时限约束。
+
+提前停止读流支持两种终态，状态和轮次标记均可由完整消息或对应消息的补丁提供：
+
+- 带 ID 的成图消息同时给出 `status: "finished_successfully"` 和 `end_turn: true`。
+- 带 ID 的成图工具消息已成功，紧随其后的助手文本消息有独立 ID，并且消息或 `metadata` 中的 `parent_id` / `parent_message_id` 明确指向该工具消息。此助手消息也必须成功且 `end_turn: true`。缺少父消息、关联冲突、切换分支或出现其他候选时继续等流结束。
+
+不修改消息的已知辅助事件（如 `message_marker`）可以引用其他消息 ID，它们本身不能确认终态。完整消息事件外层的 `message_id` 与该事件的 `v.message.id` 核对；增量补丁则与当前消息 ID 核对。指向其他消息的补丁、未知事件的 ID 冲突仍会阻止提前交付。
+
+首次出现图片前，非成图消息对内容和元数据的普通更新不影响后续独立的成图消息。绑定候选后，向 `/message/metadata` 追加不涉及图片、任务或消息归属的辅助字段（如用量、引用）不改变终态判定。替换元数据、修改成图片段或变更父消息仍会阻止提前返回。元数据补丁中的拦截或拒绝依然生效；候选被标记为预览或非生成结果时，丢弃预取并在流结束后复核原会话。
 
 每个 Web 生图子任务使用独立会话，只交付一张可用图片。先尝试文件，再尝试会话附件；当前候选失败才尝试下一张。多张请求仍按 `n` 分配子任务。调用日志 `detail.image_timing` 中，`sse_ms` 表示收到响应头至流结束的时间，`poll_ms` 只统计流结束后查询会话及其等待，`resolve_ms` 统计地址解析，`download_ms` 统计下载。
 
-`sse_first_event_ms`、`sse_first_tool_ms`、`sse_first_image_ms` 分别记录从开始读取 SSE 到首条事件、首次工具信号、首个非输入图片指针的时间。图片指针不代表成图已经确认。`sse_after_image_ms` 记录该指针出现至结束读取的时间。未观察到对应信号时不写该项。`sse_events` 不计编码标记 `"v1"` 和 `[DONE]`。`sse_max_gap_ms` 包括首条事件前和末条事件后的等待。多轮或多图时，最长间隔取最大值，其余字段按流累计。这些明细不再计入总耗时。
+`sse_first_event_ms`、`sse_first_tool_ms`、`sse_first_image_ms` 分别记录从开始读取 SSE 到首条事件、首次工具信号、首个非输入图片指针的时间。图片指针不代表成图已经确认。`sse_after_image_ms` 记录该指针出现至结束读取的时间。未观察到对应信号时不写该项。`sse_events` 不计编码标记 `"v1"` 和 `[DONE]`。
+
+`sse_max_gap_ms` 包括首条事件前和末条事件后的等待，`sse_max_gap_start_ms` 是最长间隔起点相对该流响应头的偏移。`sse_max_read_ms` 是读取 SSE 响应体时单次 `Read` 的最长耗时。注释心跳或分段到达的帧可以让读取返回，却不产生完整事件。两项都很长时，仅凭客户端计时仍不能区分上游计算、网络与代理缓冲。多轮或多图时，最长间隔和最长读取分别取最大值，间隔起点跟随最长间隔，其余耗时按流累计。所有流内明细均不重复计入总耗时。
 
 | 字段 | 含义 |
 |:--|:--|
 | `sse_direct_hits` | SSE 给出的 ID 直接取图成功的次数，跳过会话查询 |
+| `sse_recoveries` / `download_url_refreshes` | 断流后尝试恢复原会话的次数 / 下载地址失效后再次解析的次数 |
 | `sse_prefetch_starts` / `sse_prefetch_hits` | 根据 SSE 指针启动并行取图的次数 / 最终复用成功的次数，含等待在途下载后复用 |
 | `sse_prefetch_errors` / `sse_prefetch_discarded` | 匹配的候选提前取图失败次数 / 因候选变更、拦截或无法确认等原因丢弃的次数 |
 | `sse_prefetch_overlap_ms` | 成功复用的取图工作与 SSE 重叠的时间，含解析、下载和校验，不重复计入总耗时 |
+| `sse_after_prefetch_ms` | 成功复用时，从完整解码通过到停止读流的时间，若下载更晚完成则为 0。这是实际等待，并非估算的节省时间 |
+| `sse_final_signals` / `sse_early_returns` | 观察到可信成图终态的次数 / 校验通过后提前停止读流的次数；每个流最多各计一次 |
+| `sse_final_skip_*` | 已启动并行取图但未提前返回的流，每条只记一个原因。优先记录首次否决条件，如 `multiple_pointers`（多个指针）、`message_changed`（消息切换）、`target_mismatch`（事件指向其他消息）；否则记录结束时缺失的条件，如 `missing_status`、`missing_end_turn` 或 `unbound_pointer`。`stream_ended` 表示已识别终态，但流在提前返回前结束 |
+| `sse_asset_finished` / `sse_asset_end_turn` / `sse_assistant_end_after_asset` | 未提前返回时，分别记录是否观察到带图片指针的成图消息报告成功、报告轮次结束、或后续无图片指针的助手消息报告轮次结束。不能仅凭先后顺序确认关联 |
+| `sse_linked_assistant_returns` / `sse_sideband_other_id` | 由直接关联的助手消息确认并提前返回的次数（含在 `sse_early_returns` 内）/ 观察到辅助事件引用其他消息 ID 的流数 |
+| `sse_target_mismatch_patch` / `sse_target_mismatch_snapshot` / `sse_target_mismatch_event` | 当首个否决原因为 `target_mismatch` 时，区分目标不一致的补丁、完整消息或其他事件，不记录原始消息 ID |
+| `sse_before_asset_edits` / `sse_metadata_merges` | 观察到成图前普通消息更新 / 成图后追加辅助元数据的流数，每类每条流最多记一次 |
+| `sse_structure_*` / `sse_structure_op_*` | 首次不安全结构变更涉及的字段类别及操作（`add`、`append`、`replace`、`remove`、`other`），不记录原始路径或内容 |
+| `sse_assistant_parent_*` | 已成功的成图消息切换至助手消息时，区分父消息匹配（`linked`）、关联缺失（`missing`）、关联冲突（`conflict`）及回复类型不符（`other`）。即使已因其他条件放弃提前返回，也会单独记录 |
+| `sse_after_assistant_end_ms` | 成图指针出现后，首次观察到后续助手消息报告轮次结束，至停止读流的时间。即使未确认关联也记录该间隔，不代表实际节省的时间 |
+| `sse_final_skip_unlinked_assistant` / `sse_final_skip_assistant_status` / `sse_final_skip_assistant_end` | 无法确认助手消息与成图的关联 / 已关联但助手消息缺少成功状态 / 已关联但助手消息缺少轮次结束标记 |
+| `sse_second_image_delta_ms` | 首个候选出现到流中首次同时有两个不同资源 ID 的间隔，单位毫秒。同一 ID 的两种地址不重复计数，0 表示间隔不足 1 毫秒 |
 | `sse_prefetch_wait_ms` | 流结束后仍需等待该次并行取图的时间，已完成时为 0，不重复计入总耗时 |
 | `sse_resolve_fallbacks` | SSE 已给出 ID，但地址尚未就绪，转为查询原会话的次数 |
 | `poll_requests` | 流结束后发出的会话查询请求数，包含重试，不含解析下载地址 |
-| `candidates` | 最终尝试的候选图片 ID 数，文件与附件按 ID 去重 |
+| `poll_conversation_ms` / `poll_tasks_ms` / `poll_wait_ms` | 查询会话、核对任务列表、等待下次查询（含首次等待及错误退避）的累计时间，均包含在 `poll_ms` 内 |
+| `poll_errors` / `poll_invalid_response` / `poll_found` | 会话查询或解码失败、会话响应异常、查到候选成图标识的次数 |
+| `poll_async` / `poll_unfinished` / `poll_not_terminal` | 存在异步标记、消息尚未完成、无法确认最终回复的次数。工具信号本身不能证明任务仍在执行 |
+| `poll_no_anchor` / `poll_wrong_turn` / `poll_pending_asset` | 无法定位分支、与提交的用户消息不符、存在预览或未确认图片的次数 |
+| `poll_task_checks` / `poll_task_present` / `poll_task_errors` / `poll_tasks_incomplete` | 核对任务列表的次数，以及其中有关联任务、查询失败或结果不完整的次数 |
+| `poll_confirming` / `poll_final_text` / `poll_final_empty` / `poll_tool_failed` | 等待回复稳定、确认文字回复、确认空回复、确认生图工具明确失败的次数 |
+| `candidates` | 最终候选资源 ID 数，文件与附件按 ID 去重。首选可用就会停止下载，因此该数字不代表实际下载或交付的图片数 |
 
-`webp_ms` 包含参考图转码总耗时。`webp_queue_ms`、`webp_decode_ms`、`webp_encode_ms` 和 `webp_shared_wait_ms` 分别记录等待转码槽、解码、编码和等待相同参考图的时间，不重复计入阶段合计。`webp_encodes` 统计实际编码尝试，`webp_reused` 统计复用成功的次数。
+开启参考图压缩后，仅当静态 JPEG、PNG 长边超过 2048 px 或文件超过 3 MiB 时才尝试 WebP 转码，保留原分辨率。`webp_within_limits` 统计两项均未超过而直接使用原图的次数，这些图片不计入 `webp_ms`。`webp_ms` 包含参考图转码总耗时。`webp_queue_ms`、`webp_decode_ms`、`webp_encode_ms` 和 `webp_shared_wait_ms` 分别记录等待转码槽、解码、编码和等待相同参考图的时间，不重复计入阶段合计。`webp_encodes` 统计实际编码尝试，`webp_reused` 统计复用成功的次数。
 
 `web_setup_ms` 记录每次 Web 准备从启动预检到会话校验和上传完成（或失败退出）的实际耗时。它包含首页、转码等并行步骤，排除输入、排队和后续 `prepare_ms`。多次尝试或多张成图按次累计，作为明细展示，不再加到阶段合计中。`preflight_plan_tail_ms` 表示身份和额度检查结束后等待套餐的时间。
 
 `upload_ms` 包含申请上传地址 `upload_allocate_ms`、地址就绪后等待套餐放行 `upload_plan_wait_ms`、传输文件及重试等待 `upload_put_ms`、确认上传 `upload_confirm_ms`。`upload_allocate_overlap_ms` 是申请地址与预检重叠的时间，已经包含在申请耗时内。等待放行不占用 `image_upload_timeout_secs`；放行后只使用扣除申请耗时后的剩余预算，调用方取消或到期仍立即生效。`upload_put_retries` 只统计重新发送文件的次数。多张参考图按各自耗时累计。
 
-文件 PUT 最多尝试 3 次，连续无进展的阈值依次为 5、10、20 秒。连接阶段推进、HTTP 传输层读取到非空请求体数据、完成写入都会更新进展；读取请求体不代表远端已收到这些字节。停滞或可重试错误只重发同一地址的完整文件，退避 300、600 毫秒，并遵守更长的 `Retry-After`。所有尝试共用单张参考图的上传总时限。收到成功状态后，最多再用 1 秒读取 8 KiB 响应体以便复用连接；读取中断不会触发重传。
+关闭生图自动重试（`image_account_retries: 0`）时，文件 PUT 只发送一次。开启时最多尝试 3 次，连续无进展的阈值依次为 5、10、20 秒。连接阶段推进、HTTP 传输层读取到非空请求体数据、完成写入都会更新进展；读取请求体不代表远端已收到这些字节。停滞或可重试错误只重发同一地址的完整文件，退避 300、600 毫秒，并遵守更长的 `Retry-After`。所有尝试共用单张参考图的上传总时限。收到成功状态后，最多再用 1 秒读取 8 KiB 响应体以便复用连接；读取中断不会触发重传。
 
 `upload_put_dns_ms`、`upload_put_tcp_ms`、`upload_put_tls_ms` 分别记录解析、建连、握手，`upload_put_acquire_ms` 记录其余连接等待。`upload_put_write_ms` 是获取连接至写完请求的时间，`upload_put_response_ms` 是写完至收到响应头的时间。`upload_put_drain_ms` 和 `upload_put_backoff_ms` 分别记录读取响应体和退避。复用连接时可能没有 DNS、TCP、TLS 明细。`upload_put_conn_reused` 统计复用现有连接的次数；`upload_put_tls_resumed` 统计新连接成功恢复 TLS 会话的次数，取决于存储端是否支持。`upload_put_stalls` 和 `upload_put_stall_<阶段>` 分别统计总停滞次数和各阶段停滞次数。这些耗时明细均已包含在 `upload_put_ms` 内。
 
@@ -170,11 +202,13 @@ Web 生图在 SSE 期间不查询会话详情，也没有按时间或静默间�
 
 `download_ms` 的明细是等待下载响应头 `download_headers_ms`、接收图片 `download_body_ms`；重试退避只计入父阶段。上传、提交、下载的明细均不重复计入阶段合计。
 
-`store_ms` 记录保存成图的总耗时。其明细包括等待压缩槽 `store_compress_queue_ms`、执行 PNG 压缩 `store_compress_ms`、本机写盘 `store_write_ms`、远端直传 `store_remote_ms`、过期清理检查 `store_cleanup_ms` 和数据库索引 `store_index_ms`。双存模式的数据库耗时包含同步任务入队，后台压缩与上传不计入当前请求。未执行的步骤不记录。
+仅 WebDAV/R2 开启成图压缩时，预下载完整解码后即可在本地预压缩 PNG。`png_precompress_ms` 是独立阶段，包含 `png_compress_queue_ms` 和 `png_compress_ms`。复用时 `png_sse_overlap_ms` 和 `png_after_sse_ms` 分别表示与读流重叠的部分和停止读流后剩余的处理时间，均为明细。未选用的候选不会上传。选中的图片先压缩再上传一次，上传成功后才返回地址。
 
-`metadata_ms` 记录保存图片归属与提示词的耗时，`result_ms` 记录结果编码、用量估算等处理。`metadata_errors` 记录元数据写入失败次数。
+`store_ms` 记录保存成图的总耗时。其明细包括未预压缩时的等待压缩槽 `store_compress_queue_ms`、执行 PNG 压缩 `store_compress_ms`、本机写盘 `store_write_ms`、远端直传 `store_remote_ms`和数据库索引 `store_index_ms`。过期清理由后台定时执行，不计入生图耗时。仅本机 PNG 压缩和双存模式的数据库耗时包含后台任务入队，后台处理不计入当前请求。未执行的步骤不记录。
 
-多个子任务和准备工作可能并行执行。`overlap_ms` 表示阶段相加时重复计算的时间，`other_ms` 包含未分项的处理和毫秒取整差额。计算总耗时时，预检只计 `account_preflight_ms`，保存只计 `store_ms`，排队只计账号和出口两项。所有阶段耗时之和（含 `other_ms`）减去 `overlap_ms` 等于 `duration_ms`。旧日志仅能对比已记录阶段之和与总耗时，无法按差额反推某个阶段的耗时。
+同步生图时，归属和编辑标志随图片索引一起写入，计入 `store_index_ms`；异步任务在结算时确认归属。提示词由同一次请求共用调用日志。`result_ms` 记录结果编码、用量估算等处理。
+
+多个子任务和准备工作可能并行执行。`overlap_ms` 表示阶段相加时重复计算的时间，`other_ms` 包含未分项的处理和毫秒取整差额。计算总耗时时，预检只计 `account_preflight_ms`，预压缩和保存分别计 `png_precompress_ms` 和 `store_ms`，排队只计账号和出口两项。所有阶段耗时之和（含 `other_ms`）减去 `overlap_ms` 等于 `duration_ms`。旧日志仅能对比已记录阶段之和与总耗时，无法按差额反推某个阶段的耗时。
 
 Web 图生图用 `file-service://<file_id>` 提交参考图。上游可能在无角色的增量 patch 和工具消息中以 `file-service://` 或 `sediment://` 回显输入图。判断是否需要轮询前，以及每次轮询后，都要从两类资源中排除本次上传的文件 ID、对应的 `library_file_id` 和占位符 `file_upload`。只有输入图时继续等待成图。图片对象不拼入文本增量。
 
@@ -249,7 +283,7 @@ I can't assist with that request. If you have another type of modification...
 
 | 条件 | 行为 |
 |:--|:--|
-| 有 assistant 拒绝文本 | 结束请求，对外返回通用错误，拒绝正文仅在调用日志中保留 |
+| 只有 assistant 文字 | 明确内容政策拒绝返回 400；其余普通文字返回 502，正文仅在调用日志中保留 |
 | `tool_invoked == false` | 说明没有实际工具结果 |
 | 没有 `role=tool` 且 `async_task_type=image_gen` 的消息 | 不应收集输出图片 |
 | 用户输入消息里有图片指针 | 仍然只视为输入附件 |
@@ -268,7 +302,7 @@ I can't assist with that request. If you have another type of modification...
 }
 ```
 
-若 `blocked == true`，应认为本轮被策略拦截。后续如有 assistant 文本，应优先返回该文本；若没有文本，可返回合适的错误信息。
+若 `blocked == true`，本轮按内容拒绝处理。对外仅返回通用提示，assistant 文本保留在管理日志中。
 
 ## marker 和 title 事件
 
@@ -314,9 +348,11 @@ SSE 结束后可按以下顺序判断结果：
 
 1. 明确拦截或拒绝时停止处理。优先处理当前轮次的 GIF 附件；静态成图先核对并行取图的候选，匹配则复用，否则按最终指针取图。
 2. 收到 `[DONE]`、`tool_invoked=false` 且无输出指针时，先核对整条流的工具与任务信号。如果曾观察到工具调用、`turn_use_case="image gen"` 或任务正在执行，保留原会话并继续查询。流中断或事件损坏时也不触发未调用工具的补试。
-3. 已确认未调用工具时跳过轮询。额度提示和普通文本沿用各自的错误处理。空回复或只包含生图参数的 JSON（非空 `referenced_image_ids` 或尺寸 `size` 和张数 `n`）允许使用更明确的指令补试一次，复用当前账号、并发槽和参考图。两次均未调用时返回 `image_tool_not_invoked`。日志的 `image_timing` 通过 `no_tool_turns` 和 `no_tool_retries` 分别记录未调用和补试次数。
+3. 已确认未调用工具时跳过轮询。空回复和只包含生图参数的 JSON（非空 `referenced_image_ids` 或尺寸 `size` 和张数 `n`）各最多换号重试 3 次，使用新的上传记录。无可用候选、关闭自动重试或已达上限时返回 502 `image_tool_not_invoked`。`no_tool_turns`、`no_tool_retries` 分别记录未调用和后续补试次数。普通文字返回 502 `upstream_image_task_error`，内容拦截或明确政策拒绝返回 400 `content_policy_violation`，额度不足走限流处理；三者均不触发未调用工具补试。
 4. 会话详情优先沿 `current_node` 回溯到本轮用户消息。无法定位分支时依次使用 `messages` 和按时间排序的节点。优先提取结构化成图，过滤预览、未完成消息及上传的参考图。
-5. 如果没有图片结果也没有文本，返回上游异常或空结果错误。
+5. 没有成图指针时，仅在本轮出现明确工具失败或已停止的助手回复，且没有异步任务、未完成消息或预览等冲突信号时，才核对 `/backend-api/tasks`。任务列表不完整、查询异常或仍有关联任务时重置确认时间，继续查询原会话，不重新提交。
+6. 当前分支必须能回溯至本次提交的用户消息。若末条消息或最终助手回复的直接父消息是已完成的工具消息，带 `metadata.is_error=true` 和明确的生成失败文本，并且任务列表确认无关联任务，立即返回 502 `upstream_image_task_error`，不触发生图超时冷却。仅出现过工具调用不能认定失败。
+7. 普通最终文字或空回复，须连续至少两次确认无关联任务，且同一节点、版本和回复保持稳定：最终文字至少 9.5 秒，空回复至少 15 秒。已结束的同分支工具调用不阻止确认最终文字；空回复仍保留工具检查。确认空结果返回 502 `no_image_generated`。
 
 ## 私有区(PUA)标注清洗
 

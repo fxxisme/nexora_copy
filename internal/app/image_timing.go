@@ -2,8 +2,11 @@ package app
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -14,13 +17,15 @@ type imageTimingKey struct{}
 
 // Durations are cumulative work per stage. Parallel uploads and concurrent slots can overlap.
 type imageTimings struct {
-	started   time.Time
-	mu        sync.Mutex
-	values    map[string]int64
-	workMS    int64 // completed top-level stages only, excluding all breakdowns
-	active    int
-	busySince time.Time
-	covered   time.Duration
+	started          time.Time
+	mu               sync.Mutex
+	values           map[string]int64
+	workMS           int64 // completed top-level stages only, excluding all breakdowns
+	active           int
+	busySince        time.Time
+	covered          time.Duration
+	noOutputAccounts []string
+	failures         []imageAttemptFailure
 }
 
 func timedImageRequest(r *http.Request) *http.Request {
@@ -45,16 +50,51 @@ func (m *imageTimings) add(name string, n int64) {
 	m.mu.Unlock()
 }
 
+// Record only local IDs in the management log, including failed attempts
+// recovered by another identity and parallel outputs of the same request.
+func (m *imageTimings) recordNoOutput(accountID int64) {
+	if m == nil || accountID <= 0 {
+		return
+	}
+	m.mu.Lock()
+	m.noOutputAccounts = append(m.noOutputAccounts, strconv.FormatInt(accountID, 10))
+	m.mu.Unlock()
+}
+
 // Stream milestones are offsets from the response headers, not additional
 // stages. Keep the longest silent interval across all turns of the request.
 type imageSSEClock struct {
 	start, last, tool, candidate time.Time
-	longest                      time.Duration
+	longest, gapStart            time.Duration
+	multiple                     bool
 	events                       int64
 	metrics                      *imageTimings
 }
 
-func (c *imageSSEClock) observe(toolSeen bool, files, attachments, inputs []string) {
+// The scanner ignores SSE comments and partial frames. Measure blocked body
+// reads separately; a long gap between events need not be a stalled read.
+// Only the scanner writes longest. Read it after scanImageSSE joins it.
+type imageSSEBody struct {
+	io.ReadCloser
+	longest time.Duration
+}
+
+func (b *imageSSEBody) Read(buf []byte) (int, error) {
+	start := time.Now()
+	n, err := b.ReadCloser.Read(buf)
+	b.longest = max(b.longest, time.Since(start))
+	return n, err
+}
+
+func (c *imageSSEClock) advance(now time.Time) {
+	if gap := now.Sub(c.last); gap > c.longest {
+		c.longest, c.gapStart = gap, c.last.Sub(c.start)
+	}
+	c.last = now
+}
+
+// The caller has already excluded inputs and deduplicated each URI scheme.
+func (c *imageSSEClock) observe(toolSeen bool, files, attachments []string) {
 	if c.metrics == nil {
 		return
 	}
@@ -63,22 +103,24 @@ func (c *imageSSEClock) observe(toolSeen bool, files, attachments, inputs []stri
 		c.metrics.add("sse_first_event_ms", now.Sub(c.start).Milliseconds())
 	}
 	c.events++
-	c.longest = max(c.longest, now.Sub(c.last))
-	c.last = now
+	c.advance(now)
 	if toolSeen && c.tool.IsZero() {
 		c.tool = now
 		c.metrics.add("sse_first_tool_ms", now.Sub(c.start).Milliseconds())
 	}
-	if c.candidate.IsZero() {
-		output := func(id string) bool { return id != "" && id != "file_upload" && !slices.Contains(inputs, id) }
-		if slices.ContainsFunc(files, output) || slices.ContainsFunc(attachments, output) {
-			c.candidate = now
-			c.metrics.add("sse_first_image_ms", now.Sub(c.start).Milliseconds())
-		}
+	if c.candidate.IsZero() && len(files)+len(attachments) > 0 {
+		c.candidate = now
+		c.metrics.add("sse_first_image_ms", now.Sub(c.start).Milliseconds())
+	}
+	// Two URI schemes can represent the same candidate.
+	if !c.multiple && (len(files) > 1 || len(attachments) > 1 ||
+		len(files) == 1 && len(attachments) == 1 && files[0] != attachments[0]) {
+		c.multiple = true
+		c.metrics.add("sse_second_image_delta_ms", now.Sub(c.candidate).Milliseconds())
 	}
 }
 
-func (c *imageSSEClock) finish() {
+func (c *imageSSEClock) finish(longestRead time.Duration) {
 	if c.metrics == nil {
 		return
 	}
@@ -86,10 +128,15 @@ func (c *imageSSEClock) finish() {
 	if !c.candidate.IsZero() {
 		c.metrics.add("sse_after_image_ms", end.Sub(c.candidate).Milliseconds())
 	}
-	gap := max(c.longest, end.Sub(c.last)).Milliseconds()
+	c.advance(end)
 	c.metrics.mu.Lock()
-	c.metrics.values["sse_max_gap_ms"] = max(c.metrics.values["sse_max_gap_ms"], gap)
-	c.metrics.values["sse_events"] += c.events
+	values := c.metrics.values
+	if gap, ok := values["sse_max_gap_ms"]; !ok || c.longest.Milliseconds() > gap {
+		values["sse_max_gap_ms"] = c.longest.Milliseconds()
+		values["sse_max_gap_start_ms"] = c.gapStart.Milliseconds()
+	}
+	values["sse_max_read_ms"] = max(values["sse_max_read_ms"], longestRead.Milliseconds())
+	values["sse_events"] += c.events
 	c.metrics.mu.Unlock()
 }
 
@@ -180,6 +227,12 @@ func (m *imageTimings) write(detail map[string]any) int64 {
 	defer m.mu.Unlock()
 	now := time.Now()
 	total := now.Sub(m.started).Milliseconds()
+	if len(m.noOutputAccounts) > 0 {
+		detail["image_no_output_account_ids"] = strings.Join(m.noOutputAccounts, ", ")
+	}
+	if len(m.failures) > 0 {
+		detail["image_attempt_failures"] = slices.Clone(m.failures)
+	}
 	if len(m.values) == 0 {
 		return total
 	}

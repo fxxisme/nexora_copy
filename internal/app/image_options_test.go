@@ -37,8 +37,8 @@ func TestImageGenerationOptionsFromConfig(t *testing.T) {
 }
 
 func TestShouldRetryImageAccountForTemporaryTimeouts(t *testing.T) {
-	if !shouldRetryImageAccount(errors.New("image generation SSE timed out (600s)")) {
-		t.Fatal("expected image SSE timeout to be retryable")
+	if shouldRetryImageAccount(errors.New("image generation SSE timed out (600s)")) {
+		t.Fatal("SSE timeout must not submit another generation")
 	}
 	if !shouldRetryImageAccount(errors.New("GET /backend-api/conversation failed: status=503 body=busy")) {
 		t.Fatal("expected upstream 503 to be retryable")

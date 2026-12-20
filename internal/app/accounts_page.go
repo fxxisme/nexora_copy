@@ -141,7 +141,7 @@ func (s *Store) accountEmailPredicate(emails []string) (string, string) {
 }
 
 func (s *Store) selectedAccounts(ctx context.Context, emails []string) ([]Account, error) {
-	defer monitorDB("accounts.selected", time.Now())
+	defer s.monitorDB("accounts.selected", time.Now())
 	if len(emails) == 0 {
 		return []Account{}, nil
 	}
@@ -184,7 +184,7 @@ func (s *Server) writeAccountPage(w http.ResponseWriter, r *http.Request, q acco
 }
 
 func (s *Store) accountPage(ctx context.Context, q accountPageQuery) (map[string]any, error) {
-	defer monitorDB("accounts.page", time.Now())
+	defer s.monitorDB("accounts.page", time.Now())
 	where, args := s.accountWhere(q)
 	if q.EmailsOnly {
 		rows, err := s.db.QueryContext(ctx, "SELECT DISTINCT email FROM app_account_records"+where+" AND email<>'' ORDER BY email", args...)
@@ -247,14 +247,20 @@ func (s *Store) accountPage(ctx context.Context, q accountPageQuery) (map[string
 
 // All pool summaries use the same scope, independent of pagination and filters.
 // An unknown account can retain a previous quota that must not be added here.
-const accountQuotaStatsSQL = `COUNT(CASE WHEN status='active' AND type NOT IN ('pro','prolite') AND image_quota_unknown THEN 1 END),
- COALESCE(SUM(CASE WHEN status='active' AND type NOT IN ('pro','prolite') AND NOT image_quota_unknown AND quota>0 THEN quota ELSE 0 END),0),
- COUNT(CASE WHEN status='active' AND type IN ('pro','prolite') THEN 1 END)`
+const imageQuotaSummaryColumns = `ROW_NUMBER() OVER (PARTITION BY image_identity ORDER BY
+	CASE WHEN status='active' THEN 0 ELSE 1 END, image_quota_unknown, quota, id) AS quota_rank,
+	` + imageSharedQuotaSQL + ` OVER (PARTITION BY image_identity) AS shared_quota`
+
+const imageQuotaSummarySource = `(SELECT status,type,group_id,` + imageQuotaSummaryColumns + ` FROM app_account_records) AS accounts`
+
+const accountQuotaStatsSQL = `COUNT(CASE WHEN quota_rank=1 AND status='active' AND type NOT IN ('pro','prolite') AND shared_quota IS NULL THEN 1 END),
+ COALESCE(SUM(CASE WHEN quota_rank=1 AND status='active' AND type NOT IN ('pro','prolite') AND shared_quota>0 THEN shared_quota ELSE 0 END),0),
+ COUNT(CASE WHEN quota_rank=1 AND status='active' AND type IN ('pro','prolite') THEN 1 END)`
 
 func accountPageStats(ctx context.Context, tx *sql.Tx, result map[string]any) error {
 	rows, err := tx.QueryContext(ctx, `SELECT status,type,group_id,COUNT(*),
 	`+accountQuotaStatsSQL+`
-	FROM app_account_records GROUP BY status,type,group_id`)
+	FROM `+imageQuotaSummarySource+` GROUP BY status,type,group_id`)
 	if err != nil {
 		return err
 	}

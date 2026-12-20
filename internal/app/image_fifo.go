@@ -25,14 +25,32 @@ func (q *imageFIFO) notify(key string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if line := q.lines[key]; line != nil {
-		select {
-		case line.Front().Value.(chan struct{}) <- struct{}{}:
-		default:
-		}
+		wakeImageQueue(line)
+	}
+}
+
+func wakeImageQueue(line *list.List) {
+	select {
+	case line.Front().Value.(chan struct{}) <- struct{}{}:
+	default:
+	}
+}
+
+// Different eligibility classes can share a slot. Wake just the head of
+// each class; the database reservation remains the concurrency authority.
+func (q *imageFIFO) notifyAll() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, line := range q.lines {
+		wakeImageQueue(line)
 	}
 }
 
 func (q *imageFIFO) acquire(ctx context.Context, key string, try func() (busy bool, err error)) error {
+	return q.acquireWithWait(ctx, key, nil, try)
+}
+
+func (q *imageFIFO) acquireWithWait(ctx context.Context, key string, beforeWait func() error, try func() (busy bool, err error)) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -59,10 +77,16 @@ func (q *imageFIFO) acquire(ctx context.Context, key string, try func() (busy bo
 		if line.Len() == 0 {
 			delete(q.lines, key)
 		} else if head {
-			line.Front().Value.(chan struct{}) <- struct{}{}
+			wakeImageQueue(line)
 		}
 	}()
 	if !first {
+		if beforeWait != nil {
+			if err := beforeWait(); err != nil {
+				return err
+			}
+			beforeWait = nil
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -75,6 +99,12 @@ func (q *imageFIFO) acquire(ctx context.Context, key string, try func() (busy bo
 		}
 		if busy, err := try(); !busy || err != nil {
 			return err
+		}
+		if beforeWait != nil {
+			if err := beforeWait(); err != nil {
+				return err
+			}
+			beforeWait = nil
 		}
 		// Other processes, expired leases and live config changes cannot signal us.
 		select {
