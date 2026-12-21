@@ -151,7 +151,7 @@ func TestImageFIFOProxyPreservesCallerDeadline(t *testing.T) {
 	for i := range 3 {
 		go func() {
 			client := &UpstreamClient{token: "test", proxyRoute: route, client: proxyRuntimeDoer(func(r *fhttp.Request) (*fhttp.Response, error) {
-				// Public homepage warm-up can race with a failed account check.
+				// Homepage warm-up can race with a failed account check.
 				// It is not one of the three authenticated probes per grant.
 				if r.URL.Path == "/" {
 					return upstreamTestResponse(200, "<html></html>"), nil

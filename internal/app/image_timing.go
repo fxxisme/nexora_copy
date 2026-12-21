@@ -15,7 +15,7 @@ import (
 
 type imageTimingKey struct{}
 
-// Durations are cumulative work per stage. Parallel uploads and concurrent slots can overlap.
+// Durations are cumulative work per stage. Preparation and concurrent outputs can overlap.
 type imageTimings struct {
 	started          time.Time
 	mu               sync.Mutex
@@ -26,6 +26,7 @@ type imageTimings struct {
 	covered          time.Duration
 	noOutputAccounts []string
 	failures         []imageAttemptFailure
+	lastPollState    string
 }
 
 func timedImageRequest(r *http.Request) *http.Request {
@@ -48,6 +49,28 @@ func (m *imageTimings) add(name string, n int64) {
 	m.mu.Lock()
 	m.values[name] += n
 	m.mu.Unlock()
+}
+
+func (m *imageTimings) pollState(reason string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.values[reason]++
+	m.lastPollState = reason
+	m.mu.Unlock()
+}
+
+// TTLs are gauges. Report the shortest observed lifetime across a batch.
+func (m *imageTimings) minDuration(name string, d time.Duration) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if previous, ok := m.values[name]; !ok || d.Milliseconds() < previous {
+		m.values[name] = d.Milliseconds()
+	}
 }
 
 // Record only local IDs in the management log, including failed attempts
@@ -232,6 +255,9 @@ func (m *imageTimings) write(detail map[string]any) int64 {
 	}
 	if len(m.failures) > 0 {
 		detail["image_attempt_failures"] = slices.Clone(m.failures)
+	}
+	if m.lastPollState != "" {
+		detail["image_poll_last_state"] = m.lastPollState
 	}
 	if len(m.values) == 0 {
 		return total

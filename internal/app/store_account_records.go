@@ -36,7 +36,7 @@ var dispatchAccountCodec = accountProjection(
 )
 
 var quotaWatchCodec = accountProjection(
-	"access_token", "email", "type", "source_type", "group_id", "proxy", "fp", "refresh_token", "default_model_slug",
+	"access_token", "account_id", "email", "type", "source_type", "group_id", "proxy", "fp", "refresh_token", "default_model_slug",
 	"status", "status_reason", "import_pending_status", "quota", "image_quota_unknown", "quota_checked_at", "quota_confirmed_at", "quota_unknown_checks",
 	"rate_limited_at", "restore_at", "rate_limit_reset_at", "last_error_at", "last_refresh_at", "last_refresh_error", "refresh_failures", "success", "fail",
 	"last_oauth_refresh_at", "oauth_refresh_retry_at", "expires_at", "created_at",
@@ -50,7 +50,7 @@ var accountListCodec = func() structSQLCodec[Account] {
 			// Only fetch the presence flag, never the token itself.
 			field.name = "TRIM(COALESCE(refresh_token, '')) <> '' AS has_refresh_token"
 			codec.fields = append(codec.fields, field)
-		case "status_reason", "last_refresh_at", "last_refresh_error", "last_success_at", "consecutive_failures", "last_error", "last_error_at":
+		case "refresh_token_issue", "status_reason", "last_refresh_at", "last_refresh_error", "last_success_at", "consecutive_failures", "last_error", "last_error_at":
 			codec.fields = append(codec.fields, field)
 		case "group_id", "proxy", "type", "source_type", "is_signup_token", "status", "quota", "image_quota_baseline", "image_quota_unknown", "quota_confirmed_at", "last_confirmed_quota", "trial_state", "trial_promo_label", "trial_checked_at", "email", "mfa_status", "mfa_secret", "password", "limits_progress", "restore_at", "window_success", "window_fail", "window_started_at", "window_reset_at", "created_at", "updated_at":
 			codec.fields = append(codec.fields, field)
@@ -93,8 +93,11 @@ func (s *Store) prepareAccountWriteTx(tx *sql.Tx, before, a Account) (Account, e
 		return Account{}, errors.New("invalid account status")
 	}
 	a = normalizeStoredAccount(a)
-	if ptrString(before.RefreshToken) != ptrString(a.RefreshToken) && before.LastOAuthRefreshAt == a.LastOAuthRefreshAt {
-		a.LastOAuthRefreshAt, a.OAuthRefreshRetryAt = "", ""
+	if ptrString(before.RefreshToken) != ptrString(a.RefreshToken) {
+		a.RefreshTokenIssue = ""
+		if before.LastOAuthRefreshAt == a.LastOAuthRefreshAt {
+			a.LastOAuthRefreshAt, a.OAuthRefreshRetryAt = "", ""
+		}
 	}
 	if storedAccountKey(a) == "" {
 		return Account{}, errors.New("account access_token is required")
@@ -151,6 +154,22 @@ func (s *Store) migrateStructuredAccounts() error {
 			}
 		}
 	}
+	if !existing["refresh_token_issue"] {
+		// Only carry forward explicit renewal rejections from the old structured
+		// diagnostics. An access-token 401 alone says nothing about the RT.
+		var matches []string
+		for _, status := range []string{"400", "401"} {
+			for _, code := range []string{"invalid_grant", "invalid_refresh_token", "refresh_token_invalidated"} {
+				suffix := "令牌刷新 HTTP " + status + " " + strings.ReplaceAll(code, "_", "!_") + "）"
+				matches = append(matches, "last_refresh_error LIKE '%"+suffix+"' ESCAPE '!'")
+			}
+		}
+		if _, err := tx.Exec(`UPDATE app_account_records SET refresh_token_issue='invalid'
+			WHERE status='abnormal' AND status_reason='authorization_invalid' AND TRIM(refresh_token)<>''
+			AND last_refresh_at<>'' AND last_oauth_refresh_at<=last_refresh_at AND (` + strings.Join(matches, " OR ") + ")"); err != nil {
+			return fmt.Errorf("migrate refresh token issues: %w", err)
+		}
+	}
 	if !existing["created_ms"] {
 		if err := s.addAccountCreatedMS(tx); err != nil {
 			return err
@@ -169,13 +188,16 @@ func (s *Store) migrateStructuredAccounts() error {
 		"CREATE TABLE IF NOT EXISTS app_account_history (seq " + primary + ",account_id BIGINT NOT NULL REFERENCES app_account_records(id) ON DELETE CASCADE,changed_at TEXT NOT NULL,previous_status TEXT NOT NULL,next_status TEXT NOT NULL,reason TEXT NOT NULL)",
 		"CREATE INDEX IF NOT EXISTS app_account_history_idx ON app_account_history(account_id,seq)",
 		"CREATE INDEX IF NOT EXISTS app_account_created_idx ON app_account_records (created_ms)",
-		"CREATE INDEX IF NOT EXISTS app_account_page_idx ON app_account_records (" + accountPageOrder + ")",
+		"CREATE INDEX IF NOT EXISTS app_account_page_v2_idx ON app_account_records (" + accountPageOrder + ")",
+		"DROP INDEX IF EXISTS app_account_page_idx",
 		"CREATE INDEX IF NOT EXISTS app_account_token_idx ON app_account_records (token_hash)",
 		"CREATE INDEX IF NOT EXISTS app_account_image_identity_idx ON app_account_records (image_identity,id)",
 		"CREATE INDEX IF NOT EXISTS app_account_receipt_idx ON app_account_records (import_receipt) WHERE import_receipt<>'' AND email IS NULL",
 		"CREATE INDEX IF NOT EXISTS app_account_image_idx ON app_account_records (status, source_type, is_signup_token, last_used_at, id)",
 		"CREATE INDEX IF NOT EXISTS app_account_dispatch_identity_idx ON app_account_records (" + imageDispatchOrder + ") WHERE " + imageServingSQL,
 		"CREATE INDEX IF NOT EXISTS app_account_group_idx ON app_account_records (group_id)",
+		"DROP INDEX IF EXISTS app_account_reauthorize_idx",
+		"CREATE INDEX IF NOT EXISTS app_account_repair_idx ON app_account_records (email) WHERE " + pooledRepairSQL,
 		"CREATE TABLE IF NOT EXISTS app_image_account_leases (id TEXT PRIMARY KEY, account_id BIGINT NOT NULL REFERENCES app_account_records(id) ON DELETE CASCADE, expires_at BIGINT NOT NULL)",
 		"CREATE INDEX IF NOT EXISTS app_image_lease_expiry_idx ON app_image_account_leases (expires_at)",
 		"CREATE INDEX IF NOT EXISTS app_image_lease_account_idx ON app_image_account_leases (account_id,expires_at)",
@@ -318,6 +340,7 @@ func (s *Store) insertAccountRowsTx(tx *sql.Tx, inserts []accountInsert, mode ac
 			values = append(values, insert.ordinal, storedAccountKey(next), accountCreatedMS(next.CreatedAt), accountTokenTimes(next).ExpiresAt, imageIdentity(next))
 			values = append(values, fields...)
 			if byOrdinal != nil {
+				*insert.row = next
 				byOrdinal[insert.ordinal] = insert.row
 			}
 		}
@@ -674,7 +697,7 @@ func (s *Store) mutateAccountSet(scope []int64, emails, receipts []string, mutat
 				return errors.New("duplicate accounts id")
 			}
 			seen[old.ID] = true
-			if err := s.writeAccountTx(tx, old, next); err != nil {
+			if err := s.writeAccountVersionTx(tx, old, &desired[i]); err != nil {
 				return err
 			}
 			if scoped {

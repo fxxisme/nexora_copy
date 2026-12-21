@@ -19,6 +19,34 @@ import (
 	http "github.com/bogdanfinn/fhttp"
 )
 
+func TestCurlImageHomepageKeepsSessionOutOfArguments(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "curl-fixture")
+	const script = `#!/bin/sh
+set -eu
+test "$1" = "--disable"
+test "$2" = "--header"
+test "$3" = "@-"
+for arg do
+  case "$arg" in *secret-*|--data-binary|--location) exit 1;; esac
+done
+headers=$(cat)
+case "$headers" in *"Authorization: Bearer secret-token"*) ;; *) exit 2;; esac
+case "$headers" in *"Oai-Device-Id: secret-device"*) ;; *) exit 3;; esac
+case "$headers" in *"Oai-Session-Id: secret-session"*) ;; *) exit 4;; esac
+printf 'HTTP/2 200 OK\r\n\r\n<html></html>'
+`
+	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	client := &UpstreamClient{
+		client: &curlImpersonateClient{binGetter: func() (string, error) { return bin, nil }},
+		token:  "secret-token", deviceID: "secret-device", sessionID: "secret-session",
+	}
+	if err := client.bootstrapWithRetry(t.Context(), true); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCurlSOCKSResolvesRemotelyAndVerifiesTLS(t *testing.T) {
 	bin, err := exec.LookPath("curl")
 	if err != nil {

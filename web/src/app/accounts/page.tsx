@@ -147,8 +147,13 @@ function AccountHealth({ account, view }: { account: Account; view: "card" | "ta
   );
 }
 
+function isConfirmedZero(account: Account) {
+  return account.quota === 0 && !account.image_quota_unknown && !!account.quota_confirmed_at;
+}
+
 function isUnlimitedImageQuotaAccount(account: Account) {
-  return account.type === "pro" || account.type === "prolite";
+  const type = account.type?.toLowerCase();
+  return (type === "pro" || type === "prolite") && !isConfirmedZero(account);
 }
 
 function imageQuotaUnknown(account: Account) {
@@ -163,6 +168,7 @@ function formatCompact(value: number) {
 }
 
 function formatQuota(account: Account) {
+  if (isConfirmedZero(account) && account.status === "active") return "0 · 暂停分配";
   if (isUnlimitedImageQuotaAccount(account)) {
     return "∞";
   }
@@ -253,13 +259,20 @@ function accountProxyLabel(account: Account, groups: ProxyGroup[], accountGroups
 function RefreshTokenBadge({ account }: { account: Account }) {
   const saved = account.has_refresh_token;
   if (saved == null) return null;
+  const invalid = saved && account.refresh_token_issue === "invalid";
+  const retry = saved && account.refresh_token_issue === "retry";
+  const label = !saved ? "RT 缺失" : invalid ? "RT 已失效" : retry ? "RT 待复查" : "RT 已保存";
   return (
     <Badge
       variant="outline"
-      className={cn("rounded-md font-medium", saved ? "border-emerald-200 bg-emerald-50 text-emerald-700" : "text-muted-foreground")}
-      title={saved ? "已保存刷新令牌，未校验有效性" : "未保存刷新令牌"}
+      className={cn("rounded-md font-medium", !saved || invalid || retry
+        ? "border-amber-200 bg-amber-50 text-amber-800"
+        : "border-emerald-200 bg-emerald-50 text-emerald-700")}
+      title={!saved || invalid ? `${label}，修复任务会自动尝试重新授权；无可用登录方式时需本人授权` : retry
+        ? "上次刷新未确认，保留原令牌等待复查"
+        : "已保存刷新令牌，未校验当前有效性"}
     >
-      {saved ? "RT 已保存" : "RT 缺失"}
+      {label}
     </Badge>
   );
 }
@@ -505,6 +518,8 @@ function AccountCard({
           <span className="font-data tabular-nums text-xs">
             {isUnlimited ? (
               <span className="font-semibold text-emerald-600">∞</span>
+            ) : isConfirmedZero(account) ? (
+              <span title="已确认图片额度为零，暂不分配生图任务" className="text-muted-foreground">{formatQuota(account)}</span>
             ) : isUnknown ? (
               <span className="text-muted-foreground" title={account.quota_confirmed_at ? formatDateTime(account.quota_confirmed_at) : undefined}>{formatQuota(account)}</span>
             ) : (
@@ -684,6 +699,7 @@ function AccountsPageContent() {
     const isImport = window.sessionStorage.getItem("accounts.importProgressId") === activeRefreshId;
     const stream = importStreamRef.current?.initial.progress_id === activeRefreshId ? importStreamRef.current : null;
     const finish = (progress: AccountRefreshProgress | null) => {
+      const quotaSummary = `额度已确认 ${progress?.refreshed ?? 0} 个，额度未知 ${progress?.quota_unknown ?? 0} 个`;
       window.sessionStorage.removeItem("accounts.importProgressId");
       window.sessionStorage.removeItem("accounts.refreshProgressId");
       importStreamRef.current = null;
@@ -696,14 +712,20 @@ function AccountsPageContent() {
         else toast.error("任务进度已失效，请核对号池中的账号状态");
       } else if (progress.import) {
         const result = progress.import;
-        const summary = `最终新增 ${result.added} 个，合并 ${result.merged} 个，刷新成功 ${progress.refreshed} 个，失败 ${progress.failed} 个`;
+        const rtSummary = result.rt_provided != null && result.rt_written != null
+          ? `提供 RT ${result.rt_provided} 个，新增或替换 RT ${result.rt_written} 个，`
+          : "";
+        const summary = `新增 ${result.added} 个，合并 ${result.merged} 个，${rtSummary}${quotaSummary}，刷新失败 ${progress.failed - result.invalid} 个${result.invalid ? `，无效记录 ${result.invalid} 条` : ""}`;
         if (result.error) toast.error(result.error);
         else if (progress.failed) toast.warning(summary);
+        else if (progress.quota_unknown) toast.info(summary);
         else toast.success(summary);
       } else if (progress.failed > 0) {
-        toast.error(`刷新成功 ${progress.refreshed} 个，失败 ${progress.failed} 个`);
+        toast.error(`${quotaSummary}，失败 ${progress.failed} 个`);
+      } else if (progress.quota_unknown) {
+        toast.info(quotaSummary);
       } else {
-        toast.success(`刷新成功 ${progress.refreshed} 个账户`);
+        toast.success(quotaSummary);
       }
     };
     const poll = async () => {
@@ -1115,11 +1137,11 @@ function AccountsPageContent() {
           <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
             <span className="font-medium text-foreground">
               {refreshProgress.import
-                ? refreshProgress.processed === refreshProgress.total ? "正在合并同邮箱账号" : "已入库，正在后台刷新"
+                ? refreshProgress.processed === refreshProgress.total ? "正在汇总导入结果" : "已入库，正在后台刷新额度和套餐"
                 : refreshProgress.done ? "账号刷新完成" : "正在刷新账号"}
             </span>
             <span className="font-data tabular-nums text-muted-foreground">
-              {refreshProgress.processed}/{refreshProgress.total} · 成功 {refreshProgress.refreshed} · 失败 {refreshProgress.failed}
+              {refreshProgress.processed}/{refreshProgress.total} · 额度已确认 {refreshProgress.refreshed} · 额度未知 {refreshProgress.quota_unknown ?? 0} · 失败 {refreshProgress.failed}
             </span>
           </div>
           {refreshProgress.import && (
@@ -1316,6 +1338,9 @@ function AccountsPageContent() {
       </section>
 
       <section className="pt-4">
+        {healthFilter === "rt_retry" && (
+          <p className="mb-3 text-sm text-amber-700">上次刷新未确认，原 RT 已保留，等待后续刷新复查。</p>
+        )}
         <div className="flex flex-wrap items-center gap-2">
             <div className="relative min-w-[220px] flex-1 sm:max-w-sm">
               <Search className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-stone-400" />
@@ -1372,6 +1397,8 @@ function AccountsPageContent() {
                 <SelectItem value="all">全部健康状态</SelectItem>
                 <SelectItem value="failed">连续失败 ≥ 2 次</SelectItem>
                 <SelectItem value="refresh">刷新失败</SelectItem>
+                <SelectItem value="rt_missing_or_invalid">RT 缺失或失效</SelectItem>
+                <SelectItem value="rt_retry">RT 待复查</SelectItem>
                 <SelectItem value="unknown">额度未知</SelectItem>
                 <SelectItem value="unidentified">未识别邮箱</SelectItem>
               </SelectContent>

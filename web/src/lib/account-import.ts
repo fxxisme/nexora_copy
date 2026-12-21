@@ -41,15 +41,20 @@ export function normalizeAccountImportRecord(value: unknown): AccountImportRecor
   const credentials = object(record.credentials) ?? object(record.credential);
   const tokens = object(record.tokens);
   const auth = object(record.auth);
+  delete result.refresh_token;
   const fields = ["access_token", "refresh_token", "id_token", "email", "client_id", "expires_at", "chatgpt_account_id", "chatgpt_user_id", "plan_type", "auth_mode", "password", "mfa_secret", "password_status", "mfa_status"];
   for (const key of fields) {
+    const alias = key === "access_token" ? "accessToken" : key === "refresh_token" ? "refreshToken" : undefined;
     const value = [
       record[key],
-      key === "access_token" ? record.accessToken : undefined,
+      alias && record[alias],
       key === "access_token" ? record.token : undefined,
       credentials?.[key],
+      alias && credentials?.[alias],
       tokens?.[key],
+      alias && tokens?.[alias],
       auth?.[key],
+      alias && auth?.[alias],
       key === "access_token" ? credentials?.token : undefined,
       key === "access_token" ? tokens?.token : undefined,
       key === "access_token" ? auth?.token : undefined,
@@ -58,8 +63,14 @@ export function normalizeAccountImportRecord(value: unknown): AccountImportRecor
     if (typeof value === "string") result[key] = value.trim();
   }
   if (typeof result.access_token !== "string" || !result.access_token.trim()) return null;
-  if (!result.source_type && (result.auth_mode === "web" || result.auth_mode === "codex")) {
-    result.source_type = result.auth_mode;
+  // Omit the source when it must be inferred from the token by the server.
+  delete result.source_type;
+  for (const field of [record.source_type, result.auth_mode]) {
+    const source = typeof field === "string" ? field.trim().toLowerCase() : undefined;
+    if (source === "web" || source === "codex") {
+      result.source_type = source;
+      break;
+    }
   }
   if (!result.user_id && result.chatgpt_user_id) result.user_id = result.chatgpt_user_id;
   if (!result.email && typeof result.name === "string" && result.name.includes("@")) {

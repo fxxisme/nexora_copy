@@ -15,8 +15,7 @@ func selectAbnormalAccounts(accounts []Account, emails []string) []Account {
 	}
 	selected := make([]Account, 0, len(want))
 	for _, account := range accounts {
-		credentialPending := account.RegistrationCompleted && !registerCredentialsComplete(account) && account.Status == AccountActive
-		if (account.Status == AccountAbnormal || credentialPending) && account.StatusReason != reasonIdentity && want[accountEmailKey(account.Email)] {
+		if needsAccountRepair(account) && want[accountEmailKey(account.Email)] {
 			selected = append(selected, account)
 			delete(want, accountEmailKey(account.Email))
 		}
@@ -65,7 +64,7 @@ func (s *Server) handleAccountsRepairStart(w http.ResponseWriter, r *http.Reques
 	pending := s.selectPendingRegisterEmails(selection.Emails, true)
 	skipped := 0
 	if len(selected)+len(pending) == 0 {
-		writeErr(w, http.StatusBadRequest, "请选择异常账号")
+		writeErr(w, http.StatusBadRequest, "请选择待修复账号")
 		return
 	}
 	targets := accountRepairTargets(selected, pending)
@@ -80,8 +79,9 @@ func (s *Server) handleAccountsRepairStart(w http.ResponseWriter, r *http.Reques
 
 func (s *Server) runAccountRepairJob(ctx context.Context, id string, accounts []Account, pendingEmails []string) {
 	defer s.accountRepairJobs.finish(id)
-	if err := s.ensureAccountRepairMihomo(ctx); err != nil {
-		for _, target := range accountRepairTargets(accounts, pendingEmails) {
+	targets := accountRepairTargets(accounts, pendingEmails)
+	if err := s.prepareAccountRepair(ctx, targets); err != nil {
+		for _, target := range targets {
 			s.accountRepairJobs.record(id, &accountRefreshFailure{Account: firstNonEmpty(target.email, "账号"), Error: "准备 Mihomo 修复代理失败: " + err.Error()})
 		}
 		return
@@ -90,7 +90,13 @@ func (s *Server) runAccountRepairJob(ctx context.Context, id string, accounts []
 	if s.register != nil {
 		mail = s.register.snapshot().Mail
 	}
-	runAccountRepairTargets(ctx, accountRepairTargets(accounts, pendingEmails), s.accountRepairThreads(), accountRepairTimeout(mail), s.repairAccountTarget, nil, func(item accountRepairTarget, _ int, err error) {
+	runAccountRepairTargets(ctx, targets, s.accountRepairThreads(), accountRepairTimeout(mail), s.repairAccountTarget, nil, func(item accountRepairTarget, _ int, err error) {
+		if err == nil && item.rtStatus.partial() {
+			s.accountRepairJobs.recordReport(id, accountRefreshReport{partial: &accountRefreshFailure{
+				Account: firstNonEmpty(item.email, "账号"), Code: "rt_" + string(item.rtStatus), Error: item.rtStatus.message(),
+			}})
+			return
+		}
 		if err == nil {
 			s.accountRepairJobs.record(id, nil)
 			return

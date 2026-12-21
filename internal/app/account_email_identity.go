@@ -120,21 +120,22 @@ func redactAccountManagementError(err error, account Account, proxy string) stri
 	}
 	return truncateText(message, 500)
 }
-func (s *Server) refreshAccountByEmail(ctx context.Context, snapshot Account) error {
+func (s *Server) refreshAccountByEmail(ctx context.Context, snapshot Account) (quotaOutcome, error) {
 	if snapshot.ID <= 0 || accountEmailKey(snapshot.Email) == "" {
-		return errImportChanged
+		return quotaNotChecked, errImportChanged
 	}
 	current, ok, err := s.store.AccountByID(snapshot.ID)
 	if err != nil {
-		return errors.New("读取账号失败")
+		return quotaNotChecked, errors.New("读取账号失败")
 	}
 	if !ok || accountEmailKey(current.Email) != accountEmailKey(snapshot.Email) {
-		return errors.New("account not found")
+		return quotaNotChecked, errors.New("account not found")
 	}
-	if err := s.refreshAccountInfo(ctx, current); err != nil {
-		return errors.New(redactAccountManagementError(err, current, s.cfg.Proxy))
+	outcome, err := s.refreshAccountData(ctx, current, nil, nil, (*UpstreamClient).GetUserInfo, refreshManual)
+	if err != nil {
+		return quotaNotChecked, errors.New(redactAccountManagementError(err, current, s.cfg.Proxy))
 	}
-	return nil
+	return outcome, nil
 }
 
 // An unidentified row cannot be addressed by email. Restrict this exception

@@ -39,7 +39,7 @@ func TestImageAccountPreflight401MarksAbnormalAndSwitchesAccounts(t *testing.T) 
 }
 
 func TestImageAccountPreflightExhaustedSwitchesAccounts(t *testing.T) {
-	testImagePreflightSwitch(t, http.StatusOK, `{"default_model_slug":"ignored","limits_progress":[{"feature_name":"image_gen","remaining":0,"reset_after":"2099-01-01T00:00:00Z"}]}`, AccountLimited, reasonQuota)
+	testImagePreflightSwitch(t, http.StatusOK, `{"default_model_slug":"ignored","limits_progress":[{"feature_name":"image_gen","remaining":0,"reset_after":"2099-01-01T00:00:00Z"}]}`, AccountActive, "")
 }
 
 func testImagePreflightSwitch(t *testing.T, status int, body string, wantStatus AccountStatus, wantReason AccountStatusReason) {
@@ -94,7 +94,7 @@ func testImagePreflightSwitch(t *testing.T, status int, body string, wantStatus 
 		t.Fatalf("expected a retained %s account (%s) and one settled generation", wantStatus, wantReason)
 	}
 	wantAuthFailures := int64(1)
-	if wantReason == reasonQuota {
+	if status == http.StatusOK {
 		wantAuthFailures = 0
 		a := rows[0]
 		if a.Quota != 0 || a.ImageQuotaUnknown || a.QuotaConfirmedAt == "" || a.QuotaCheckedAt != a.QuotaConfirmedAt ||
@@ -646,7 +646,7 @@ func TestImagePrepareRejectionDoesNotPenalizeOrRetry(t *testing.T) {
 			}
 			return upstreamTestResponse(status, `{"detail":"Invalid conversation body"}`), nil
 		})}
-		_, err := client.prepareImage(context.Background(), "a cat", "gpt-image-2", chatRequirements{})
+		_, err := client.prepareImage(context.Background(), "gpt-image-2", chatRequirements{})
 		if err == nil || shouldRetryImageAccount(err) {
 			t.Fatalf("prepare HTTP %d must not retry another account: %v", status, err)
 		}

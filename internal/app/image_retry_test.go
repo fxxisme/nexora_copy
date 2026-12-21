@@ -83,7 +83,7 @@ func TestImageHomepageDenialStopsBeforeUpload(t *testing.T) {
 		return s.runImageAttemptWithClient(ctx, c, *a, "test", "gpt-image-2", "", "", [][]byte{image, image})
 	})
 	m := imageTimingFrom(ctx)
-	if !isUpstreamBlockErrorText(err) || homes.Load() != 1 || probes.Load() != 3 || unexpected.Load() != 0 ||
+	if err == nil || isUpstreamBlockErrorText(err) || homes.Load() != 1 || probes.Load() != 3 || unexpected.Load() != 0 ||
 		m.values["preflight_quota_synced"] != 1 || m.values["image_candidates_checked"] != 1 ||
 		m.values["bootstrap_requests"] != 1 || m.values["bootstrap_retries"] != 0 || m.values["bootstrap_backoff_ms"] != 0 ||
 		m.values["account_switches"] != 0 || m.values["submission_attempts"] != 0 || len(m.failures) != 1 ||
@@ -108,7 +108,7 @@ func TestImageAccessBlockAndCooldownAccounting(t *testing.T) {
 		testImageAccessAccounting(t, `<html>Cloudflare private-detail</html>`, imageAccessBlocked, forbiddenBlock)
 	})
 	t.Run("ordinary HTML", func(t *testing.T) {
-		testImageAccessAccounting(t, `<html>private-detail</html>`, imageAccessDenied, forbiddenHTML)
+		testImageAccessAccounting(t, `<html>private-detail</html>`, "upstream_error", forbiddenHTML)
 	})
 }
 
@@ -139,7 +139,7 @@ func testImageAccessAccounting(t *testing.T, body, code string, kind forbiddenKi
 	first := outcome{code, "requirements", 2, 1}
 	second := outcome{imageAccessCooldown, "connection", 2, 1}
 	if kind == forbiddenHTML {
-		// A new call may reuse the public homepage and run its own session check.
+		// A new call with the same credential may reuse the homepage and run its own session check.
 		second = outcome{code, "requirements", 3, 2}
 	}
 	var firstErrorAt string
@@ -170,7 +170,7 @@ func testImageAccessAccounting(t *testing.T, body, code string, kind forbiddenKi
 		response := httptest.NewRecorder()
 		writeImageGenerationError(response, err)
 		if response.Code != http.StatusBadGateway || !strings.Contains(response.Body.String(), publicImageFailed) ||
-			strings.Contains(response.Body.String(), want.code) || strings.Contains(response.Body.String(), "private-detail") ||
+			!strings.Contains(response.Body.String(), `"code":"upstream_error"`) || strings.Contains(response.Body.String(), "image_access_") || strings.Contains(response.Body.String(), "private-detail") ||
 			strings.Contains(response.Body.String(), "403") || strings.Contains(response.Body.String(), "代理") {
 			t.Fatalf("public response: %d %s", response.Code, response.Body)
 		}
@@ -207,6 +207,9 @@ func TestImageAccessClassificationBoundaries(t *testing.T) {
 			err := imageFailureAt(imageBeforeSubmit, step, cause)
 			d := imageSetupDenial(err)
 			budget := imageRetryBudget{enabled: true, candidates: 3}
+			if class, retries := imageRetryClass(err); tc.want == forbiddenHTML && (class != "other" || retries != 0) {
+				t.Fatalf("%s: ordinary HTML 403 classified as %s, retries=%d", step, class, retries)
+			}
 			if d == nil || d.accessKind != tc.want || !errors.Is(err, cause) || isImageUploadLimited(err) ||
 				shouldRetryImageAccount(err) || budget.next(t.Context(), err, true) != err || accountErrorReason(err) != "" {
 				t.Fatalf("step=%s body=%q unexpected denial: %+v", step, tc.body, err)
@@ -426,7 +429,7 @@ func TestImageSetupRetryBoundaries(t *testing.T) {
 					resp.Header.Set("Retry-After", tc.after)
 					return resp, nil
 				})}
-				_, err := client.prepareImage(ctx, "test", "gpt-image-2", chatRequirements{})
+				_, err := client.prepareImage(ctx, "gpt-image-2", chatRequirements{})
 				if err == nil || calls != tc.calls || (tc.after == "1" && time.Since(start) < 2*time.Second) ||
 					(tc.name == "canceled" && !errors.Is(err, context.Canceled)) ||
 					(tc.status >= 500 && shouldRetryImageAccount(err)) {

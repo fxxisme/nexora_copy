@@ -48,7 +48,7 @@ func TestImagePrepareOptionalConduit(t *testing.T) {
 			client := &UpstreamClient{client: upstreamDoerFunc(func(req *http.Request) (*http.Response, error) {
 				return upstreamTestResponse(200, tc.body), nil
 			})}
-			_, err := client.prepareImage(context.Background(), "test", "gpt-image-2.6-sunburst", chatRequirements{})
+			_, err := client.prepareImage(context.Background(), "gpt-image-2.6-sunburst", chatRequirements{})
 			if (err != nil) != tc.wantError {
 				t.Fatalf("prepare error=%v", err)
 			}

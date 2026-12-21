@@ -117,14 +117,16 @@ func TestImportedIncompleteRegistrationRemainsVisibleToRepairAfterRestart(t *tes
 	s := pendingRecoveryTestServer(t)
 	partialEmail, completeEmail, legacyEmail, bannedEmail := "partial@example.com", "complete@example.com", "legacy@example.com", "banned@example.com"
 	password, secret := "stored-password", "stored-secret"
+	// Keep RTs present so only the unconfirmed password requires repair.
+	partialRT, completeRT := "partial-rt", "complete-rt"
 	for _, email := range []string{partialEmail, completeEmail, bannedEmail} {
 		if err := s.register.recordRecoveryEmail(email, "密码和 2FA 待完成"); err != nil {
 			t.Fatal(err)
 		}
 	}
 	accounts := []Account{
-		{AccessToken: "partial-token", Email: &partialEmail, Status: "active", Password: &password, PasswordStatus: "unverified", MFAStatus: "enabled", MFASecret: &secret},
-		{AccessToken: "complete-token", Email: &completeEmail, Status: "active", Password: &password, PasswordStatus: "confirmed", MFAStatus: "enabled", MFASecret: &secret},
+		{AccessToken: "partial-token", RefreshToken: &partialRT, Email: &partialEmail, Status: "active", Password: &password, PasswordStatus: "unverified", MFAStatus: "enabled", MFASecret: &secret},
+		{AccessToken: "complete-token", RefreshToken: &completeRT, Email: &completeEmail, Status: "active", Password: &password, PasswordStatus: "confirmed", MFAStatus: "enabled", MFASecret: &secret},
 		{AccessToken: "legacy-token", Email: &legacyEmail, Status: "active"},
 		{AccessToken: "banned-token", Email: &bannedEmail, Status: "banned"},
 	}
@@ -140,8 +142,8 @@ func TestImportedIncompleteRegistrationRemainsVisibleToRepairAfterRestart(t *tes
 		t.Fatal("incomplete import hidden or unrelated account changed")
 	}
 	targets := accountRepairTargets(got, nil)
-	if len(targets) != 1 || targets[0].email != partialEmail || targets[0].pending {
-		t.Fatal("pooled partial registration missing from repair queue")
+	if count := reloaded.pendingRepairCount(); count != 1 || len(targets) != 1 || targets[0].email != partialEmail || targets[0].pending || targets[0].rtOnly() {
+		t.Fatalf("expected only the pooled password repair after restart: pending=%d targets=%d", count, len(targets))
 	}
 	if ptrString(got[0].Password) != password || ptrString(got[0].MFASecret) != secret || !reloaded.hasRegisterRecovery(got[0]) {
 		t.Fatal("reconciling registration state lost credentials or recovery record")

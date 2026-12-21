@@ -22,6 +22,9 @@ const codexOAuthTokenURL = "https://auth.openai.com/oauth/token"
 const (
 	accessTokenRefreshLead = 24 * time.Hour
 	refreshTokenKeepalive  = 72 * time.Hour
+	rtIssueMissing         = "missing"
+	rtIssueInvalid         = "invalid"
+	rtIssueRetry           = "retry"
 )
 
 type oauthRefreshError struct {
@@ -118,6 +121,11 @@ func accountOAuthMaintenanceDue(a Account, now time.Time) bool {
 	if claims.needsRefresh(now) {
 		return true
 	}
+	anchor := oauthMaintenanceAnchor(a, claims)
+	return anchor.IsZero() || !now.Before(anchor.Add(refreshTokenKeepalive))
+}
+
+func oauthMaintenanceAnchor(a Account, claims oauthTokenTimes) time.Time {
 	anchor, err := parseAccountTime(a.LastOAuthRefreshAt)
 	if err != nil {
 		if claims.IssuedAt > 0 {
@@ -126,7 +134,7 @@ func accountOAuthMaintenanceDue(a Account, now time.Time) bool {
 			anchor, _ = parseAccountTime(ptrString(a.CreatedAt))
 		}
 	}
-	return anchor.IsZero() || !now.Before(anchor.Add(refreshTokenKeepalive))
+	return anchor
 }
 
 func oauthMaintenanceDeferred(a Account, now time.Time) bool {
@@ -157,6 +165,31 @@ func (s *Server) deferScheduledOAuthRefresh(observed Account, failure error) {
 
 func (s *Server) refreshObservedOAuth(ctx context.Context, observed Account, tokenURL string) (Account, error) {
 	return s.refreshObservedOAuthForJob(ctx, observed, tokenURL, "")
+}
+
+// A failed renewal and a working access token can coexist. Record only the
+// outcome for the observed credential, without changing the profile version
+// used by an in-flight import or overwriting a newer successful renewal.
+func (s *Store) recordRefreshTokenIssue(a Account, issue, importID string) error {
+	if a.RefreshTokenIssue == issue || a.RefreshTokenIssue == rtIssueInvalid {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	_, err = tx.Exec(`UPDATE app_account_records SET refresh_token_issue=`+s.bind(1)+`
+		WHERE id=`+s.bind(2)+` AND token_hash=`+s.bind(3)+` AND COALESCE(refresh_token,'')=`+s.bind(4)+`
+		AND last_oauth_refresh_at=`+s.bind(5)+` AND refresh_token_issue=`+s.bind(6),
+		issue, a.ID, storedAccountKey(a), ptrString(a.RefreshToken), a.LastOAuthRefreshAt, a.RefreshTokenIssue)
+	if err != nil {
+		return err
+	}
+	if err := s.checkImportOpen(tx, importID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Server) refreshObservedOAuthForJob(ctx context.Context, observed Account, tokenURL, importID string) (Account, error) {
@@ -209,9 +242,25 @@ func (s *Server) refreshObservedOAuthForJob(ctx context.Context, observed Accoun
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
+	renewalFailed := func(failure error) (Account, error) {
+		if errors.Is(failure, context.Canceled) {
+			return Account{}, failure
+		}
+		issue := rtIssueRetry
+		if terminalOAuthRefreshError(failure) {
+			issue = rtIssueInvalid
+		}
+		if err := s.store.recordRefreshTokenIssue(account, issue, importID); err != nil {
+			if errors.Is(err, errImportClosed) {
+				return Account{}, err
+			}
+			traceLogf(ctx, "could not record OAuth renewal outcome for account #%d", account.ID)
+		}
+		return Account{}, failure
+	}
 	resp, err := client.client.Do(req)
 	if err != nil {
-		return Account{}, err
+		return renewalFailed(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
@@ -225,15 +274,15 @@ func (s *Server) refreshObservedOAuthForJob(ctx context.Context, observed Accoun
 		description := strings.ToLower(strings.TrimSpace(strAny(failure["error_description"], strAny(failure["message"], ""))))
 		terminal := resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != 408 && resp.StatusCode != 429 &&
 			(code == "invalid_grant" || code == "invalid_refresh_token" || code == "refresh_token_invalidated" || strings.Contains(description, "session has ended"))
-		return Account{}, &oauthRefreshError{StatusCode: resp.StatusCode, Code: code, Terminal: terminal}
+		return renewalFailed(&oauthRefreshError{StatusCode: resp.StatusCode, Code: code, Terminal: terminal})
 	}
 	var payload map[string]any
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return Account{}, err
+		return renewalFailed(err)
 	}
 	newToken := strings.TrimSpace(strAny(payload["access_token"], ""))
 	if newToken == "" {
-		return Account{}, fmt.Errorf("oauth refresh response missing access_token")
+		return renewalFailed(errors.New("oauth refresh response missing access_token"))
 	}
 	refreshToken := strings.TrimSpace(strAny(payload["refresh_token"], ""))
 	if refreshToken == "" && account.RefreshToken != nil {
@@ -251,6 +300,7 @@ func (s *Server) refreshObservedOAuthForJob(ctx context.Context, observed Accoun
 		account = current[0]
 		account.AccessToken = newToken
 		account.RefreshToken = &refreshToken
+		account.RefreshTokenIssue = ""
 		if idToken != "" {
 			account.IDToken = &idToken
 		}

@@ -289,10 +289,20 @@ func testAccountQuotaColumnUpgrade(t *testing.T, backend, dsn string) {
 		return s
 	}
 	s := open()
-	if err := s.SaveAccounts([]Account{{AccessToken: "upgrade-fixture", Email: emailIdentityTestPtr("upgrade-fixture@example.com"), Quota: 4}}); err != nil {
+	rt := "upgrade-rt"
+	if err := s.SaveAccounts([]Account{
+		{AccessToken: "upgrade-fixture", Email: emailIdentityTestPtr("upgrade-fixture@example.com"), Quota: 4},
+		{AccessToken: "rejected", Email: emailIdentityTestPtr("rejected@example.com"), RefreshToken: &rt, Status: AccountAbnormal,
+			StatusReason: reasonAuth, LastRefreshAt: nowISO(), LastRefreshError: "授权失效（图片额度 HTTP 401 token_revoked；令牌刷新 HTTP 401 refresh_token_invalidated）"},
+		{AccessToken: "expired", Email: emailIdentityTestPtr("expired@example.com"), RefreshToken: &rt, Status: AccountAbnormal,
+			StatusReason: reasonAuth, LastRefreshAt: nowISO(), LastRefreshError: "授权失效（图片额度 HTTP 401 token_revoked）"},
+	}); err != nil {
 		t.Fatal(err)
 	}
-	for _, column := range []string{"quota_confirmed_at", "last_confirmed_quota", "quota_unknown_checks", "last_oauth_refresh_at", "oauth_refresh_retry_at"} {
+	if _, err := s.db.Exec("DROP INDEX app_account_repair_idx"); err != nil {
+		t.Fatal(err)
+	}
+	for _, column := range []string{"quota_confirmed_at", "last_confirmed_quota", "quota_unknown_checks", "last_oauth_refresh_at", "oauth_refresh_retry_at", "refresh_token_issue"} {
 		if _, err := s.db.Exec("ALTER TABLE app_account_records DROP COLUMN " + column); err != nil {
 			t.Fatal(err)
 		}
@@ -306,6 +316,12 @@ func testAccountQuotaColumnUpgrade(t *testing.T, backend, dsn string) {
 		if err != nil || !ok || a.Quota != 4 || a.QuotaConfirmedAt != "" || a.LastConfirmedQuota != nil || a.QuotaUnknownChecks != 0 ||
 			a.LastOAuthRefreshAt != "" || a.OAuthRefreshRetryAt != "" {
 			t.Fatalf("invalid upgraded account: found=%v quota=%d err=%v", ok, a.Quota, err)
+		}
+		for email, want := range map[string]string{"rejected@example.com": rtIssueInvalid, "expired@example.com": ""} {
+			current, ok, err := s.AccountByEmail(email)
+			if err != nil || !ok || current.RefreshTokenIssue != want || ptrString(current.RefreshToken) != rt {
+				t.Fatalf("wrong RT migration for %s: issue=%q err=%v", email, current.RefreshTokenIssue, err)
+			}
 		}
 		if err := s.Close(); err != nil {
 			t.Fatal(err)

@@ -26,6 +26,8 @@ type RegisterStats struct {
 	JobID            string  `json:"job_id,omitempty"`
 	JobKind          string  `json:"job_kind,omitempty"`
 	Success          int     `json:"success"`
+	Partial          int     `json:"partial"`
+	RepairTotal      int     `json:"repair_total,omitempty"`
 	Fail             int     `json:"fail"`
 	Done             int     `json:"done"`
 	Running          int     `json:"running"`

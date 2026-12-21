@@ -102,6 +102,7 @@ export async function updatePromptSource(sourceId: string, enabled: boolean) {
 }
 export type AuthRole = "admin" | "user";
 export type AccountTier = "free" | "premium";
+export type AccountSourceType = "web" | "codex";
 
 export type Account = {
   id?: number;
@@ -110,7 +111,7 @@ export type Account = {
   group_id?: string;
   proxy?: string;
   type: AccountType;
-  source_type?: "web" | "codex" | string;
+  source_type?: AccountSourceType;
   export_type?: string;
   is_signup_token?: boolean;
   status: AccountStatus;
@@ -155,6 +156,7 @@ export type Account = {
   registration_completed?: boolean;
   refresh_token?: string | null;
   has_refresh_token?: boolean;
+  refresh_token_issue?: "missing" | "invalid" | "retry";
   id_token?: string | null;
   created_at?: string | null;
   updated_at?: string | null;
@@ -163,6 +165,7 @@ export type Account = {
 export type AccountImportRecord = Record<string, unknown> & {
   access_token?: string;
   accessToken?: string;
+  source_type?: AccountSourceType;
 };
 
 export type PendingRegisterAccount = {
@@ -201,6 +204,7 @@ type AccountMutationResponse = {
   merged?: number;
   removed?: number;
   refreshed?: number;
+  quota_unknown?: number;
   signup_tokens?: number;
   errors?: Array<{ access_token: string; error: string }>;
 };
@@ -208,18 +212,33 @@ type AccountMutationResponse = {
 type AccountRefreshResponse = {
   items: Account[];
   refreshed: number;
+  quota_unknown: number;
+  failed: number;
+  processed: number;
   errors: Array<{ email: string; error: string }>;
 };
 
 export type AccountRefreshProgress = {
-  import?: { added: number; existing: number; duplicates: number; invalid: number; merged: number; error?: string };
+  import?: {
+    added: number;
+    existing: number;
+    duplicates: number;
+    invalid: number;
+    merged: number;
+    rt_provided?: number;
+    rt_written?: number;
+    error?: string;
+  };
   progress_id: string;
   total: number;
   processed: number;
   refreshed: number;
+  partial?: number;
+  partial_items?: Array<{ account: string; error: string; code: "rt_missing" | "rt_invalid" | "rt_retry" }>;
+  quota_unknown: number;
   failed: number;
   done: boolean;
-  errors: Array<{ account: string; error: string }>;
+  errors: Array<{ account: string; error: string; code?: "invalid_format" | "identity_conflict" }>;
 };
 
 type AccountUpdateResponse = {
@@ -558,6 +577,8 @@ export type RegisterConfig = {
     job_id?: string;
     job_kind?: string;
     success: number;
+    partial?: number;
+    repair_total?: number;
     fail: number;
     done: number;
     running: number;
@@ -669,9 +690,16 @@ export async function fetchAccountMFACode(email: string) {
   });
 }
 
-export function previewAccounts(tokens: string[], sourceType: string, accountRecords: AccountImportRecord[]) {
-  return httpRequest<{summary: NonNullable<AccountRefreshProgress["import"]>; unknown:number; errors:AccountRefreshProgress["errors"]}>("/api/accounts/import?preview=1", {
-    method:"POST", body:{tokens, source_type:sourceType, account_records:accountRecords}
+export function previewAccounts(tokens: string[], sourceType?: AccountSourceType, accountRecords: AccountImportRecord[] = []) {
+  return httpRequest<{
+    summary: NonNullable<AccountRefreshProgress["import"]>;
+    unknown: number;
+    unidentified_email: number;
+    format_errors: number;
+    identity_conflicts: number;
+    errors: AccountRefreshProgress["errors"];
+  }>("/api/accounts/import?preview=1", {
+    method: "POST", body: { tokens, source_type: sourceType, account_records: accountRecords },
   });
 }
 
@@ -680,7 +708,7 @@ export type AccountImportStream = {
   updates: AsyncGenerator<AccountRefreshProgress>;
 };
 
-export async function createAccounts(tokens: string[], sourceType = "web", accountRecords: AccountImportRecord[] = []): Promise<AccountMutationResponse & { stream?: AccountImportStream }> {
+export async function createAccounts(tokens: string[], sourceType?: AccountSourceType, accountRecords: AccountImportRecord[] = []): Promise<AccountMutationResponse & { stream?: AccountImportStream }> {
   const response = await request.post<ReadableStream<Uint8Array>>(
     "/api/accounts/import?compact=1&async=1&stream=1",
     { tokens, source_type: sourceType, account_records: accountRecords },
@@ -1141,6 +1169,25 @@ export async function fetchSystemLogIds(filters: SystemLogFilters) {
   const params = logParams(filters);
   params.set("ids_only", "true");
   return httpRequest<{ ids: string[] }>(`/api/logs?${params.toString()}`);
+}
+
+export type ImageTimingStats = {
+  scanned: number;
+  requests: number;
+  truncated: boolean;
+  stages: Record<string, { samples: number; p50_ms: number; p95_ms: number }>;
+  cache_hits: number;
+  cache_misses: number;
+  cache_stores: number;
+  version_mismatches: number;
+  versions_checked: number;
+};
+
+export async function fetchImageTimingStats(filters: SystemLogFilters, status: string) {
+  const params = logParams(filters);
+  params.set("image_timing_stats", "true");
+  if (status !== "all") params.set("status", status);
+  return httpRequest<ImageTimingStats>(`/api/logs?${params.toString()}`);
 }
 
 export async function deleteSystemLogs(ids: string[]) {

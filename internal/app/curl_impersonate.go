@@ -52,6 +52,10 @@ func (c *curlImpersonateClient) Do(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Authenticated GETs have no payload. Pass their headers on stdin, not in
+	// process arguments, and ignore curlrc options such as --location.
+	headersOnStdin := req.Method == http.MethodGet && len(bodyBytes) == 0 && req.Header.Get("Authorization") != ""
+	var headerInput bytes.Buffer
 	args := []string{
 		"--silent",
 		"--show-error",
@@ -62,6 +66,9 @@ func (c *curlImpersonateClient) Do(req *http.Request) (*http.Response, error) {
 		"--suppress-connect-headers",
 		"--dump-header", "-",
 		"--request", req.Method,
+	}
+	if headersOnStdin {
+		args = append([]string{"--disable", "--header", "@-"}, args...)
 	}
 	if c.proxyURL != "" {
 		args = append(args, "--proxy", c.proxyURL)
@@ -74,10 +81,19 @@ func (c *curlImpersonateClient) Do(req *http.Request) (*http.Response, error) {
 			if value == "" {
 				continue
 			}
+			if headersOnStdin {
+				if strings.ContainsAny(key, "\r\n\x00") || strings.ContainsAny(value, "\r\n\x00") {
+					return nil, errors.New("invalid upstream request header")
+				}
+				fmt.Fprintf(&headerInput, "%s: %s\n", key, value)
+				continue
+			}
 			args = append(args, "--header", key+": "+value)
 		}
 	}
-	if len(bodyBytes) > 0 || req.Method == http.MethodPost || req.Method == http.MethodPut || req.Method == http.MethodPatch {
+	if headersOnStdin {
+		bodyBytes = headerInput.Bytes()
+	} else if len(bodyBytes) > 0 || req.Method == http.MethodPost || req.Method == http.MethodPut || req.Method == http.MethodPatch {
 		args = append(args, "--data-binary", "@-")
 	}
 	args = append(args, req.URL.String())

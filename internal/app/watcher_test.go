@@ -26,10 +26,10 @@ func TestAccountQuotaRefreshDue(t *testing.T) {
 		{"reset reached with quota remaining", Account{Status: "active", Quota: 2, RateLimitResetAt: &past, QuotaCheckedAt: fresh}, true},
 		{"restore reached", Account{Status: "active", Quota: 2, RestoreAt: &past, QuotaCheckedAt: fresh}, true},
 		{"legacy baseline", Account{Status: "active", Quota: 2}, true},
-		{"fresh healthy", Account{Status: "active", Quota: 2, RateLimitResetAt: &future, QuotaCheckedAt: fresh}, true},
+		{"fresh healthy", Account{Status: "active", Quota: 2, RateLimitResetAt: &future, QuotaCheckedAt: fresh}, false},
 		{"first unknown retry", Account{Status: "active", ImageQuotaUnknown: true, QuotaCheckedAt: fresh}, true},
 		{"persistent unknown still checked", Account{Status: "active", ImageQuotaUnknown: true, QuotaUnknownChecks: 6, QuotaCheckedAt: fresh}, true},
-		{"transient failure checked next round", Account{Status: "active", LastRefreshError: "请求超时", LastRefreshAt: fresh, RefreshFailures: 7}, true},
+		{"repeated failure in backoff", Account{Status: "active", LastRefreshError: "请求超时", LastRefreshAt: fresh, RefreshFailures: 7}, false},
 		{"pending import", Account{Status: "active", ImportPendingStatus: "active"}, false},
 		{"abnormal", Account{Status: "abnormal"}, false},
 		{"banned", Account{Status: "banned"}, false},
@@ -54,11 +54,11 @@ func TestQuotaWatcherRestoresExhaustedAccountsOnStartup(t *testing.T) {
 	old := time.Now().Add(-24 * time.Hour).UTC().Format(time.RFC3339)
 	fresh := nowISO()
 	accounts := []Account{
-		{AccessToken: "local-zero", Status: "active", QuotaCheckedAt: fresh},
+		{AccessToken: "local-zero", Status: "active", QuotaCheckedAt: old},
 		{AccessToken: "upstream-zero", Status: "limited", RateLimitResetAt: &old},
 		{AccessToken: "fresh", Status: "active", Quota: 2, QuotaCheckedAt: fresh},
 		{AccessToken: "disabled", Status: "disabled"},
-		{AccessToken: "failed", Status: "active", QuotaCheckedAt: fresh},
+		{AccessToken: "failed", Status: "active", QuotaCheckedAt: old},
 	}
 	if err := store.SaveAccounts(accounts); err != nil {
 		t.Fatal(err)
@@ -76,15 +76,15 @@ func TestQuotaWatcherRestoresExhaustedAccountsOnStartup(t *testing.T) {
 	seen := map[string]bool{}
 	done := make(chan struct{})
 	go func() {
-		s.runAccountQuotaWatcher(ctx, accounts, func(ctx context.Context, a Account) error {
+		s.runAccountQuotaWatcher(ctx, accounts, func(ctx context.Context, a Account, _ refreshMode) (quotaOutcome, error) {
 			mu.Lock()
 			seen[a.AccessToken] = true
-			if len(seen) == 4 {
+			if len(seen) == 3 {
 				defer cancel()
 			}
 			mu.Unlock()
 			if a.AccessToken == "failed" {
-				return errors.New("temporary network failure")
+				return quotaNotChecked, errors.New("temporary network failure")
 			}
 			client := &UpstreamClient{token: a.AccessToken, client: upstreamDoerFunc(func(req *http.Request) (*http.Response, error) {
 				switch req.URL.Path {
@@ -101,9 +101,9 @@ func TestQuotaWatcherRestoresExhaustedAccountsOnStartup(t *testing.T) {
 			// Keep the test's cancellation separate from the simulated upstream response.
 			info, err := client.GetUserInfo(context.Background())
 			if err != nil {
-				return err
+				return quotaNotChecked, err
 			}
-			return s.applyAccountInfoRefresh(a, info)
+			return quotaConfirmed, s.applyAccountInfoRefresh(a, info)
 		})
 		close(done)
 	}()
@@ -112,7 +112,7 @@ func TestQuotaWatcherRestoresExhaustedAccountsOnStartup(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("startup waited for the hourly timer instead of refreshing immediately")
 	}
-	if len(seen) != 4 || !seen["local-zero"] || !seen["upstream-zero"] || !seen["fresh"] || !seen["failed"] {
+	if len(seen) != 3 || !seen["local-zero"] || !seen["upstream-zero"] || seen["fresh"] || !seen["failed"] {
 		t.Fatalf("selected accounts = %v", seen)
 	}
 	stored := store.LoadAccounts()
@@ -237,7 +237,7 @@ func TestQuotaWatcherSeparatesProfileRefresh(t *testing.T) {
 	if err != nil || len(rows) != 1 {
 		t.Fatal(err)
 	}
-	if err := s.refreshWatchedQuota(t.Context(), rows[0]); err != nil {
+	if _, err := s.refreshWatchedQuota(t.Context(), rows[0], refreshScheduled); err != nil {
 		t.Fatal(err)
 	}
 	got := store.LoadAccounts()[0]
@@ -305,12 +305,12 @@ func TestQuotaWatcherRefreshesOAuthIndependentlyOfQuotaAge(t *testing.T) {
 				if err != nil || len(rows) != 1 {
 					t.Fatal("could not read account", err)
 				}
-				if err := s.refreshWatchedQuota(t.Context(), rows[0]); err != nil {
+				if _, err := s.refreshWatchedQuota(t.Context(), rows[0], refreshScheduled); err != nil {
 					t.Fatal(err)
 				}
 			}
 			got := store.LoadAccounts()[0]
-			if quota != 2 || (oauth == 1) != test.wantOAuth || oauth > 1 || got.Quota != 5 {
+			if quota != 0 || (oauth == 1) != test.wantOAuth || oauth > 1 || got.Quota != 2 {
 				t.Fatalf("oauth=%d quota=%d remaining=%d", oauth, quota, got.Quota)
 			}
 			if test.wantOAuth && (got.LastOAuthRefreshAt == oldOAuthAt || ptrString(got.RefreshToken) != "new-rt") {

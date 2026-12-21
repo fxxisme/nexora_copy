@@ -689,6 +689,19 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 		search:    strings.TrimSpace(params.Get("q")),
 		requestID: strings.TrimSpace(params.Get("request_id")), errorCode: strings.TrimSpace(params.Get("error_code")),
 	}
+	if params.Get("image_timing_stats") == "true" {
+		if s.logSvc.store == nil {
+			writeErr(w, http.StatusServiceUnavailable, "日志数据库不可用")
+			return
+		}
+		result, err := s.logSvc.store.imageTimingStats(r.Context(), query)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "读取生图耗时统计失败")
+			return
+		}
+		writeJSON(w, http.StatusOK, result)
+		return
+	}
 	if params.Get("ids_only") == "true" {
 		ids, err := s.logSvc.listIDs(query)
 		if err != nil {

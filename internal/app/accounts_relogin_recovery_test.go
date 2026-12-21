@@ -155,7 +155,7 @@ func TestPooledAbnormalRepairFollowsCurrentAuthorizationStep(t *testing.T) {
 			}
 			s.accountLoginSessionFactory = factory
 			s.register.mfaSessionFactory = func(proxy string) (*registerSession, error) { return factory(proxy, 45) }
-			err = s.repairAccountTarget(context.Background(), accountRepairTarget{account: old, email: email, pending: tc.normal}, 1)
+			err = s.repairAccountTarget(context.Background(), &accountRepairTarget{account: old, email: email, pending: tc.normal}, 1)
 			if tc.failAdd {
 				current := s.store.LoadAccounts()[0]
 				if err == nil || enrolled || current.Status != "abnormal" || current.PasswordStatus == "confirmed" || ptrString(current.Password) == "" || !s.register.hasRecoveryEmail(email) {

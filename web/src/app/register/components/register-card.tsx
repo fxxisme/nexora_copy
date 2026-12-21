@@ -107,7 +107,8 @@ export function RegisterCard() {
 
   const stats = config.stats || { success: 0, fail: 0, done: 0, running: 0, threads: config.threads };
   const providers = config.mail.providers || [];
-  const isRepairingAbnormal = config.enabled && stats.job_kind === "repair_abnormal";
+  const isRepairJob = stats.job_kind === "repair_abnormal";
+  const isRepairingAbnormal = config.enabled && isRepairJob;
   const fallbackPendingRepairCount = new Set([
     ...(config.pending_passwords || []).map((item) => item.email.trim().toLowerCase()),
     ...(config.recovery_emails || []).map((item) => item.email.trim().toLowerCase()),
@@ -116,30 +117,35 @@ export function RegisterCard() {
     ? Number(stats.pending_repair_count)
     : fallbackPendingRepairCount;
 
-  const targetTotal =
+  const registrationTarget =
     config.mode === "quota"
       ? Number(config.target_quota || 0)
       : config.mode === "available"
         ? Number(config.target_available || 0)
         : Number(config.total || 0);
-  const currentValue =
+  const registrationProgress =
     config.mode === "quota"
       ? Number(stats.current_quota || 0)
       : config.mode === "available"
         ? Number(stats.current_available || 0)
         : Number(stats.success || 0);
+  const targetTotal = isRepairJob
+    ? (stats.repair_total ?? stats.done + stats.running + (stats.queued ?? 0))
+    : registrationTarget;
+  const currentValue = isRepairJob ? stats.done : registrationProgress;
   const progress = targetTotal > 0 ? Math.min(100, Math.round((currentValue / targetTotal) * 100)) : 0;
-  const modeLabel = config.mode === "quota" ? "额度" : config.mode === "available" ? "可用账号" : "已注册";
+  const modeLabel = isRepairJob ? "已处理" : config.mode === "quota" ? "额度" : config.mode === "available" ? "可用账号" : "已注册";
 
   const kpis: { label: string; value: string | number; tone?: "ok" | "warn" | "error" | "muted" }[] = [
-    { label: "注册成功", value: stats.success, tone: "ok" },
+    { label: isRepairJob ? "修复成功" : "注册成功", value: stats.success, tone: "ok" },
+    ...(isRepairJob ? [{ label: "部分修复", value: stats.partial ?? 0, tone: stats.partial ? "warn" as const : "muted" as const }] : []),
     { label: "失败", value: stats.fail, tone: stats.fail > 0 ? "error" : "muted" },
     { label: "完成", value: stats.done },
     { label: "运行中", value: `${stats.running}/${stats.threads}` },
     { label: "平均", value: `${stats.avg_seconds || 0}s` },
     { label: "已运行", value: `${stats.elapsed_seconds || 0}s` },
     { label: "成功率", value: `${stats.success_rate || 0}%`, tone: (stats.success_rate || 0) >= 80 ? "ok" : "warn" },
-    { label: "额度", value: stats.current_quota || 0, tone: "muted" },
+    ...(!isRepairJob ? [{ label: "额度", value: stats.current_quota || 0, tone: "muted" as const }] : []),
   ];
   const updateProviderType = (index: number, type: string) => {
     if (type === "icloud_api") {
@@ -183,7 +189,7 @@ export function RegisterCard() {
               )}
             </span>
             <div className="space-y-1">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <span
                   className={cn(
                     "font-data text-[10px] font-bold tracking-[0.22em] uppercase",
@@ -194,7 +200,7 @@ export function RegisterCard() {
                 </span>
                 <span className="h-px w-6 bg-border" />
                 <span className="font-data text-[10px] font-medium tracking-wider text-muted-foreground uppercase">
-                  模式 · {config.mode === "total" ? "总数" : config.mode === "quota" ? "额度" : "可用"}
+                  模式 · {isRepairJob ? "账号修复" : config.mode === "total" ? "总数" : config.mode === "quota" ? "额度" : "可用"}
                 </span>
                 <span className="font-data text-[10px] font-medium tracking-wider text-amber-600 uppercase">
                   待修复 · {pendingRepairCount}
@@ -205,7 +211,7 @@ export function RegisterCard() {
                   {currentValue}
                 </span>
                 <span className="font-data tabular-nums text-[16px] font-medium text-muted-foreground">
-                  / {targetTotal || "∞"}
+                  / {isRepairJob ? targetTotal : targetTotal || "∞"}
                 </span>
                 <span className="ml-1 font-data text-[11px] font-medium text-muted-foreground">{modeLabel}</span>
               </div>

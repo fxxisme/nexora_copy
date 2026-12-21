@@ -40,14 +40,14 @@ export function AccountSection() {
   return (
     <div className="grid gap-4 md:grid-cols-2">
       <div className="space-y-2 md:col-span-2">
-        <label className={LABEL_CLASS}>账号刷新间隔（分钟）</label>
+        <label className={LABEL_CLASS}>账号巡检间隔（分钟）</label>
         <Input
           value={String(config?.refresh_account_interval_minute || "")}
           onChange={(e) => setRefreshAccountIntervalMinute(e.target.value)}
           placeholder="5"
           className={INPUT_CLASS + " md:max-w-xs"}
         />
-        <p className={HELP_CLASS}>控制账号自动刷新频率。</p>
+        <p className={HELP_CLASS}>每轮优先检查待恢复和额度未知的账号。正常且有余额的账号每 6 小时核对一次，额度重置时提前检查。</p>
       </div>
       <label className={`flex items-center gap-3 ${TILE_CLASS} text-sm text-stone-700`}>
         <Checkbox
@@ -563,7 +563,7 @@ export function ImageSection() {
         checked={config?.image_account_remote_preflight ?? true} disabled={!config}
         onChange={setRemoteImagePreflight} />
       <ImageSettingSwitch id="image-account-retries" label="生图失败自动重试"
-        help="关闭后，每张图只选一次账号。预检失败不换号，连接失败不切换出口，参考图解析、初始化、上传和会话准备也不重试。无论是否开启，遇到访问拒绝都会停止本次请求中尚未提交的图片。已提交的图片仍会获取结果。"
+        help="开启后，确认上游技术故障且没有待处理的生图任务时，每张图最多重试 2 次。关闭后只选一次账号，预检、连接、参考图解析、初始化、上传和会话准备均不重试。访问被拒绝时停止尚未提交的图片，已提交的图片仍会查询原结果。"
         checked={Number(config?.image_account_retries ?? 2) > 0} disabled={!config}
         onChange={(enabled) => setImageAccountRetries(enabled ? "2" : "0")} />
       <div className="grid gap-4 md:grid-cols-2">

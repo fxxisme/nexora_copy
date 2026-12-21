@@ -126,29 +126,45 @@ func (s *registerService) registrationActive(email string) bool {
 	return ok
 }
 
+const incompleteRegistrationCredentialsSQL = `(COALESCE(TRIM(password),'')='' OR password_status<>'confirmed' OR mfa_status<>'enabled' OR COALESCE(TRIM(mfa_secret),'')='')`
+
+const incompleteRefreshTokenSQL = `(TRIM(COALESCE(refresh_token,''))='' OR refresh_token_issue IN ('missing','invalid'))`
+
+// Registration statistics and the repair job use the same set. An ordinary
+// AT-only import has no outstanding repair until a repair actually reports one.
+const pooledRepairSQL = `access_token<>'' AND status_reason<>'` + string(reasonIdentity) + `' AND (
+	status='abnormal' OR
+	(status='active' AND registration_completed AND ` + incompleteRegistrationCredentialsSQL + `) OR
+	(status IN ('active','limited') AND (refresh_token_issue IN ('invalid','missing') OR
+		(registration_completed AND TRIM(COALESCE(refresh_token,''))=''))))`
+
+func (s *Server) pooledRepairFilter() (string, []any) {
+	filter := " WHERE " + pooledRepairSQL
+	if s.register == nil {
+		return filter, nil
+	}
+	s.register.mu.RLock()
+	active := make([]string, 0, len(s.register.activeRegistrations))
+	for email := range s.register.activeRegistrations {
+		active = append(active, email)
+	}
+	s.register.mu.RUnlock()
+	if len(active) == 0 {
+		return filter, nil
+	}
+	exclude, data := s.store.accountEmailPredicate(active)
+	return filter + ` AND (email IS NULL OR NOT (` + strings.TrimPrefix(exclude, " WHERE ") + `))`, []any{data}
+}
+
 func (s *Server) pendingRepairCount() int {
 	if s == nil || s.store == nil || s.register == nil {
 		return 0
 	}
-	rows, err := s.store.db.Query(`SELECT email,registration_completed FROM app_account_records WHERE status IN ('active','abnormal') AND status_reason<>`+s.store.bind(1)+` AND
-	 (COALESCE(TRIM(password),'')='' OR password_status<>'confirmed' OR mfa_status<>'enabled' OR COALESCE(TRIM(mfa_secret),'')='')`, reasonIdentity)
-	if err != nil {
-		return 0
-	}
+	filter, args := s.pooledRepairFilter()
 	count := 0
-	var candidates []Account
-	for rows.Next() {
-		var account Account
-		if rows.Scan(&account.Email, &account.RegistrationCompleted) == nil {
-			candidates = append(candidates, account)
-		}
-	}
-	rows.Close()
-	for _, account := range candidates {
-		if (account.RegistrationCompleted || s.hasRegisterRecovery(account)) &&
-			!s.register.registrationActive(ptrString(account.Email)) {
-			count++
-		}
+	if err := s.store.db.QueryRow("SELECT COUNT(*) FROM app_account_records"+filter, args...).Scan(&count); err != nil {
+		traceLogf(context.Background(), "could not count pending account repairs")
+		return 0
 	}
 	for _, item := range s.pendingRegisterAccounts() {
 		if item.repairable() {
@@ -556,10 +572,15 @@ func (s *Server) repairAbnormalAccountLocked(ctx context.Context, account Accoun
 			return errors.New("身份验证未完成，已暂停自动修复")
 		}
 		incomplete := s.incompleteRegisterRecovery(current)
-		if current.Status == AccountActive && current.MFAStatus != "pending" && current.MFAStatus != "failed" && !incomplete {
+		if current.Status == AccountActive &&
+			current.MFAStatus != "pending" &&
+			current.MFAStatus != "failed" &&
+			!incomplete &&
+			!accountNeedsRefreshTokenRepair(current) {
 			return nil
 		}
-		if current.Status != AccountAbnormal && !(current.Status == AccountActive && incomplete) {
+		if current.Status != AccountAbnormal &&
+			!(current.Status == AccountActive && (incomplete || accountNeedsRefreshTokenRepair(current))) {
 			return errors.New("账号状态已变化，请刷新列表")
 		}
 		account = current

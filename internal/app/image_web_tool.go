@@ -26,6 +26,9 @@ func (e *webImageEvidence) observe(raw map[string]any, state *upstreamConversati
 	}
 	for _, value := range []any{raw, raw["v"]} {
 		event, _ := value.(map[string]any)
+		if imageTaskMetadata(event) {
+			e.toolSeen = true
+		}
 		if event["blocked"] == true || event["is_blocked"] == true || imageRefusalPresent(event["refusal"]) {
 			e.blocked = true
 		}
@@ -66,6 +69,8 @@ func (e *webImageEvidence) observePatch(op map[string]any) {
 		e.toolSeen = e.toolSeen || op["v"] != nil
 	case "/message/metadata/async_task_id":
 		e.toolSeen = e.toolSeen || value != ""
+	case "/async_status", "/message/metadata/async_status":
+		e.toolSeen = e.toolSeen || value != ""
 	case "/message/metadata/blocked", "/message/metadata/is_blocked":
 		e.blocked = e.blocked || op["v"] == true
 	case "/message/refusal", "/message/metadata/refusal":
@@ -75,6 +80,7 @@ func (e *webImageEvidence) observePatch(op map[string]any) {
 
 func imageTaskMetadata(meta map[string]any) bool {
 	return meta["async_task_type"] == "image_gen" || meta["async_task_id"] != nil ||
+		strAny(meta["async_status"], "") != "" ||
 		meta["image_gen_async"] == true || meta["image_gen_delayed"] == true ||
 		meta["image_gen_estimated_duration_ms"] != nil || meta["tool_invoked"] == true
 }
@@ -117,8 +123,9 @@ func (e *webImageEvidence) observeTurn(conv map[string]any, messages []map[strin
 
 // Only a complete stream with no earlier evidence of a tool is eligible.
 func noImageToolResult(ctx context.Context, message string) error {
-	if isImageQuotaMessage(message) {
-		return imageTextReplyFailure(message)
+	reply := imageTextReplyFailure(message)
+	if kind := imageReplyOf(reply); kind.limit() || kind == replyPolicy {
+		return reply
 	}
 	imageTimingFrom(ctx).add("no_tool_turns", 1)
 	if strings.TrimSpace(message) == "" {
@@ -127,7 +134,10 @@ func noImageToolResult(ctx context.Context, message string) error {
 	if imageParametersOnly(message) {
 		return imagePhaseFailure(imageNotInvoked, errImageParametersOnly)
 	}
-	return imageTextReplyFailure(message)
+	if imageReplyOf(reply) == replyTechnical {
+		return imagePhaseFailure(imageNotInvoked, reply)
+	}
+	return reply
 }
 
 var imageToolSize = regexp.MustCompile(`^[1-9][0-9]{0,4}x[1-9][0-9]{0,4}$`)

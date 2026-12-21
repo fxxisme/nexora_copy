@@ -1,7 +1,6 @@
 package app
 
 import (
-	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -10,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 )
 
 var errImportChanged = errors.New("账号已变更，本次更新未写入")
@@ -213,7 +213,27 @@ func (s *Server) previewImports(w http.ResponseWriter, r *http.Request, batch ac
 			batch.summary.Added++
 		}
 	}
-	writeJSON(w, 200, map[string]any{"summary": batch.summary, "unknown": unknown, "errors": invalid[:min(10, len(invalid))]})
+	formatErrors := 0
+	for _, row := range invalid {
+		if row.Code == "invalid_format" {
+			formatErrors++
+		}
+	}
+	writeJSON(w, 200, map[string]any{"summary": batch.summary, "unknown": unknown, "unidentified_email": unknown,
+		"format_errors": formatErrors, "identity_conflicts": len(invalid) - formatErrors, "errors": invalid[:min(10, len(invalid))]})
+}
+
+// Opaque credentials need a profile lookup. Reject malformed JWT payloads
+// locally without attempting to infer identity from broken claims.
+func invalidImportToken(token string) bool {
+	if strings.IndexFunc(token, unicode.IsSpace) >= 0 {
+		return true
+	}
+	if strings.Count(token, ".") != 2 && !strings.HasPrefix(token, "eyJ") {
+		return false
+	}
+	parts := strings.Split(token, ".")
+	return len(parts) != 3 || parts[0] == "" || parts[2] == "" || tokenClaims(token) == nil
 }
 
 func validateImportRows(tokens []string, records []map[string]any) ([]map[string]any, []accountRefreshFailure) {
@@ -225,11 +245,17 @@ func validateImportRows(tokens []string, records []map[string]any) ([]map[string
 	}
 	for i, raw := range append(input, records...) {
 		row := normalizeAccountImportRecord(raw)
-		token := strings.TrimSpace(strAny(row["access_token"], ""))
-		email := normalizeAccountEmail(strAny(row["email"], ""))
+		token, _ := row["access_token"].(string)
+		token = strings.TrimSpace(token)
+		rawEmail, emailIsString := row["email"].(string)
+		email := normalizeAccountEmail(rawEmail)
 		reason := ""
 		if token == "" {
 			reason = "缺少访问令牌"
+		} else if invalidImportToken(token) || invalidImportToken(strAny(row["id_token"], "")) {
+			reason = "令牌格式错误"
+		} else if (row["email"] != nil && !emailIsString) || (email != "" && !validAccountEmail(email)) {
+			reason = "邮箱格式错误"
 		}
 		if rawStatus, ok := row["status"]; ok {
 			status, isString := rawStatus.(string)
@@ -238,6 +264,9 @@ func validateImportRows(tokens []string, records []map[string]any) ([]map[string
 			}
 		}
 		for _, value := range []string{token, strAny(row["id_token"], "")} {
+			if reason != "" {
+				break
+			}
 			claim := normalizeAccountEmail(codexTokenMetadata(value, "")["email"])
 			if claim == "" {
 				continue
@@ -252,7 +281,11 @@ func validateImportRows(tokens []string, records []map[string]any) ([]map[string
 			reason = "邮箱格式错误"
 		}
 		if reason != "" {
-			invalid = append(invalid, accountRefreshFailure{Account: fmt.Sprintf("第 %d 条", i+1), Error: reason})
+			code := "invalid_format"
+			if reason == errImportIdentity.Error() {
+				code = "identity_conflict"
+			}
+			invalid = append(invalid, accountRefreshFailure{Account: fmt.Sprintf("第 %d 条", i+1), Error: reason, Code: code})
 			continue
 		}
 		if email != "" {
@@ -263,48 +296,91 @@ func validateImportRows(tokens []string, records []map[string]any) ([]map[string
 	return valid, invalid
 }
 
-func (s *Server) verifyReplacement(ctx context.Context, before, candidate Account, work *importWork) error {
-	release, err := s.acquireAccountRefreshSlot(ctx)
-	if err != nil {
-		return err
-	}
-	defer release()
-	client, err := s.newAccountLoginClient(ctx, candidate)
-	if err != nil {
-		return err
-	}
-	info, err := client.GetUserInfo(ctx)
-	if err != nil {
-		return err
-	}
-	if email := accountEmailKey(info.Email); !validAccountEmail(email) {
-		return errImportNoEmail
-	} else if email != accountEmailKey(candidate.Email) {
-		return errImportIdentity
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	mergeRefreshedAccount(&candidate, info)
-	candidate.LastRefreshAt, candidate.LastRefreshError, candidate.RefreshFailures = nowISO(), "", 0
-	written := false
-	err = s.store.updateAccountRecord("id", before.ID, func(rows []Account) []Account {
-		a := rows[0]
-		if a.AccessToken != before.AccessToken || ptrString(a.UpdatedAt) != ptrString(before.UpdatedAt) || accountEmailKey(a.Email) != accountEmailKey(before.Email) {
-			return rows
+// Resolve metadata before the write transaction. A quota snapshot does not
+// include the profile or plan, so fill missing fields from the selected token.
+func accountFromImportRecord(source string, rec map[string]any) Account {
+	token := strAny(rec["access_token"], "")
+	meta := codexTokenMetadata(token, strAny(rec["id_token"], ""))
+	if source == "" && strAny(rec["source_type"], "") == "" && !strings.EqualFold(strAny(rec["export_type"], ""), "codex") && !strings.EqualFold(strAny(rec["type"], ""), "codex") {
+		switch firstNonEmpty(strAny(rec["client_id"], ""), meta["client_id"]) {
+		case codexOAuthClientID:
+			rec["source_type"] = "codex"
+		case webOAuthClientID:
+			rec["source_type"] = "web"
 		}
-		rows[0] = candidate
-		written = true
-		return rows
-	}, work.id)
-	if err != nil {
-		return err
 	}
-	if !written {
-		return errImportChanged
+	a := accountFromRecord(token, firstNonEmpty(source, "web"), rec)
+	if client := meta["client_id"]; a.ClientID == nil &&
+		((client == codexOAuthClientID && a.SourceType == "codex") || (client == webOAuthClientID && a.SourceType == "web")) {
+		a.ClientID = &client
 	}
-	work.refreshedAt = candidate.LastRefreshAt
-	return nil
+	if rec["quota"] == nil {
+		a.ImageQuotaUnknown = true
+	}
+	workspace := strings.TrimSpace(meta["chatgpt_account_id"])
+	if a.AccountID == nil && workspace != "" {
+		a.AccountID = &workspace
+	}
+	if user := strings.TrimSpace(meta["chatgpt_user_id"]); a.UserID == nil && user != "" {
+		a.UserID = &user
+	}
+	if plan := strings.TrimSpace(meta["plan_type"]); plan != "" && ptrString(a.AccountID) == workspace && !explicitImportPlan(rec) {
+		a.Type = normalizeAccountType(plan)
+		if a.Email != nil {
+			// Keep the plan on a same-email merge as well as on first insert.
+			rec["plan_type"] = a.Type
+		}
+	}
+	// Opaque tokens without a supplied email cannot participate in email
+	// deduplication until the profile lookup identifies them.
+	if a.Email == nil {
+		a.ImportReceipt = pendingImportReceipt(a.SourceType, rec)
+		a.ImportPendingStatus = a.Status
+		if !a.Status.protected() {
+			a.Status = AccountAbnormal
+		}
+		a.LastError = "导入待识别邮箱"
+	}
+	return a
+}
+
+func explicitImportPlan(rec map[string]any) bool {
+	if strings.TrimSpace(strAny(rec["plan_type"], "")) != "" {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(strAny(rec["type"], ""))) {
+	case "", "oauth", "setup-token", "apikey", "codex":
+		return false
+	}
+	return true
+}
+
+func replaceImportedCredentials(cur *Account, incoming Account, rec map[string]any, explicitSource bool) {
+	releaseImportHold(cur)
+	status, reason := cur.Status, cur.StatusReason
+	if ptrString(cur.AccountID) != "" && strAny(rec["account_id"], "") == "" && strAny(rec["chatgpt_account_id"], "") == "" {
+		// An inferred default workspace and its plan cannot replace a selection.
+		if incoming.AccountID != nil && ptrString(cur.AccountID) != ptrString(incoming.AccountID) {
+			incoming.Type = cur.Type
+		}
+		incoming.AccountID = nil
+	}
+	if cur.AccessToken != incoming.AccessToken {
+		cur.AccessToken = incoming.AccessToken
+		cur.ExpiresAt = nil
+		if status == AccountAbnormal && (reason == reasonAuth || reason == reasonOAuthClient) {
+			cur.finishAuthorization()
+			cur.ImageQuotaUnknown = true
+		}
+	}
+	if until, err := parseAccountTime(firstNonEmpty(ptrString(cur.RateLimitResetAt), ptrString(cur.RestoreAt))); status == AccountLimited && err == nil && until.After(time.Now()) {
+		// Exports can carry an older quota window than the live account.
+		incoming.RestoreAt, incoming.RateLimitResetAt, incoming.RateLimitedAt = nil, nil, nil
+	}
+	mergeImportedAccount(cur, incoming, rec, explicitSource)
+	if status.protected() || ((status == AccountLimited || reason == reasonIdentity) && cur.Status == AccountActive) {
+		cur.Status, cur.StatusReason = status, reason
+	}
 }
 
 func (s *Server) mergeDiscoveredEmail(observed, info Account) error {
@@ -351,6 +427,12 @@ func (s *Server) mergeDiscoveredEmailForJob(observed, info Account, work *import
 			incoming.Quota, incoming.ImageQuotaUnknown = items[dst].Quota, items[dst].ImageQuotaUnknown
 			incoming.RestoreAt, incoming.RateLimitedAt, incoming.RateLimitResetAt = nil, nil, nil
 			incoming.LimitsProgress = nil
+			if selected := ptrString(items[dst].AccountID); selected != "" {
+				if firstNonEmpty(ptrString(incoming.AccountID), ptrString(info.AccountID)) != selected {
+					info.Type, info.TrialCheckedAt = "", ""
+				}
+				incoming.AccountID = nil
+			}
 			if info.Type == "" {
 				incoming.Type = items[dst].Type
 			}
@@ -447,12 +529,27 @@ func normalizeAccountImportRecord(record map[string]any) map[string]any {
 	}
 	tokens, _ := record["tokens"].(map[string]any)
 	auth, _ := record["auth"].(map[string]any)
-	for _, key := range []string{"access_token", "refresh_token", "id_token", "email", "client_id", "expires_at", "chatgpt_account_id", "chatgpt_user_id", "plan_type", "auth_mode", "password", "mfa_secret", "password_status", "mfa_status"} {
+	// A blank or non-string RT is absent. In particular it must not shadow a
+	// previous non-empty value when the batch is deduplicated by email.
+	delete(result, "refresh_token")
+	for _, key := range []string{"access_token", "refresh_token", "id_token", "email", "client_id", "expires_at", "account_id", "chatgpt_account_id", "chatgpt_user_id", "plan_type", "auth_mode", "password", "mfa_secret", "password_status", "mfa_status"} {
 		values := []any{record[key]}
 		if key == "access_token" {
 			values = append(values, record["accessToken"], record["token"])
+		} else if key == "refresh_token" {
+			values = append(values, record["refreshToken"])
+		} else if key == "account_id" {
+			values = append(values, record["chatgpt_account_id"])
 		}
-		values = append(values, credentials[key], tokens[key], auth[key])
+		for _, nested := range []map[string]any{credentials, tokens, auth} {
+			values = append(values, nested[key])
+			switch key {
+			case "access_token":
+				values = append(values, nested["accessToken"])
+			case "refresh_token":
+				values = append(values, nested["refreshToken"])
+			}
+		}
 		if key == "access_token" {
 			values = append(values, credentials["token"], tokens["token"], auth["token"])
 		}

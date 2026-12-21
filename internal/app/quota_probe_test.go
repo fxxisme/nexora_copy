@@ -92,32 +92,24 @@ func TestQuotaProbeReconcilesOnlyConfirmedCounts(t *testing.T) {
 				!accountQuotaRefreshDue(limited, time.Now()) || len(s.quotaProbes) != 1 {
 				t.Fatalf("rejection not queued correctly: quota=%d reason=%s", limited.Quota, limited.StatusReason)
 			}
-			if err := s.runQuotaProbe(t.Context(), <-s.quotaProbes); (err != nil) != (tc.remaining < 0) {
-				t.Fatalf("unexpected probe result %v", err)
+			outcome, err := s.checkQuotaProbe(t.Context(), <-s.quotaProbes)
+			if (err != nil) != (tc.body == "") || (outcome == quotaUnknown) != (tc.remaining < 0 && tc.body != "") {
+				t.Fatalf("unexpected probe outcome=%d err=%v", outcome, err)
 			}
 			got := store.LoadAccounts()[0]
 			if got.Success != 20 || got.Fail != 1 || got.Type != "free" || got.Quota != max(0, tc.remaining) || got.LastConfirmedQuota == nil {
 				t.Fatalf("quota=%d success=%d fail=%d type=%s", got.Quota, got.Success, got.Fail, got.Type)
 			}
 			if tc.remaining < 0 {
-				if got.QuotaConfirmedAt != prior || *got.LastConfirmedQuota != confirmed || got.RefreshFailures != 1 || accountQuotaRefreshDue(got, time.Now()) {
-					t.Fatal("failed probe changed last confirmation or skipped backoff")
+				if got.QuotaConfirmedAt != prior || *got.LastConfirmedQuota != confirmed || (got.RefreshFailures == 1) != (tc.body == "") ||
+					got.ImageQuotaUnknown != (tc.body != "") || accountQuotaRefreshDue(got, time.Now()) {
+					t.Fatal("unknown or failed probe changed confirmation, counted a false failure or skipped backoff")
 				}
 			} else if got.QuotaConfirmedAt == prior || *got.LastConfirmedQuota != tc.remaining || got.RefreshFailures != 0 {
 				t.Fatal("missing upstream confirmation")
 			}
-			if tc.remaining > 0 {
-				if got.Status != AccountActive || got.StatusReason != "" || got.RateLimitedAt != nil {
-					t.Fatal("verified positive balance did not restore the account")
-				}
-			} else {
-				want := ptrString(limited.RateLimitResetAt)
-				if tc.name == "zero" {
-					want = reset
-				}
-				if got.Status != AccountLimited || ptrString(got.RateLimitResetAt) != want || ptrString(got.RestoreAt) != want {
-					t.Fatalf("unexpected reset %s, want %s", ptrString(got.RateLimitResetAt), want)
-				}
+			if got.Status != AccountLimited || got.StatusReason != reasonQuota || ptrString(got.RateLimitedAt) != ptrString(limited.RateLimitedAt) || ptrString(got.RateLimitResetAt) != ptrString(limited.RateLimitResetAt) || ptrString(got.RestoreAt) != ptrString(limited.RestoreAt) {
+				t.Fatal("quota observation changed a live rejection deadline")
 			}
 			if err := s.probeImageQuota(t.Context(), got.ID); err != nil || calls != 1 {
 				t.Fatalf("duplicate check calls=%d err=%v", calls, err)
@@ -155,7 +147,7 @@ func TestQuotaProbeLegacyRecordAndConcurrentDisable(t *testing.T) {
 			return upstreamTestResponse(200, `{"limits_progress":[{"feature_name":"image_gen","remaining":5}]}`), nil
 		})}, nil
 	}
-	if err := s.refreshWatchedQuota(t.Context(), a); err == nil {
+	if _, err := s.refreshWatchedQuota(t.Context(), a, refreshScheduled); err == nil {
 		t.Fatal("stale response was accepted")
 	}
 	if got := store.LoadAccounts()[0]; got.Status != AccountDisabled || got.Quota != 0 {
@@ -210,7 +202,7 @@ func TestMultipleImageQuotaReconciliation(t *testing.T) {
 				}
 			}
 			a = store.LoadAccounts()[0]
-			if a.Quota != tc.want || a.Success != 1 || a.Fail != 0 || (a.Status == AccountLimited) != (tc.want == 0) {
+			if a.Quota != tc.want || a.Success != 1 || a.Fail != 0 || a.Status != AccountActive {
 				t.Fatalf("quota=%d status=%s success=%d fail=%d", a.Quota, a.Status, a.Success, a.Fail)
 			}
 		})
@@ -228,11 +220,11 @@ func TestRepairRefreshesQuotaBeforeReturning(t *testing.T) {
 			}
 			observed := s.store.LoadAccounts()[0]
 			observed.Status = AccountAbnormal
-			if err := s.finishAccountRepair(t.Context(), accountRepairTarget{account: observed}); err != nil {
+			if err := s.finishAccountRepair(t.Context(), &accountRepairTarget{account: observed}); err != nil {
 				t.Fatal(err)
 			}
 			got := s.store.LoadAccounts()[0]
-			if got.Quota != remaining || got.QuotaConfirmedAt == "" || (got.Status == AccountLimited) != (remaining == 0) {
+			if got.Quota != remaining || got.QuotaConfirmedAt == "" || got.Status != AccountActive {
 				t.Fatalf("quota=%d status=%s checked=%s", got.Quota, got.Status, got.QuotaConfirmedAt)
 			}
 		})

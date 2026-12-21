@@ -2445,8 +2445,23 @@ func (s *registerService) probePasswordSignup(ctx context.Context, cfg RegisterC
 
 func (s *registerService) runRepairAbnormalJob(ctx context.Context) {
 	cfg := s.snapshot()
-	if s.server != nil {
-		if err := s.server.ensureAccountRepairMihomo(ctx); err != nil {
+	threads := maxInt(cfg.Threads, 1)
+	targets := []accountRepairTarget{}
+	if s.server != nil && s.server.store != nil {
+		filter, args := s.server.pooledRepairFilter()
+		accounts, loadErr := readAccountRecords(s.server.store.db, filter+` ORDER BY ordinal,id`, args...)
+		if loadErr != nil {
+			s.appendLog("读取待修复账号失败", "red")
+		}
+		pending := []string{}
+		for _, item := range s.server.pendingRegisterAccounts() {
+			if !item.repairable() {
+				continue
+			}
+			pending = append(pending, item.Email)
+		}
+		targets = accountRepairTargets(accounts, pending)
+		if err := s.server.prepareAccountRepair(ctx, targets); err != nil {
 			s.appendLog("异常账号修复停止：准备 Mihomo 代理失败: "+err.Error(), "red")
 			s.mu.Lock()
 			s.cfg.Enabled = false
@@ -2459,36 +2474,33 @@ func (s *registerService) runRepairAbnormalJob(ctx context.Context) {
 			return
 		}
 	}
-	threads := maxInt(cfg.Threads, 1)
-	targets := []accountRepairTarget{}
-	if s.server != nil && s.server.store != nil {
-		accounts, loadErr := readAccountRecords(s.server.store.db, `WHERE access_token<>'' AND (status='abnormal' OR (status='active' AND registration_completed AND
-		(COALESCE(TRIM(password),'')='' OR password_status<>'confirmed' OR mfa_status<>'enabled' OR COALESCE(TRIM(mfa_secret),'')=''))) ORDER BY ordinal,id`)
-		if loadErr != nil {
-			s.appendLog("读取待修复账号失败", "red")
-		}
-		pending := []string{}
-		for _, item := range s.server.pendingRegisterAccounts() {
-			if !item.repairable() {
-				continue
-			}
-			pending = append(pending, item.Email)
-		}
-		targets = accountRepairTargets(accounts, pending)
-	}
 	actualWorkers := min(maxInt(threads, 1), len(targets))
-	s.appendLog(fmt.Sprintf("待修复异常账号 %d 个（含注册待接续及凭据补全），配置线程数=%d，实际并发=%d，排队=%d", len(targets), threads, actualWorkers, maxInt(len(targets)-actualWorkers, 0)), "yellow")
+	s.appendLog(fmt.Sprintf("待修复账号 %d 个（含异常、注册待接续和凭据补全），配置线程数=%d，实际并发=%d，排队=%d", len(targets), threads, actualWorkers, maxInt(len(targets)-actualWorkers, 0)), "yellow")
 	s.mu.Lock()
 	if s.cfg.Stats.JobID == cfg.Stats.JobID {
 		s.cfg.Stats.Threads = threads
+		s.cfg.Stats.RepairTotal = len(targets)
 		s.cfg.Stats.Running = 0
 		s.cfg.Stats.Queued = len(targets)
 		s.cfg.Stats.UpdatedAt = nowISO()
 		_ = s.saveLocked()
 	}
 	s.mu.Unlock()
-	success, fail, canceled := 0, 0, 0
-	runAccountRepairTargets(ctx, targets, threads, accountRepairTimeout(cfg.Mail), func(ctx context.Context, target accountRepairTarget, index int) error {
+	success, partial, fail, canceled := 0, 0, 0, 0
+	updateCounts := func(stats *RegisterStats) {
+		stats.Success, stats.Partial, stats.Fail = success, partial, fail
+		stats.Done = success + partial + fail
+		if stats.Done > 0 {
+			stats.SuccessRate = round1(float64(success) * 100 / float64(stats.Done))
+		}
+		if start, err := parseAccountTime(stats.StartedAt); err == nil {
+			stats.ElapsedSeconds = round1(time.Since(start).Seconds())
+			if stats.Done > 0 {
+				stats.AvgSeconds = round1(stats.ElapsedSeconds / float64(stats.Done))
+			}
+		}
+	}
+	runAccountRepairTargets(ctx, targets, threads, accountRepairTimeout(cfg.Mail), func(ctx context.Context, target *accountRepairTarget, index int) error {
 		return runAccountRepairWithProgress(ctx, 15*time.Second, func(message string) {
 			s.mu.Lock()
 			defer s.mu.Unlock()
@@ -2519,9 +2531,12 @@ func (s *registerService) runRepairAbnormalJob(ctx context.Context) {
 		if s.snapshot().Stats.JobID != cfg.Stats.JobID {
 			return
 		}
-		if err == nil {
+		if err == nil && item.rtStatus.partial() {
+			partial++
+			s.appendLog(fmt.Sprintf("[任务%d] %s 部分修复：%s", index, item.email, item.rtStatus.message()), "yellow")
+		} else if err == nil {
 			success++
-			s.appendLog(fmt.Sprintf("[任务%d] %s 异常账号修复成功", index, item.email), "green")
+			s.appendLog(fmt.Sprintf("[任务%d] %s 异常账号修复成功：%s", index, item.email, item.rtStatus.message()), "green")
 		} else if errors.Is(err, context.Canceled) && errors.Is(ctx.Err(), context.Canceled) {
 			canceled++
 			s.appendLog(fmt.Sprintf("[任务%d] %s 修复已取消，保留当前进度供下次接续", index, item.email), "yellow")
@@ -2542,9 +2557,7 @@ func (s *registerService) runRepairAbnormalJob(ctx context.Context) {
 		if s.cfg.Stats.JobID != cfg.Stats.JobID {
 			return
 		}
-		s.cfg.Stats.Success = success
-		s.cfg.Stats.Fail = fail
-		s.cfg.Stats.Done = success + fail
+		updateCounts(&s.cfg.Stats)
 		s.cfg.Stats.Running--
 		s.cfg.Stats.UpdatedAt = nowISO()
 		_ = s.saveLocked()
@@ -2559,16 +2572,14 @@ func (s *registerService) runRepairAbnormalJob(ctx context.Context) {
 	}
 	stopped := !s.cfg.Enabled || ctx.Err() != nil
 	s.cfg.Enabled = false
-	s.cfg.Stats.Success = success
-	s.cfg.Stats.Fail = fail
-	s.cfg.Stats.Done = success + fail
+	updateCounts(&s.cfg.Stats)
 	s.cfg.Stats.Running = 0
 	s.cfg.Stats.Queued = 0
 	s.cfg.Stats.FinishedAt = nowISO()
 	s.cfg.Stats.UpdatedAt = nowISO()
-	message := fmt.Sprintf("异常账号修复结束，成功%d，失败%d", success, fail)
+	message := fmt.Sprintf("异常账号修复结束，成功%d，部分修复%d，失败%d", success, partial, fail)
 	if stopped {
-		message = fmt.Sprintf("异常账号修复已停止，成功%d，失败%d，未处理%d", success, fail, len(targets)-success-fail-canceled)
+		message = fmt.Sprintf("异常账号修复已停止，成功%d，部分修复%d，失败%d，未处理%d", success, partial, fail, len(targets)-s.cfg.Stats.Done-canceled)
 		if canceled > 0 {
 			message += fmt.Sprintf("，取消%d", canceled)
 		}

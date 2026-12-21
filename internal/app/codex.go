@@ -105,8 +105,8 @@ func (c *UpstreamClient) codexHeaders(path, installationID string) map[string]st
 		"X-OpenAI-Target-Path":              path,
 		"X-OpenAI-Target-Route":             path,
 	}
-	if accountID := chatGPTAccountID(c.token); accountID != "" {
-		h["ChatGPT-Account-Id"] = accountID
+	if c.accountID != "" && c.token != "" {
+		h["ChatGPT-Account-Id"] = c.accountID
 	}
 	return h
 }

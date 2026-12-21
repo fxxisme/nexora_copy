@@ -135,6 +135,7 @@ func isSensitiveKey(key string) bool {
 		strings.Contains(k, "password") ||
 		strings.Contains(k, "auth-key") ||
 		strings.Contains(k, "x-api-key") ||
+		k == "oai-did" || k == "chatgpt-account-id" ||
 		strings.Contains(k, "oai-device-id") ||
 		strings.Contains(k, "oai-session-id")
 }

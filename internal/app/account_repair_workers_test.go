@@ -31,7 +31,7 @@ func TestRepairRechecksHeldImportBeforeReportingSuccess(t *testing.T) {
 				t.Fatal("missing imported row", err)
 			}
 			target := accountRepairTarget{account: row, email: email}
-			if err := s.finishAccountRepair(t.Context(), target); err == nil || !strings.Contains(err.Error(), errImportIdentity.Error()) {
+			if err := s.finishAccountRepair(t.Context(), &target); err == nil || !strings.Contains(err.Error(), errImportIdentity.Error()) {
 				t.Fatalf("mismatched identity reported success: %v", err)
 			}
 			current, ok, err := s.store.AccountByID(row.ID)
@@ -39,7 +39,7 @@ func TestRepairRechecksHeldImportBeforeReportingSuccess(t *testing.T) {
 				t.Fatal("identity mismatch released the hold", err)
 			}
 			mockImportIdentity(s, email)
-			if err := s.finishAccountRepair(t.Context(), target); err != nil {
+			if err := s.finishAccountRepair(t.Context(), &target); err != nil {
 				t.Fatal(err)
 			}
 			current, ok, err = s.store.AccountByID(row.ID)
@@ -79,7 +79,7 @@ func TestRepairResultRejectsUnresolvedOrReplacedRow(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.finishAccountRepair(t.Context(), target); err == nil || !strings.Contains(err.Error(), string(status)) {
+		if err := s.finishAccountRepair(t.Context(), &target); err == nil || !strings.Contains(err.Error(), string(status)) {
 			t.Fatalf("unexpected result for %s: %v", status, err)
 		}
 	}
@@ -89,7 +89,7 @@ func TestRepairResultRejectsUnresolvedOrReplacedRow(t *testing.T) {
 	if err := s.store.SaveAccounts([]Account{{Email: &email, AccessToken: "replacement", Status: "active"}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.finishAccountRepair(t.Context(), target); err == nil {
+	if err := s.finishAccountRepair(t.Context(), &target); err == nil {
 		t.Fatal("same-email replacement counted as the original repair")
 	}
 }
@@ -149,7 +149,7 @@ func TestRepairTargetsRotateProxyPoolOncePerTask(t *testing.T) {
 	}
 	ctx := context.WithValue(context.Background(), accountRepairProgressKey{}, func(stage string) { stages = append(stages, stage) })
 	for i := 0; i < 3; i++ {
-		if err := s.repairAccountTarget(ctx, accountRepairTarget{account: account, email: email}, i+1); err == nil {
+		if err := s.repairAccountTarget(ctx, &accountRepairTarget{account: account, email: email}, i+1); err == nil {
 			t.Fatal("expected mocked authorization failure")
 		}
 	}
@@ -166,7 +166,7 @@ func TestRepairTargetsRotateProxyPoolOncePerTask(t *testing.T) {
 	}
 	// An invalid configured pool must fail before starting authorization.
 	s.register.cfg.Proxy = "group:missing"
-	if err := s.repairAccountTarget(ctx, accountRepairTarget{account: account}, 4); err == nil || len(proxies) != 4 {
+	if err := s.repairAccountTarget(ctx, &accountRepairTarget{account: account}, 4); err == nil || len(proxies) != 4 {
 		t.Fatal("repair silently fell back from an unavailable configured proxy pool")
 	}
 }
@@ -193,7 +193,7 @@ func TestRepairTargetRetriesTransientProxyFailure(t *testing.T) {
 		}
 		return nil, errors.New("second node unavailable")
 	}
-	err = s.repairAccountTarget(context.Background(), accountRepairTarget{account: account, email: email}, 1)
+	err = s.repairAccountTarget(context.Background(), &accountRepairTarget{account: account, email: email}, 1)
 	if err == nil || len(proxies) != 2 || proxies[0] != group.Nodes[0].URL || proxies[1] != group.Nodes[1].URL {
 		t.Fatalf("transient repair failure did not rotate once: err=%v proxies=%v", err, proxies)
 	}
@@ -297,7 +297,7 @@ func TestStoppedRepairFinishesActiveMFAAndLeavesQueueUntouched(t *testing.T) {
 		t.Fatal("repair did not finish active accounts")
 	}
 	cfg := s.register.snapshot()
-	if cfg.Stats.Fail != 0 || cfg.Stats.Success != 5 || cfg.Stats.Done != 5 || cfg.Stats.Running != 0 || len(cfg.Failures) != 0 {
+	if cfg.Stats.Fail != 0 || cfg.Stats.Success != 0 || cfg.Stats.Partial != 5 || cfg.Stats.Done != 5 || cfg.Stats.Running != 0 || len(cfg.Failures) != 0 {
 		t.Fatalf("active tasks did not finish normally: %+v", cfg.Stats)
 	}
 	for _, log := range cfg.Logs {
@@ -306,7 +306,7 @@ func TestStoppedRepairFinishesActiveMFAAndLeavesQueueUntouched(t *testing.T) {
 		}
 	}
 	last := cfg.Logs[len(cfg.Logs)-1].Text
-	if !strings.Contains(last, "成功5，失败0，未处理3") {
+	if !strings.Contains(last, "成功0，部分修复5，失败0，未处理3") {
 		t.Fatalf("incorrect stop summary: %s", last)
 	}
 	for i, account := range s.store.LoadAccounts() {
@@ -343,7 +343,7 @@ func TestAccountRepairWorkersUseConfiguredThreadsAndAccurateCounts(t *testing.T)
 	running, peak, success, failed := 0, 0, 0, 0
 	go func() {
 		defer close(done)
-		runAccountRepairTargets(context.Background(), targets, 5, time.Minute, func(ctx context.Context, _ accountRepairTarget, index int) error {
+		runAccountRepairTargets(context.Background(), targets, 5, time.Minute, func(ctx context.Context, _ *accountRepairTarget, index int) error {
 			entered <- index
 			select {
 			case <-release:
@@ -400,7 +400,7 @@ func TestAccountRepairCancellationStopsQueuedTasks(t *testing.T) {
 	targets := make([]accountRepairTarget, 8)
 	go func() {
 		defer close(done)
-		runAccountRepairTargets(ctx, targets, 2, time.Minute, func(ctx context.Context, _ accountRepairTarget, _ int) error {
+		runAccountRepairTargets(ctx, targets, 2, time.Minute, func(ctx context.Context, _ *accountRepairTarget, _ int) error {
 			calls.Add(1)
 			entered <- struct{}{}
 			<-ctx.Done()
@@ -593,7 +593,7 @@ func TestRegisterRepairJobReportsFiveActiveWorkers(t *testing.T) {
 	unblock()
 	<-done
 	stats = s.register.snapshot().Stats
-	if stats.Running != 0 || stats.Success != 8 || stats.Fail != 0 || stats.Done != 8 || stats.FinishedAt == "" {
+	if stats.Running != 0 || stats.Success != 0 || stats.Partial != 8 || stats.Fail != 0 || stats.Done != 8 || stats.FinishedAt == "" {
 		t.Fatalf("incorrect final repair counts: %+v", stats)
 	}
 }
@@ -601,7 +601,7 @@ func TestRegisterRepairJobReportsFiveActiveWorkers(t *testing.T) {
 func TestRepairBudgetAllowsSeparateOTPStages(t *testing.T) {
 	mail := RegisterMailConfig{WaitTimeout: 180, Providers: []map[string]any{{"type": "icloud_api", "wait_timeout": 240}}}
 	finished := false
-	runAccountRepairTargets(context.Background(), []accountRepairTarget{{pending: true}}, 1, accountRepairTimeout(mail), func(ctx context.Context, _ accountRepairTarget, _ int) error {
+	runAccountRepairTargets(context.Background(), []accountRepairTarget{{pending: true}}, 1, accountRepairTimeout(mail), func(ctx context.Context, _ *accountRepairTarget, _ int) error {
 		deadline, ok := ctx.Deadline()
 		// A Platform continuation, a Web fallback and password setup may each
 		// wait for a new code. The task budget must leave time for all three.

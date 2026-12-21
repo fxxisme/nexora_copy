@@ -232,7 +232,7 @@ func (s *Server) logCallFailure(requestID, endpoint, model, action string, err e
 		} else if detail["image_timing"] != nil || strings.HasPrefix(endpoint, "/api/image-tasks/") || strings.HasPrefix(endpoint, "/v1/images/") {
 			if apiErr := classifyImageGenerationError(err); isImageTextReplyFailure(err) || errors.Is(err, errNoImageGenerated) {
 				detail["error"], detail["message"], detail["error_code"] = accountFailureReason(err), apiErr.Message, apiErr.Code
-			} else if apiErr.Timeout || isImageUploadLimited(err) {
+			} else if apiErr.Timeout || isImageUploadLimited(err) || apiErr.Code == "rate_limit_exceeded" || apiErr.Code == "content_policy_violation" {
 				detail["error"], detail["message"], detail["error_code"] = apiErr.Message, apiErr.Message, apiErr.Code
 			} else if apiErr.Code == "insufficient_quota" {
 				// Keep the upstream explanation (including reset time) in error.
@@ -240,7 +240,7 @@ func (s *Server) logCallFailure(requestID, endpoint, model, action string, err e
 			}
 		}
 		var textReply *imageTextReplyError
-		if errors.As(err, &textReply) {
+		if errors.As(err, &textReply) && textReply.message != "" {
 			detail["upstream_message"] = textReply.message
 		}
 	}

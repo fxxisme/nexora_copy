@@ -238,7 +238,6 @@ func checkReferenceUpload(t *testing.T, compress bool) {
 	var checks atomic.Int32
 	var completed atomic.Int32
 	var polls int
-	secondUploaded := make(chan struct{})
 	var sent bool
 	client := &UpstreamClient{token: "test-token", userAgent: "test-browser", client: upstreamDoerFunc(func(req *fhttp.Request) (*fhttp.Response, error) {
 		switch req.URL.Path {
@@ -260,12 +259,8 @@ func checkReferenceUpload(t *testing.T, compress bool) {
 			if i < 0 {
 				return nil, fmt.Errorf("unexpected file name: %v", meta["file_name"])
 			}
-			if i == 0 {
-				select {
-				case <-secondUploaded:
-				case <-time.After(2 * time.Second):
-					return nil, fmt.Errorf("uploads did not overlap")
-				}
+			if confirmed := int(completed.Load()); confirmed != i {
+				return nil, fmt.Errorf("allocated reference %d after only %d confirmations", i+1, confirmed)
 			}
 			expected := want[i]
 			if meta["file_name"] != expected.name || meta["file_size"] != float64(len(expected.data)) || meta["width"] != float64(expected.width) || meta["height"] != 1.0 {
@@ -275,9 +270,6 @@ func checkReferenceUpload(t *testing.T, compress bool) {
 			return upstreamTestResponse(200, fmt.Sprintf(`{"file_id":%q,"upload_url":%q,"library_file_id":%q}`, id, storage.URL+"/"+id, "lib-"+id)), nil
 		case "/backend-api/files/file-1/uploaded", "/backend-api/files/file-2/uploaded":
 			completed.Add(1)
-			if req.URL.Path == "/backend-api/files/file-2/uploaded" {
-				close(secondUploaded)
-			}
 			return upstreamTestResponse(200, `{}`), nil
 		case "/backend-api/f/conversation/prepare":
 			var body struct {
@@ -367,7 +359,7 @@ func TestWebReferencePrepareLimitsOnlyHints(t *testing.T) {
 				}
 				return upstreamTestResponse(200, "data: [DONE]\n\n"), nil
 			})}
-			conduit, err := client.prepareImage(t.Context(), "edit", "gpt-image-2", chatRequirements{}, refs...)
+			conduit, err := client.prepareImage(t.Context(), "gpt-image-2", chatRequirements{}, refs...)
 			if err != nil {
 				t.Fatal(err)
 			}

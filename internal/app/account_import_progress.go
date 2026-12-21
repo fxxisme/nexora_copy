@@ -50,16 +50,16 @@ func (s *Store) checkImportOpen(tx *sql.Tx, id string) error {
 
 // Only active imports have a database checkpoint. Delete it before sending the
 // result to the caller, including when the HTTP client has already left.
-func (s *Server) trackImportProgress(id string, results <-chan *accountRefreshFailure, cancel context.CancelFunc) error {
+func (s *Server) trackImportProgress(id string, results <-chan accountRefreshReport, cancel context.CancelFunc) error {
 	ticker := time.NewTicker(importHeartbeat)
 	defer ticker.Stop()
 	pending := 0
 	for {
 		finished := false
 		select {
-		case failure, ok := <-results:
+		case report, ok := <-results:
 			if ok {
-				s.accountRefreshJobs.record(id, failure)
+				s.accountRefreshJobs.recordReport(id, report)
 				pending++
 				if pending < importProgressBatchSize {
 					continue

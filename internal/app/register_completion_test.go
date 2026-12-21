@@ -186,9 +186,9 @@ func TestRegisteredTokenRepairReusesSavedLoginWithoutRegistration(t *testing.T) 
 	}
 	accounts := s.store.LoadAccounts()
 	if len(accounts) != 1 || accounts[0].AccessToken != "password-token" || accounts[0].Status != "active" ||
-		!registerCredentialsComplete(accounts[0]) || s.register.hasRecoveryEmail(email) || s.pendingRepairCount() != 0 ||
+		!registerCredentialsComplete(accounts[0]) || s.register.hasRecoveryEmail(email) || s.pendingRepairCount() != 1 ||
 		requests["/backend-api/me"] != 1 {
-		t.Fatal("registered token repair failed to complete and clear credentials without restarting registration")
+		t.Fatal("expected completed credentials and only the missing RT left pending")
 	}
 }
 

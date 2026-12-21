@@ -151,7 +151,7 @@ func TestLiveAccountRecovery(t *testing.T) {
 			}
 		}
 	} else {
-		err = s.repairAccountTarget(ctx, accountRepairTarget{account: account, email: email}, 1)
+		err = s.repairAccountTarget(ctx, &accountRepairTarget{account: account, email: email}, 1)
 	}
 	result := s.store.LoadAccounts()
 	if writePrivateJSON(filepath.Join(dir, "result-accounts.json"), result) != nil {

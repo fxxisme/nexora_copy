@@ -72,6 +72,19 @@ test("Sub2API data envelope and credentials.token are supported", () => {
   assert.equal(records[0].email, "sub2api@example.com");
 });
 
+test("file import normalizes explicit RT fields without borrowing mailbox credentials", () => {
+  const { rows, rejected } = parseAccountImportJSON([
+    { accessToken: "at", refreshToken: " new ", tokens: { refresh_token: "older" } },
+    { credentials: { accessToken: "at", refreshToken: "nested" } },
+    { access_token: "at", refresh_token: "canonical", refreshToken: "alias" },
+    { access_token: "at", refresh_token: " ", auth: { refreshToken: "fallback" } },
+    { access_token: "at", refresh_token: false, mailbox: { refresh_token: "mail-only" } },
+    { access_token: "at", refresh_token: null, has_refresh_token: true },
+  ], "accounts.json");
+  assert.equal(rejected, 0);
+  assert.deepEqual(rows.map(r => r.refresh_token), ["new", "nested", "canonical", "fallback", undefined, undefined]);
+});
+
 test("top-level fields take precedence and remote assignments stay nested", () => {
   const record = normalizeAccountImportRecord({ access_token: "top", source_type: "web", auth_mode: "codex", email: "top@example.com", credentials: { access_token: "nested", group_id: "remote-group", proxy: "remote-proxy", email: "nested@example.com" }, tokens: { refresh_token: "rt" } });
   assert.equal(record.access_token, "top");

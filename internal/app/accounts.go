@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -64,10 +63,7 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		source := strings.ToLower(strings.TrimSpace(body.SourceType))
-		if source == "" {
-			source = "web"
-		}
-		if source != "web" && source != "codex" {
+		if source != "" && source != "web" && source != "codex" {
 			writeErr(w, 400, "source_type must be web or codex")
 			return
 		}
@@ -122,15 +118,14 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 			rec["proxy"] = normalized
 		}
 		added, skipped, signupTokens := 0, 0, 0
-		batch := accountImportBatch{summary: accountImportProgress{Duplicates: duplicates, Invalid: len(invalid)}, previous: map[int64]Account{}, retried: map[int64]bool{}}
+		batch := accountImportBatch{summary: accountImportProgress{Duplicates: duplicates, Invalid: len(invalid)}, retried: map[int64]bool{}}
 		for _, rec := range records {
-			token := strAny(rec["access_token"], "")
-			item := accountFromRecord(token, source, rec)
-			if item.Email == nil {
-				item.ImportReceipt = pendingImportReceipt(item.SourceType, rec)
-			}
+			item := accountFromImportRecord(source, rec)
 			batch.items = append(batch.items, item)
-			if isSignupAccessToken(token) {
+			if item.RefreshToken != nil {
+				batch.summary.RTProvided++
+			}
+			if item.IsSignupToken {
 				signupTokens++
 			}
 		}
@@ -144,61 +139,51 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 429, "后台任务已满，请稍后重试")
 			return
 		}
-		var inserted []Account
+		var saved []Account
+		positions := make([]int, len(batch.items))
 		if err := s.store.updateIdentitiesTx(batch.items, func(accounts []Account) []Account {
 			batch.started = time.Now()
 			existing := map[string]int{}
 			for i, a := range accounts {
 				existing[importRowKey(a)] = i
 			}
-			start := len(accounts)
 			for i, a := range batch.items {
 				if idx, ok := existing[importRowKey(a)]; ok {
-					cur := accounts[idx]
+					positions[i] = idx
+					skipped++
 					if a.Email == nil {
-						batch.items[i] = cur
-						batch.retried[cur.ID] = true
-						skipped++
+						batch.retried[accounts[idx].ID] = true
 						continue
 					}
-					batch.previous[cur.ID] = cur
-					cur.Mailbox = maps.Clone(cur.Mailbox)
-					cur.FP = maps.Clone(cur.FP)
-					releaseImportHold(&cur)
-					cur.AccessToken = a.AccessToken
-					mergeImportedAccount(&cur, a, records[i], body.SourceType != "")
-					if status := accounts[idx].Status; status == AccountDisabled || status == AccountBanned {
-						cur.Status = status
+					if a.RefreshToken != nil && ptrString(a.RefreshToken) != ptrString(accounts[idx].RefreshToken) {
+						batch.summary.RTWritten++
 					}
-					batch.items[i] = cur
-					skipped++
+					replaceImportedCredentials(&accounts[idx], a, records[i], source != "")
+					batch.summary.Merged++
 				} else {
-					a.ImportPendingStatus = a.Status
-					if a.Status != AccountDisabled && a.Status != AccountBanned {
-						a.Status = AccountAbnormal
-					}
-					a.LastError = "导入待核验邮箱"
+					positions[i] = len(accounts)
 					accounts = append(accounts, a)
+					if a.RefreshToken != nil {
+						batch.summary.RTWritten++
+					}
 					added++
 				}
 			}
-			inserted = accounts[start:]
+			saved = accounts
 			return accounts
 		}, func(tx *sql.Tx) error {
 			// This transaction still holds the collection lock. Exclude new
 			// rows in this batch as well as future inserts, even on a retry.
-			if len(inserted) > 0 {
-				batch.maxTargetID = inserted[0].ID - 1
+			if added > 0 {
+				batch.maxTargetID = saved[len(saved)-added].ID - 1
 			} else if len(batch.retried) > 0 {
 				if err := tx.QueryRow("SELECT COALESCE(MAX(id),0) FROM app_account_records").Scan(&batch.maxTargetID); err != nil {
 					return err
 				}
 			}
-			for i, a := range batch.items {
-				if a.ID == 0 {
-					batch.items[i] = inserted[0]
-					inserted = inserted[1:]
-				}
+			// Use the committed IDs and versions, in input order, for stale guards.
+			for i, pos := range positions {
+				batch.items[i] = saved[pos]
 			}
 			batch.summary.Added, batch.summary.Existing = added, skipped
 			s.accountRefreshJobs.setImport(jobID, batch.summary)
@@ -233,7 +218,7 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 			"progress_id": jobID, "total": total, "added": batch.summary.Added, "skipped": skipped,
 			"duplicates": duplicates, "merged": batch.summary.Merged, "refreshed": progress.Refreshed,
 			"signup_tokens": signupTokens, "errors": errs, "done": true, "import": progress.Import,
-			"processed": progress.Processed, "failed": progress.Failed,
+			"processed": progress.Processed, "failed": progress.Failed, "quota_unknown": progress.QuotaUnknown,
 		})
 	case http.MethodDelete:
 		selection, ok := readAccountEmailSelection(w, r, false)
@@ -260,7 +245,6 @@ type accountImportBatch struct {
 	maxTargetID int64
 	jobID       string
 	items       []Account
-	previous    map[int64]Account
 	retried     map[int64]bool
 	summary     accountImportProgress
 }
@@ -269,7 +253,7 @@ func (s *Server) runImportJob(ctx context.Context, id string, batch *accountImpo
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	batch.jobID = id
-	results := make(chan *accountRefreshFailure, importProgressBatchSize)
+	results := make(chan accountRefreshReport, importProgressBatchSize)
 	stopped := make(chan error, 1)
 	go func() {
 		stopped <- s.trackImportProgress(id, results, cancel)
@@ -291,7 +275,8 @@ func (s *Server) runImportJob(ctx context.Context, id string, batch *accountImpo
 		}
 		progress = s.accountRefreshJobs.takeImport(id, batch.summary)
 	}()
-	_, failures, resultErr = s.finishImport(ctx, batch, func(a Account, err error) {
+	_, failures, resultErr = s.finishImport(ctx, batch, func(a Account, check accountCheckResult) {
+		err := check.err
 		var failure *accountRefreshFailure
 		if errors.Is(err, errImportClosed) {
 			cancel()
@@ -303,12 +288,12 @@ func (s *Server) runImportJob(ctx context.Context, id string, batch *accountImpo
 				failure.Error = "读取账号失败或账号已变更"
 			}
 		}
-		results <- failure
+		results <- accountRefreshReport{failure: failure, unknown: check.outcome == quotaUnknown}
 	})
 	return
 }
 
-func (s *Server) finishImport(ctx context.Context, batch *accountImportBatch, report func(Account, error)) (int, []map[string]any, error) {
+func (s *Server) finishImport(ctx context.Context, batch *accountImportBatch, report func(Account, accountCheckResult)) (int, []map[string]any, error) {
 	items := batch.items
 	work := make(map[int64]*importWork, len(items))
 	for _, a := range items {
@@ -317,35 +302,39 @@ func (s *Server) finishImport(ctx context.Context, batch *accountImportBatch, re
 			targetEmail: accountEmailKey(a.Email), retried: batch.retried[a.ID],
 		}
 	}
-	results := runAccountRefreshBatchReport(ctx, items, func(ctx context.Context, a Account) (result error) {
+	results := runAccountRefreshBatch(ctx, items, func(ctx context.Context, a Account) (outcome quotaOutcome, result error) {
 		defer func() {
 			if recover() != nil {
-				result = errors.New("导入核验意外中断")
+				result = errors.New("导入刷新意外中断")
 			}
 		}()
 		if a.ID == 0 {
-			return errors.New("account changed before refresh")
+			return quotaNotChecked, errors.New("account changed before refresh")
 		}
 		unlock, err := s.accountImportLocks.acquire(ctx, fmt.Sprintf("id:%d", a.ID))
 		if err != nil {
-			return err
+			return quotaNotChecked, err
 		}
 		defer unlock()
-		if before, ok := batch.previous[a.ID]; ok {
-			return s.verifyReplacement(ctx, before, a, work[a.ID])
+		fetch := func(client *UpstreamClient, ctx context.Context) (Account, error) {
+			return client.getImportSnapshot(ctx, a)
 		}
-		return s.refreshAccountForJob(ctx, a, nil, work[a.ID])
-	}, func(i int, err error) {
+		return s.refreshAccountData(ctx, a, nil, work[a.ID], fetch, refreshManual)
+	}, func(i int, check accountCheckResult) {
 		if report != nil {
-			report(items[i], err)
+			report(items[i], check)
 		}
 	})
-	refreshed := 0
+	refreshed, unknown := 0, 0
 	errs := []map[string]any{}
 	successful := make([]verifiedImportRow, 0, len(items))
 	for i, result := range results {
-		if result == nil {
-			refreshed++
+		if result.err == nil {
+			if result.outcome == quotaUnknown {
+				unknown++
+			} else {
+				refreshed++
+			}
 			id := items[i].ID
 			row := work[id]
 			if row.targetID > 0 {
@@ -354,13 +343,11 @@ func (s *Server) finishImport(ctx context.Context, batch *accountImportBatch, re
 				if !row.retried {
 					batch.summary.Added--
 				}
-			} else if _, replaced := batch.previous[id]; replaced {
-				batch.summary.Merged++
 			}
 			successful = append(successful, verifiedImportRow{id: id, email: row.targetEmail, refreshedAt: row.refreshedAt})
 			continue
 		}
-		errs = append(errs, map[string]any{"email": ptrString(items[i].Email), "error": accountRefreshFailureReason(result)})
+		errs = append(errs, map[string]any{"email": ptrString(items[i].Email), "error": accountRefreshFailureReason(result.err)})
 	}
 	if len(successful) != 0 && ctx.Err() != nil {
 		return refreshed, errs, ctx.Err()
@@ -369,7 +356,7 @@ func (s *Server) finishImport(ctx context.Context, batch *accountImportBatch, re
 		return refreshed, errs, err
 	}
 	if s.logSvc != nil {
-		s.logSvc.add("account", "新增账号", map[string]any{"added": batch.summary.Added, "skipped": batch.summary.Existing, "duplicates": batch.summary.Duplicates, "merged": batch.summary.Merged, "refreshed": refreshed})
+		s.logSvc.add("account", "新增账号", map[string]any{"added": batch.summary.Added, "skipped": batch.summary.Existing, "duplicates": batch.summary.Duplicates, "merged": batch.summary.Merged, "refreshed": refreshed, "quota_unknown": unknown})
 	}
 	return refreshed, errs, nil
 }
@@ -757,19 +744,24 @@ func mergeAccount(dst *Account, src Account) {
 }
 
 func mergeRefreshedAccount(dst *Account, info Account) {
+	// A late default-workspace observation must not override a selected workspace.
+	if ptrString(dst.AccountID) != "" {
+		info.AccountID = nil
+	}
 	status := dst.Status
 	previousQuota, previousReset, previousRateReset := dst.Quota, dst.RestoreAt, dst.RateLimitResetAt
-	if status == AccountLimited && dst.StatusReason == reasonQuota && info.Status == AccountLimited && !info.ImageQuotaUnknown && info.Quota == 0 {
-		now := time.Now()
-		if reset, err := parseAccountTime(ptrString(info.RestoreAt)); err != nil || !reset.After(now) {
-			if prior, err := parseAccountTime(ptrString(previousRateReset)); err == nil && prior.After(now) {
-				info.RestoreAt, info.RateLimitResetAt = previousRateReset, previousRateReset
-			}
-		}
-	}
+	now := time.Now()
+	holdUntil, _ := parseAccountTime(firstNonEmpty(ptrString(previousRateReset), ptrString(previousReset)))
+	// A local debit is only an estimate. A real rejection has its own
+	// deadline, independent of the balance seen by conversation/init.
+	lastSuccess, _ := parseAccountTime(dst.LastSuccessAt)
+	limitedAt, _ := parseAccountTime(ptrString(dst.RateLimitedAt))
+	localDebit := dst.StatusReason == reasonQuota && dst.LastErrorAt != ptrString(dst.RateLimitedAt) &&
+		!limitedAt.IsZero() && !lastSuccess.Before(limitedAt)
+	held := status == AccountLimited && holdUntil.After(now) && !localDebit
 	baseline := refreshedImageQuotaBaseline(*dst, info)
-	refreshAccountWindowStats(dst, info, time.Now())
-	info.SourceType = ""
+	refreshAccountWindowStats(dst, info, now)
+	info.SourceType, info.Status, info.RateLimitedAt = "", "", nil
 	mergeAccount(dst, info)
 	dst.ImageQuotaBaseline = baseline
 	if info.ImageQuotaUnknown {
@@ -784,20 +776,13 @@ func mergeRefreshedAccount(dst *Account, info Account) {
 	dst.QuotaConfirmedAt = info.QuotaCheckedAt
 	dst.LastConfirmedQuota = &info.Quota
 	dst.ImageQuotaUnknown = false
-	if status == AccountAbnormal || status.protected() {
-		dst.Status = status
-	} else if info.Quota == 0 && info.Status == AccountLimited {
-		dst.RestoreAt, dst.RateLimitResetAt = info.RestoreAt, info.RateLimitResetAt
-		markImageQuotaExhausted(dst, firstNonEmpty(info.QuotaCheckedAt, nowISO()))
-	} else if info.Status == AccountActive {
-		if status == AccountLimited && info.Quota <= 0 {
-			dst.Status = status
-			return
-		}
-		dst.StatusReason = ""
-		dst.RateLimitedAt = nil
-		dst.RestoreAt = info.RestoreAt
-		dst.RateLimitResetAt = info.RateLimitResetAt
+	if held {
+		dst.RestoreAt, dst.RateLimitResetAt = previousReset, previousRateReset
+		return
+	}
+	dst.RestoreAt, dst.RateLimitResetAt = info.RestoreAt, info.RateLimitResetAt
+	if status.available() {
+		dst.Status, dst.StatusReason, dst.RateLimitedAt = AccountActive, "", nil
 	}
 }
 
@@ -816,12 +801,23 @@ func refreshedImageQuotaBaseline(previous, info Account) *int {
 	return &baseline
 }
 
-func runAccountRefreshBatch(parent context.Context, accounts []Account, refresh func(context.Context, Account) error) []error {
-	return runAccountRefreshBatchReport(parent, accounts, refresh, nil)
+type quotaOutcome uint8
+
+const (
+	quotaNotChecked quotaOutcome = iota
+	quotaConfirmed
+	quotaUnknown
+)
+
+type accountCheckResult struct {
+	outcome quotaOutcome
+	err     error
 }
 
-func runAccountRefreshBatchReport(parent context.Context, accounts []Account, refresh func(context.Context, Account) error, report func(int, error)) []error {
-	results := make([]error, len(accounts))
+type accountCheck func(context.Context, Account) (quotaOutcome, error)
+
+func runAccountRefreshBatch(parent context.Context, accounts []Account, refresh accountCheck, report func(int, accountCheckResult)) []accountCheckResult {
+	results := make([]accountCheckResult, len(accounts))
 	if len(accounts) == 0 {
 		return results
 	}
@@ -833,9 +829,9 @@ func runAccountRefreshBatchReport(parent context.Context, accounts []Account, re
 			defer workers.Done()
 			for i := range jobs {
 				if err := parent.Err(); err != nil {
-					results[i] = err
+					results[i].err = err
 					if report != nil {
-						report(i, err)
+						report(i, results[i])
 					}
 					continue
 				}
@@ -847,7 +843,7 @@ func runAccountRefreshBatchReport(parent context.Context, accounts []Account, re
 					timeout = 180 * time.Second
 				}
 				ctx, cancel := context.WithTimeout(parent, timeout)
-				results[i] = refresh(ctx, accounts[i])
+				results[i].outcome, results[i].err = refresh(ctx, accounts[i])
 				cancel()
 				if report != nil {
 					report(i, results[i])
@@ -868,22 +864,28 @@ func (s *Server) refreshAccountInfo(ctx context.Context, a Account) error {
 }
 
 func (s *Server) refreshAccountInfoWithFinalToken(ctx context.Context, a Account, onToken func(string)) (result error) {
-	return s.refreshAccountForJob(ctx, a, onToken, nil)
+	_, err := s.refreshAccountData(ctx, a, onToken, nil, (*UpstreamClient).GetUserInfo, refreshManual)
+	return err
 }
 
-func (s *Server) refreshAccountForJob(ctx context.Context, a Account, onToken func(string), work *importWork) (result error) {
-	return s.refreshAccountData(ctx, a, onToken, work, (*UpstreamClient).GetUserInfo, false)
-}
+type refreshMode uint8
 
-// Manual refresh and imports verify the profile. The watcher only needs the
-// quota endpoint. Share credential rotation, failure handling and stale guards.
-func (s *Server) refreshAccountData(ctx context.Context, a Account, onToken func(string), work *importWork, fetch func(*UpstreamClient, context.Context) (Account, error), scheduled bool) (result error) {
+const (
+	refreshManual refreshMode = iota
+	refreshScheduled
+	refreshWithoutKeepalive
+)
+
+// Profile and quota-only refreshes share credential rotation, failure handling
+// and stale guards. Only unresolved imports require a remote email.
+func (s *Server) refreshAccountData(ctx context.Context, a Account, onToken func(string), work *importWork, fetch func(*UpstreamClient, context.Context) (Account, error), mode refreshMode) (outcome quotaOutcome, result error) {
+	scheduled := mode != refreshManual
 	if onToken != nil {
 		defer func() { onToken(a.AccessToken) }()
 	}
 	release, err := s.acquireAccountRefreshSlot(ctx)
 	if err != nil {
-		return err
+		return quotaNotChecked, err
 	}
 	defer release()
 	recordFailure := fetch != nil
@@ -905,7 +907,7 @@ func (s *Server) refreshAccountData(ctx context.Context, a Account, onToken func
 	var preflightErr error
 	var wantsRefresh bool
 	if scheduled {
-		wantsRefresh = accountOAuthMaintenanceDue(a, time.Now())
+		wantsRefresh = accountOAuthMaintenanceDue(a, time.Now()) && (mode != refreshWithoutKeepalive || accountTokenTimes(a).needsRefresh(time.Now()))
 	} else {
 		wantsRefresh = ptrString(a.RefreshToken) != "" && (accountTokenTimes(a).needsRefresh(time.Now()) || isSignupAccessToken(a.AccessToken))
 	}
@@ -913,17 +915,17 @@ func (s *Server) refreshAccountData(ctx context.Context, a Account, onToken func
 		if refreshed, err := refreshOAuth(); err == nil {
 			a = refreshed
 		} else if errors.Is(err, errImportClosed) {
-			return err
+			return quotaNotChecked, err
 		} else {
 			preflightErr = err
 		}
 	}
 	if fetch == nil {
-		return preflightErr
+		return quotaNotChecked, preflightErr
 	}
 	client, err := s.newAccountLoginClient(ctx, a)
 	if err != nil {
-		return err
+		return quotaNotChecked, err
 	}
 	info, err := fetch(client, ctx)
 	if isInvalidTokenErrorText(err) && ptrString(a.RefreshToken) != "" {
@@ -943,7 +945,7 @@ func (s *Server) refreshAccountData(ctx context.Context, a Account, onToken func
 			// A rejected OAuth client only makes the account unusable when
 			// the account API has also rejected its current access token.
 			applyFailure = isOAuthClientRejection(refreshErr) || isIdentityVerificationError(refreshErr) || isAccountDeactivatedError(refreshErr)
-			return withAccountCheckDetails(fmt.Errorf("oauth refresh after account authentication failure: %w", refreshErr), err, refreshErr)
+			return quotaNotChecked, withAccountCheckDetails(fmt.Errorf("oauth refresh after account authentication failure: %w", refreshErr), err, refreshErr)
 		}
 		if refreshErr != nil {
 			err = withAccountCheckDetails(err, err, refreshErr)
@@ -951,22 +953,28 @@ func (s *Server) refreshAccountData(ctx context.Context, a Account, onToken func
 	}
 	if err == nil {
 		if err := ctx.Err(); err != nil {
-			return err
+			return quotaNotChecked, err
 		}
-		if work != nil || a.ImportPendingStatus != "" {
+		if a.ImportPendingStatus != "" {
 			if !validAccountEmail(accountEmailKey(info.Email)) {
-				return errImportNoEmail
+				return quotaNotChecked, errImportNoEmail
 			}
 			if a.Email != nil && accountEmailKey(a.Email) != accountEmailKey(info.Email) {
-				return errImportIdentity
+				return quotaNotChecked, errImportIdentity
 			}
 		}
 		recordFailure = false
-		return s.applyAccountInfoRefreshForJob(a, info, work)
+		if err := s.applyAccountInfoRefreshForJob(a, info, work); err != nil {
+			return quotaNotChecked, err
+		}
+		if info.ImageQuotaUnknown {
+			return quotaUnknown, nil
+		}
+		return quotaConfirmed, nil
 	}
 	reason := accountErrorReason(err)
 	applyFailure = reason.status() != "" && reason != reasonOAuthClient
-	return err
+	return quotaNotChecked, err
 }
 
 func (s *Server) markAccountRefreshAuthFailure(observed Account, err error) {
@@ -1053,13 +1061,14 @@ func (s *Server) applyAccountInfoRefreshForJob(observed, info Account, work *imp
 				stale = true
 				break
 			}
-			// Once a held import is explicitly rechecked, its old abnormal
-			// snapshot must not override the verified identity's current status.
-			rechecked := work == nil && current[i].Status == AccountAbnormal && current[i].ImportPendingStatus == AccountAbnormal &&
-				accountEmailKey(current[i].Email) == accountEmailKey(info.Email) && (info.Status == AccountActive || info.Status == AccountLimited)
+			// An explicit profile recheck can resolve an authorization failure.
+			// A quota-only response has no identity and cannot release this hold.
+			rechecked := work == nil && current[i].Status == AccountAbnormal &&
+				(current[i].ImportPendingStatus == AccountAbnormal || current[i].StatusReason == reasonAuth || current[i].StatusReason == reasonOAuthClient) &&
+				info.Email != nil && accountEmailKey(current[i].Email) == accountEmailKey(info.Email) && info.Status.available()
 			releaseImportHold(&current[i])
 			if rechecked {
-				current[i].Status = info.Status
+				current[i].finishAuthorization()
 			}
 			mergeRefreshedAccount(&current[i], info)
 			current[i].LastRefreshAt, current[i].LastRefreshError = nowISO(), ""
@@ -1101,21 +1110,24 @@ func (s *Server) handleAccountsRefresh(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "读取账号失败")
 		return
 	}
-	refreshed := 0
+	refreshed, unknown := 0, 0
 	errs := []map[string]any{}
 	for range missing {
 		errs = append(errs, map[string]any{"email": "已删除账号", "error": "account not found"})
 	}
-	results := runAccountRefreshBatch(r.Context(), selected, s.refreshAccountByEmail)
-	for i, err := range results {
+	results := runAccountRefreshBatch(r.Context(), selected, s.refreshAccountByEmail, nil)
+	for i, check := range results {
+		err := check.err
 		account := selected[i]
 		if err != nil {
 			errs = append(errs, map[string]any{"email": ptrString(account.Email), "error": redactAccountManagementError(err, account, s.cfg.Proxy)})
+		} else if check.outcome == quotaUnknown {
+			unknown++
 		} else {
 			refreshed++
 		}
 	}
-	s.writeAccountItems(w, r, map[string]any{"refreshed": refreshed, "errors": errs})
+	s.writeAccountItems(w, r, map[string]any{"refreshed": refreshed, "quota_unknown": unknown, "failed": len(errs), "processed": len(results) + missing, "errors": errs})
 }
 func (s *Server) handleAccountsUpdate(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAdmin(w, r); !ok {

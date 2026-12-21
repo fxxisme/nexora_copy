@@ -27,8 +27,8 @@ type accountPageQuery struct {
 	Compact    bool   `json:"compact"`
 }
 
-const accountPageOrder = `(CASE WHEN type IN ('pro','prolite') THEN 0 WHEN image_quota_unknown THEN 2 ELSE 1 END),
- (CASE WHEN type NOT IN ('pro','prolite') AND NOT image_quota_unknown AND quota>0 THEN quota ELSE 0 END) DESC, ordinal,id`
+const accountPageOrder = `(CASE WHEN LOWER(type) IN ('pro','prolite') AND (image_quota_unknown OR quota>0 OR quota_checked_at='') THEN 0 WHEN image_quota_unknown THEN 2 ELSE 1 END),
+ (CASE WHEN LOWER(type) NOT IN ('pro','prolite') AND NOT image_quota_unknown AND quota>0 THEN quota ELSE 0 END) DESC, ordinal,id`
 
 func (s *Store) accountWhere(q accountPageQuery) (string, []any) {
 	var args []any
@@ -47,11 +47,15 @@ func (s *Store) accountWhere(q accountPageQuery) (string, []any) {
 		filter("consecutive_failures>=2")
 	case "refresh":
 		filter("last_refresh_error<>''")
+	case "rt_missing_or_invalid":
+		filter(incompleteRefreshTokenSQL)
+	case "rt_retry":
+		filter("refresh_token_issue='retry'")
 	case "unknown":
-		filter("image_quota_unknown=TRUE AND type NOT IN ('pro','prolite')")
+		filter("image_quota_unknown=TRUE AND LOWER(type) NOT IN ('pro','prolite')")
 	}
 	if q.Type != "" && q.Type != "all" {
-		filter("type=" + bind(q.Type))
+		filter("LOWER(type)=" + bind(strings.ToLower(q.Type)))
 	}
 	if q.Group != "" && q.Group != "all" {
 		group := q.Group
@@ -247,15 +251,16 @@ func (s *Store) accountPage(ctx context.Context, q accountPageQuery) (map[string
 
 // All pool summaries use the same scope, independent of pagination and filters.
 // An unknown account can retain a previous quota that must not be added here.
-const imageQuotaSummaryColumns = `ROW_NUMBER() OVER (PARTITION BY image_identity ORDER BY
+const imageQuotaSummaryColumns = `(quota_confirmed_at<>'' AND NOT image_quota_unknown AND quota=0) AS confirmed_zero,
+    ROW_NUMBER() OVER (PARTITION BY image_identity ORDER BY
 	CASE WHEN status='active' THEN 0 ELSE 1 END, image_quota_unknown, quota, id) AS quota_rank,
 	` + imageSharedQuotaSQL + ` OVER (PARTITION BY image_identity) AS shared_quota`
 
 const imageQuotaSummarySource = `(SELECT status,type,group_id,` + imageQuotaSummaryColumns + ` FROM app_account_records) AS accounts`
 
-const accountQuotaStatsSQL = `COUNT(CASE WHEN quota_rank=1 AND status='active' AND type NOT IN ('pro','prolite') AND shared_quota IS NULL THEN 1 END),
- COALESCE(SUM(CASE WHEN quota_rank=1 AND status='active' AND type NOT IN ('pro','prolite') AND shared_quota>0 THEN shared_quota ELSE 0 END),0),
- COUNT(CASE WHEN quota_rank=1 AND status='active' AND type IN ('pro','prolite') THEN 1 END)`
+const accountQuotaStatsSQL = `COUNT(CASE WHEN quota_rank=1 AND status='active' AND LOWER(type) NOT IN ('pro','prolite') AND shared_quota IS NULL THEN 1 END),
+ COALESCE(SUM(CASE WHEN quota_rank=1 AND status='active' AND LOWER(type) NOT IN ('pro','prolite') AND shared_quota>0 THEN shared_quota ELSE 0 END),0),
+ COUNT(CASE WHEN quota_rank=1 AND status='active' AND LOWER(type) IN ('pro','prolite') AND NOT confirmed_zero THEN 1 END)`
 
 func accountPageStats(ctx context.Context, tx *sql.Tx, result map[string]any) error {
 	rows, err := tx.QueryContext(ctx, `SELECT status,type,group_id,COUNT(*),
@@ -281,9 +286,9 @@ func accountPageStats(ctx context.Context, tx *sql.Tx, result map[string]any) er
 			stats[string(status)] += n
 		}
 		groups[group] += n
-		if !seen[typ] {
+		if !seen[strings.ToLower(typ)] {
 			types = append(types, typ)
-			seen[typ] = true
+			seen[strings.ToLower(typ)] = true
 		}
 		stats["unlimited"] += unlimited
 		stats["quota"] += quota

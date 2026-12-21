@@ -41,7 +41,11 @@ func TestImagePreparationPipeline(t *testing.T) {
 					webReferenceFlights.Store(key, flight)
 					defer webReferenceFlights.Delete(key)
 					time.AfterFunc(1800*time.Millisecond, func() { close(flight.done) })
-					prepareMS, overlapMS = 3800, 5300
+					// Local conversion overlaps the first upload. The second
+					// allocation waits for the first confirmation at 3000ms.
+					prepareMS, overlapMS = 5000, 4100
+				case "upload failed":
+					refs = append(refs, []byte("never upload this second reference"))
 				}
 				var boot, probes, files, checks, puts, canceled, prepares, turns atomic.Int32
 				original := imagePUTClient
@@ -50,7 +54,7 @@ func TestImagePreparationPipeline(t *testing.T) {
 					defer r.Body.Close()
 					want := max(homeMS+500, 1500)
 					if puts.Add(1) == 2 {
-						want = 2300
+						want = 3500
 					}
 					if elapsed() != want {
 						t.Errorf("PUT started at %dms, want %dms", elapsed(), want)
@@ -63,7 +67,7 @@ func TestImagePreparationPipeline(t *testing.T) {
 					canceled.Add(1)
 					return nil, ctx.Err()
 				}
-				client := &UpstreamClient{token: "fixture", client: upstreamDoerFunc(func(r *fhttp.Request) (*fhttp.Response, error) {
+				client := &UpstreamClient{token: "fixture", deviceID: "fixture-device", sessionID: "fixture-session", client: upstreamDoerFunc(func(r *fhttp.Request) (*fhttp.Response, error) {
 					switch r.URL.Path {
 					case accountMePath:
 						probes.Add(1)
@@ -95,8 +99,10 @@ func TestImagePreparationPipeline(t *testing.T) {
 						if scenario == "homepage retry" && attempt == 2 {
 							wantStart = 300
 						}
-						if elapsed() != wantStart || r.Header.Get("Authorization") != "" || r.Header.Get("ChatGPT-Account-Id") != "" {
-							t.Errorf("public homepage request at %dms, want %dms without account headers", elapsed(), wantStart)
+						if elapsed() != wantStart || r.Method != "GET" || r.URL.String() != chatGPTBaseURL+"/" ||
+							r.Header.Get("Authorization") != "Bearer fixture" || r.Header.Get("OAI-Device-Id") != "fixture-device" ||
+							r.Header.Get("OAI-Session-Id") != "fixture-session" || r.Header.Get("Sec-Fetch-Mode") != "navigate" {
+							t.Errorf("expected current image session on homepage GET at %dms, got request at %dms", wantStart, elapsed())
 						}
 						if scenario == "homepage retry" && attempt == 1 {
 							return upstreamTestResponse(503, "<html>private-detail</html>"), nil
@@ -130,7 +136,7 @@ func TestImagePreparationPipeline(t *testing.T) {
 					case "/backend-api/files":
 						want := max(900, homeMS)
 						if files.Add(1) == 2 {
-							want = 1800
+							want = 3000
 						}
 						if elapsed() != want {
 							t.Errorf("file allocation at %dms, want %dms", elapsed(), want)

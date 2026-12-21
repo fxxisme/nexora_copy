@@ -62,9 +62,11 @@ func TestDefaultUpstreamIdentityUsesChrome146(t *testing.T) {
 	}
 }
 
-func TestBootstrapUsesDocumentHeadersOnly(t *testing.T) {
+func TestTextBootstrapUsesDocumentHeadersOnly(t *testing.T) {
 	client := &UpstreamClient{
 		token:           "access-token",
+		deviceID:        "fixture-device",
+		sessionID:       "fixture-session",
 		userAgent:       "test-agent",
 		secCHUA:         `"Microsoft Edge";v="143", "Chromium";v="143", "Not A(Brand";v="24"`,
 		secCHUAMobile:   "?0",
@@ -76,6 +78,8 @@ func TestBootstrapUsesDocumentHeadersOnly(t *testing.T) {
 			for _, name := range []string{
 				"Origin",
 				"Referer",
+				"ChatGPT-Account-Id",
+				"OAI-Did",
 				"OAI-Device-Id",
 				"OAI-Session-Id",
 				"OAI-Language",
@@ -270,8 +274,8 @@ func TestImageConversationPrepareAndSendStates(t *testing.T) {
 				if body["client_prepare_state"] != "success" || body["client_prepare_dispatch"] != nil {
 					t.Errorf("prepare state = %v, dispatch = %v", body["client_prepare_state"], body["client_prepare_dispatch"])
 				}
-				if _, ok := body["partial_query"]; !ok {
-					t.Error("prepare missing partial_query")
+				if _, ok := body["partial_query"]; ok || body["messages"] != nil {
+					t.Error("prepare should not include the user message")
 				}
 				return upstreamTestResponse(200, `{"conduit_token":"conduit-token"}`), nil
 			case "/backend-api/f/conversation":
@@ -314,7 +318,7 @@ func TestImageConversationPrepareAndSendStates(t *testing.T) {
 		}),
 	}
 	cr := chatRequirements{Token: "requirements-token"}
-	conduit, err := client.prepareImage(context.Background(), "test prompt", "gpt-image-2", cr)
+	conduit, err := client.prepareImage(context.Background(), "gpt-image-2", cr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -392,8 +396,8 @@ func TestImagePollIgnoresPreviousTurnQuota(t *testing.T) {
 			"assistant-old":     map[string]any{"message": map[string]any{"author": map[string]any{"role": "assistant"}, "content": map[string]any{"parts": []any{"你已达到 Free 套餐的图像生成请求上限。"}}}},
 		},
 	}
-	if got := imagePollQuotaMessage(conv); got != "" {
-		t.Fatalf("previous turn quota = %q, want none", got)
+	if got := imagePollAssistantText(conv); got != "正在生成图片" || classifyImageReply(got).limit() {
+		t.Fatalf("unexpected current reply: %q", got)
 	}
 }
 
@@ -628,12 +632,40 @@ func TestImageDownloadCredentialScopeAndEmptyResponse(t *testing.T) {
 }
 
 func TestAuthenticatedHeadersIncludeChatGPTAccountID(t *testing.T) {
-	claim, _ := json.Marshal(map[string]any{"https://api.openai.com/auth": map[string]any{"chatgpt_account_id": "account-123"}})
-	token := "header." + base64.RawURLEncoding.EncodeToString(claim) + ".signature"
-	client := &UpstreamClient{token: token}
-	h := client.headers("/backend-api/f/conversation", nil)
-	if got := h.Get("ChatGPT-Account-Id"); got != "account-123" {
-		t.Fatalf("ChatGPT-Account-Id = %q, want account-123", got)
+	t.Setenv("CHATGPT2API_UPSTREAM_TRANSPORT", "tls-client")
+	token := codexWorkspaceTestToken("token-workspace", "free")
+	id := " account-123 "
+	client, err := NewUpstreamClientForAccount(Account{ID: 42, AccessToken: token, AccountID: &id}, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := client.bootstrapHeaders(true)
+	api := client.headers("/backend-api/f/conversation", nil)
+	for name, want := range map[string]string{
+		"Authorization": "Bearer " + token, "ChatGPT-Account-Id": "account-123",
+		"OAI-Device-Id": client.deviceID, "OAI-Did": client.deviceID, "OAI-Session-Id": client.sessionID,
+	} {
+		if home.Get(name) != want || api.Get(name) != want {
+			t.Errorf("missing or inconsistent session header %s", name)
+		}
+		if strings.Contains(traceHeaderPreview(home), want) {
+			t.Errorf("trace exposed %s", name)
+		}
+	}
+	if home.Get("X-OpenAI-Target-Route") != "" || home.Get("Sec-Fetch-Mode") != "navigate" || api.Get("Sec-Fetch-Mode") != "cors" {
+		t.Fatal("document and API request headers must stay distinct")
+	}
+	if client.codexHeaders("/backend-api/codex/responses", "test")["ChatGPT-Account-Id"] != "account-123" {
+		t.Fatal("Codex did not use the selected workspace")
+	}
+	client.accountID = ""
+	if client.headers(accountMePath, nil).Get("ChatGPT-Account-Id") != "" || client.bootstrapHeaders(true).Get("ChatGPT-Account-Id") != "" ||
+		client.codexHeaders("/backend-api/codex/responses", "test")["ChatGPT-Account-Id"] != "" {
+		t.Fatal("missing account ID was replaced with a token claim")
+	}
+	client.token = ""
+	if anon := client.bootstrapHeaders(true); anon.Get("Authorization") != "" || anon.Get("OAI-Session-Id") != "" || anon.Get("OAI-Device-Id") != "" {
+		t.Fatal("anonymous homepage inherited account headers")
 	}
 }
 

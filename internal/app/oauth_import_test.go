@@ -125,8 +125,13 @@ func TestOAuthRefreshClassifiesTerminalAndTransientFailures(t *testing.T) {
 			if !errors.As(err, &refreshErr) || terminalOAuthRefreshError(err) != tc.terminal {
 				t.Fatalf("oauth failure = %v, terminal want %t", err, tc.terminal)
 			}
-			if account := store.LoadAccounts()[0]; account.Status != "active" || account.AccessToken != "access-token" {
-				t.Fatalf("oauth failure changed account: %+v", account)
+			issue := rtIssueRetry
+			if tc.terminal {
+				issue = rtIssueInvalid
+			}
+			if account := store.LoadAccounts()[0]; account.Status != "active" || account.AccessToken != "access-token" ||
+				account.RefreshTokenIssue != issue || ptrString(account.RefreshToken) != refresh {
+				t.Fatalf("unexpected account status or RT issue after renewal: %s, %q", account.Status, account.RefreshTokenIssue)
 			}
 		})
 	}

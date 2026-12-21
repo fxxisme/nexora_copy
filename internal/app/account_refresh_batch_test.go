@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,18 +19,19 @@ func TestAccountRefreshBatchBoundsConcurrency(t *testing.T) {
 		accounts[i].AccessToken = fmt.Sprintf("token-%d", i)
 	}
 	var active, maximum atomic.Int32
-	results := runAccountRefreshBatch(context.Background(), accounts, func(_ context.Context, _ Account) error {
+	results := runAccountRefreshBatch(context.Background(), accounts, func(_ context.Context, _ Account) (quotaOutcome, error) {
 		current := active.Add(1)
 		for previous := maximum.Load(); current > previous && !maximum.CompareAndSwap(previous, current); previous = maximum.Load() {
 		}
 		time.Sleep(15 * time.Millisecond)
 		active.Add(-1)
-		return nil
-	})
+		return quotaConfirmed, nil
+	}, nil)
 	if maximum.Load() < 2 || maximum.Load() > 8 {
 		t.Fatalf("maximum concurrent refreshes = %d, want 2..8", maximum.Load())
 	}
-	for i, err := range results {
+	for i, result := range results {
+		err := result.err
 		if err != nil {
 			t.Fatalf("account %d refresh: %v", i, err)
 		}
@@ -41,11 +41,11 @@ func TestAccountRefreshBatchBoundsConcurrency(t *testing.T) {
 func TestAccountRefreshBatchHonorsCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	results := runAccountRefreshBatch(ctx, []Account{{AccessToken: "one"}}, func(context.Context, Account) error {
+	results := runAccountRefreshBatch(ctx, []Account{{AccessToken: "one"}}, func(context.Context, Account) (quotaOutcome, error) {
 		t.Fatal("canceled batch sent an upstream request")
-		return nil
-	})
-	if len(results) != 1 || !errors.Is(results[0], context.Canceled) {
+		return quotaConfirmed, nil
+	}, nil)
+	if len(results) != 1 || !errors.Is(results[0].err, context.Canceled) {
 		t.Fatalf("canceled batch results = %v", results)
 	}
 }
@@ -53,21 +53,22 @@ func TestAccountRefreshBatchHonorsCancellation(t *testing.T) {
 func TestAccountRefreshBatchPreservesExistingTimeoutBudgets(t *testing.T) {
 	email := "alias@icloud.com"
 	accounts := []Account{{AccessToken: "icloud", Email: &email}, {AccessToken: "token-only"}}
-	results := runAccountRefreshBatch(context.Background(), accounts, func(ctx context.Context, account Account) error {
+	results := runAccountRefreshBatch(context.Background(), accounts, func(ctx context.Context, account Account) (quotaOutcome, error) {
 		deadline, ok := ctx.Deadline()
 		if !ok {
-			return errors.New("refresh context has no deadline")
+			return quotaNotChecked, errors.New("refresh context has no deadline")
 		}
 		remaining := time.Until(deadline)
 		if account.AccessToken == "icloud" && remaining < 2*time.Minute {
-			return fmt.Errorf("iCloud account refresh only has %s", remaining)
+			return quotaNotChecked, fmt.Errorf("iCloud account refresh only has %s", remaining)
 		}
 		if account.AccessToken == "token-only" && remaining > time.Minute {
-			return fmt.Errorf("token-only refresh has %s", remaining)
+			return quotaNotChecked, fmt.Errorf("token-only refresh has %s", remaining)
 		}
-		return nil
-	})
-	for i, err := range results {
+		return quotaConfirmed, nil
+	}, nil)
+	for i, result := range results {
+		err := result.err
 		if err != nil {
 			t.Fatalf("account %d: %v", i, err)
 		}
@@ -253,7 +254,7 @@ func TestGetUserInfoRejectsMalformedRemaining(t *testing.T) {
 		status  AccountStatus
 		unknown bool
 	}{
-		{"", "active", true}, {`,"remaining":null`, "active", true}, {`,"remaining":"0"`, "active", true}, {`,"remaining":-1`, "active", true}, {`,"remaining":0.5`, "active", true}, {`,"remaining":0`, "limited", false}, {`,"remaining":4`, "active", false},
+		{"", "active", true}, {`,"remaining":null`, "active", true}, {`,"remaining":"0"`, "active", true}, {`,"remaining":-1`, "active", true}, {`,"remaining":0.5`, "active", true}, {`,"remaining":0`, "active", false}, {`,"remaining":4`, "active", false},
 	} {
 		client := &UpstreamClient{token: "fixture", client: upstreamDoerFunc(func(req *http.Request) (*http.Response, error) {
 			if req.URL.Path == "/backend-api/conversation/init" {
@@ -315,9 +316,8 @@ func TestGetUserInfoTreatsTrialProbeFailureAsUnknown(t *testing.T) {
 	}
 }
 
-func TestGetUserInfoUsesTokenAccountForTrial(t *testing.T) {
-	payload := base64.RawURLEncoding.EncodeToString([]byte(`{"https://api.openai.com/auth":{"chatgpt_account_id":"account-123"}}`))
-	client := &UpstreamClient{token: "header." + payload + ".signature", client: upstreamDoerFunc(func(req *http.Request) (*http.Response, error) {
+func TestGetUserInfoUsesStoredAccountForTrial(t *testing.T) {
+	client := &UpstreamClient{accountID: "account-123", token: codexWorkspaceTestToken("other", "free"), client: upstreamDoerFunc(func(req *http.Request) (*http.Response, error) {
 		switch req.URL.Path {
 		case "/backend-api/me":
 			return upstreamTestResponse(200, `{"email":"user@example.com"}`), nil
@@ -335,7 +335,7 @@ func TestGetUserInfoUsesTokenAccountForTrial(t *testing.T) {
 	})}
 	info, err := client.GetUserInfo(context.Background())
 	if err != nil || info.TrialState != "eligible" || info.TrialPromoLabel != "一个月免费" {
-		t.Fatalf("token account trial: state=%q label=%q err=%v", info.TrialState, info.TrialPromoLabel, err)
+		t.Fatalf("stored account trial: state=%q label=%q err=%v", info.TrialState, info.TrialPromoLabel, err)
 	}
 }
 

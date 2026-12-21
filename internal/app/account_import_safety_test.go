@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -62,7 +63,7 @@ func TestSelectedRefreshRechecksHeldAbnormalImport(t *testing.T) {
 		concurrentEdit      bool
 	}{
 		{"active", email, "active", 8, false},
-		{"limited", email, "limited", 0, false},
+		{"zero balance", email, "active", 0, false},
 		{"identity mismatch", "different@example.com", "abnormal", 8, false},
 		{"concurrent edit", email, "abnormal", 8, true},
 	} {
@@ -129,7 +130,7 @@ func importSafetyResult(t *testing.T, s *Server, w *httptest.ResponseRecorder) a
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &p) != nil || p.ID == "" {
 		t.Fatalf("invalid import response: HTTP %d", w.Code)
 	}
-	if !p.Done || p.Import == nil || p.Processed != p.Total {
+	if !p.Done || p.Import == nil || p.Processed != p.Total || p.Processed != p.Refreshed+p.QuotaUnknown+p.Failed {
 		t.Fatal("missing terminal progress")
 	}
 	assertImportCleared(t, s, p.ID)
@@ -175,41 +176,171 @@ func holdImport(t *testing.T, s *Server, body string) func() *httptest.ResponseR
 	return finish
 }
 
-func TestImportIsolationUntilIdentityVerified(t *testing.T) {
-	const body = `{"accounts":[{"email":"claimed@example.com","access_token":"fixture","quota":3}]}`
-	s := importSafetyServer(t, "sqlite", "different@example.com")
+func TestImportCommitsActiveBeforeQuotaAndPlanRefresh(t *testing.T) {
+	const email = "claimed@example.com"
+	const claims = `{"sub":"subject","https://api.openai.com/profile":{"email":" Claimed@Example.com "},"https://api.openai.com/auth":{"chatgpt_account_id":"workspace","chatgpt_user_id":"user-1","chatgpt_plan_type":"plus"}}`
+	token := "fixture." + base64.RawURLEncoding.EncodeToString([]byte(claims)) + ".test"
+	body := fmt.Sprintf(`{"accounts":[{"email":%q,"access_token":"older"},{"access_token":%q},{"email":"other@example.com","access_token":%q}]}`, email, token, token)
+	s := importSafetyServer(t, "sqlite", email)
+	requests := 0
+	s.accountLoginClientFactory = func(_ context.Context, a Account) (*UpstreamClient, error) {
+		return &UpstreamClient{token: a.AccessToken, client: upstreamDoerFunc(func(r *http.Request) (*http.Response, error) {
+			requests++
+			if r.URL.Path == accountCheckPath {
+				return upstreamTestResponse(200, `{"accounts":{"default":{"account":{"plan_type":"free"}},"workspace":{"account":{"plan_type":"team"}}}}`), nil
+			}
+			if r.URL.Path != "/backend-api/conversation/init" {
+				t.Errorf("unexpected import request: %s", r.URL.Path)
+			}
+			return upstreamTestResponse(200, `{"limits_progress":[{"feature_name":"image_gen","remaining":8}]}`), nil
+		})}, nil
+	}
 	resume := holdImport(t, s, body)
-	check := func() Account {
-		t.Helper()
-		a, ok, err := s.store.AccountByEmail("claimed@example.com")
-		if err != nil || !ok || a.Status != "abnormal" || a.ImportPendingStatus == "" {
-			t.Fatal("unverified account not isolated", err)
-		}
-		if _, err := s.pickTextAccountExcluding(nil, ""); err == nil {
-			t.Error("selected unverified text account")
-		}
-		if _, err := s.store.acquireImageAccount(t.Context(), false, "", nil, 1, time.Minute); err == nil {
-			t.Error("selected unverified image account")
-		}
-		return a
+	before, ok, err := s.store.AccountByEmail(email)
+	if err != nil || !ok || before.Status != AccountActive || before.ImportPendingStatus != "" || !before.ImageQuotaUnknown || before.LastRefreshAt != "" {
+		t.Fatalf("account not active before refresh: status=%s unknown=%v err=%v", before.Status, before.ImageQuotaUnknown, err)
 	}
-	before := check()
+	if before.AccessToken != token || before.Type != "Plus" || ptrString(before.UserID) != "user-1" || ptrString(before.AccountID) != "workspace" {
+		t.Fatal("missing token claims on committed account")
+	}
 	p := importSafetyResult(t, s, resume())
-	if p.Failed != 1 || check().LastRefreshError != errImportIdentity.Error() {
-		t.Fatal("identity mismatch not recorded")
+	a, ok, err := s.store.AccountByID(before.ID)
+	if err != nil || !ok || requests != 2 || a.Type != "Team" || p.Import.Added != 1 || p.Import.Duplicates != 1 || p.Import.Invalid != 1 || p.Refreshed != 1 || a.Status != AccountActive || a.ImageQuotaUnknown || a.Quota != 8 {
+		t.Fatalf("unexpected quota refresh: requests=%d quota=%d progress=%+v err=%v", requests, a.Quota, p.Import, err)
 	}
-	if err := s.store.UpdateAccountByID(before.ID, func(rows []Account) []Account {
-		rows[0].Status = "active"
+}
+
+func TestImportSameEmailCommitsBeforeRefreshAndPreservesRestrictions(t *testing.T) {
+	email := "existing@example.com"
+	for _, status := range []AccountStatus{AccountActive, AccountDisabled, AccountBanned, AccountLimited} {
+		t.Run(string(status), func(t *testing.T) {
+			s := importSafetyServer(t, "sqlite", email)
+			if err := s.store.SaveAccounts([]Account{{
+				Email: &email, AccessToken: "old", Status: status, Quota: 3, Success: 7, Type: "Team",
+			}}); err != nil {
+				t.Fatal(err)
+			}
+			before, _, _ := s.store.AccountByEmail(email)
+			resume := holdImport(t, s, `{"accounts":[{"email":"EXISTING@example.com","access_token":"new","status":"active"}]}`)
+			a, ok, err := s.store.AccountByEmail(email)
+			if err != nil || !ok || a.ID != before.ID || a.AccessToken != "new" || a.Status != status || a.Quota != 3 || a.Success != 7 || a.Type != "Team" {
+				t.Fatalf("unexpected committed account: id=%d status=%s quota=%d err=%v", a.ID, a.Status, a.Quota, err)
+			}
+			p := importSafetyResult(t, s, resume())
+			a, ok, err = s.store.AccountByID(before.ID)
+			want := status
+			if status == AccountLimited {
+				want = AccountActive
+			}
+			if err != nil || !ok || a.Status != want || p.Import.Merged != 1 || p.Import.Added != 0 || p.Refreshed != 1 || a.Quota != 8 || a.Success != 7 {
+				t.Fatalf("unexpected refreshed account: status=%s quota=%d progress=%+v err=%v", a.Status, a.Quota, p.Import, err)
+			}
+		})
+	}
+}
+
+func TestImportRefreshTokenByEmail(t *testing.T) {
+	for _, backend := range []string{"sqlite", "postgres"} {
+		t.Run(backend, func(t *testing.T) {
+			email := "owner@example.com"
+			s := importSafetyServer(t, backend, email)
+			for _, tc := range []struct {
+				name, rows, want  string
+				provided, written int
+			}{
+				{"same AT", `{"email":"OWNER@example.com","access_token":"fixture-at","refresh_token":"fixture-one"}`, "fixture-one", 1, 1},
+				{"no RT", `{"email":"owner@example.com","access_token":"different-at"}`, "fixture-original", 0, 0},
+				{"same RT", `{"email":"owner@example.com","access_token":"different-at","refresh_token":"fixture-original"}`, "fixture-original", 1, 0},
+				{"non-string", `{"email":"owner@example.com","access_token":"fixture-at","refresh_token":false}`, "fixture-original", 0, 0},
+				{"camel case", `{"email":"owner@example.com","accessToken":"different-at","refreshToken":" fixture-two "}`, "fixture-two", 1, 1},
+				{"duplicate blank", `{"email":"owner@example.com","access_token":"different-at","tokens":{"refresh_token":"fixture-three"}},{"email":"OWNER@example.com","access_token":"different-at","refresh_token":" "}`, "fixture-three", 1, 1},
+				{"last nonempty", `{"email":"owner@example.com","access_token":"fixture-at","refresh_token":"fixture-one"},{"email":"owner@example.com","credentials":{"accessToken":"fixture-at","refreshToken":"fixture-two"}}`, "fixture-two", 1, 1},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					initial := "fixture-original"
+					if err := s.store.SaveAccounts([]Account{{Email: &email, AccessToken: "fixture-at", RefreshToken: &initial}}); err != nil {
+						t.Fatal(err)
+					}
+					before, ok, err := s.store.AccountByEmail(email)
+					if err != nil || !ok {
+						t.Fatal("missing original row", err)
+					}
+					if err := s.store.recordRefreshTokenIssue(before, rtIssueInvalid, ""); err != nil {
+						t.Fatal(err)
+					}
+					body := `{"account_records":[` + tc.rows + `]}`
+					preview := importSafetyRequest(s, "preview=1", body)
+					var result struct {
+						Summary accountImportProgress `json:"summary"`
+					}
+					if preview.Code != 200 || json.Unmarshal(preview.Body.Bytes(), &result) != nil || result.Summary.RTProvided != tc.provided || strings.Contains(preview.Body.String(), "fixture-") {
+						t.Fatal("preview count incorrect or credentials exposed")
+					}
+					p := importSafetyResult(t, s, importSafetyRequest(s, "compact=1", body))
+					a, ok, err := s.store.AccountByEmail(email)
+					if err != nil || !ok || a.ID != before.ID || p.Import.Merged != 1 || p.Refreshed != 1 {
+						t.Fatal("expected one merge and a successful quota check", err)
+					}
+					if p.Import.RTWritten != tc.written || p.Import.RTProvided != tc.provided {
+						t.Errorf("unexpected import counts: %+v", p.Import)
+					}
+					if ptrString(a.RefreshToken) != tc.want || (a.RefreshTokenIssue == "") != (tc.written == 1) {
+						t.Errorf("incorrect RT or issue after merge: matches=%t issue=%q", ptrString(a.RefreshToken) == tc.want, a.RefreshTokenIssue)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestImportLateQuotaCannotOverwriteEditedAccount(t *testing.T) {
+	email := "changed@example.com"
+	s := importSafetyServer(t, "sqlite", email)
+	if err := s.store.SaveAccounts([]Account{{Email: &email, AccessToken: "old", Quota: 3}}); err != nil {
+		t.Fatal(err)
+	}
+	resume := holdImport(t, s, `{"accounts":[{"email":"changed@example.com","access_token":"new"}]}`)
+	a, _, _ := s.store.AccountByEmail(email)
+	if err := s.store.UpdateAccountByID(a.ID, func(rows []Account) []Account {
+		rows[0].Type = "Team"
 		return rows
 	}); err != nil {
 		t.Fatal(err)
 	}
-	check()
-	mockImportIdentity(s, "claimed@example.com")
-	p = importSafetyResult(t, s, importSafetyRequest(s, "compact=1", body))
-	a, ok, err := s.store.AccountByID(before.ID)
-	if err != nil || !ok || p.Refreshed != 1 || a.Status != "active" || a.ImportPendingStatus != "" || a.Quota != 8 {
-		t.Fatal("verified retry did not release original row", err)
+	p := importSafetyResult(t, s, resume())
+	a, ok, err := s.store.AccountByEmail(email)
+	if err != nil || !ok || a.AccessToken != "new" || a.Quota != 3 || a.Type != "Team" || a.LastRefreshAt != "" || p.Failed != 1 || p.Import.Merged != 1 {
+		t.Fatalf("late quota overwrote a newer version: quota=%d failed=%d merged=%d err=%v", a.Quota, p.Failed, p.Import.Merged, err)
+	}
+}
+
+func TestImportQuotaOutcomes(t *testing.T) {
+	const email = "quota@example.com"
+	for _, tc := range []struct {
+		name    string
+		code    int
+		body    string
+		status  AccountStatus
+		unknown bool
+	}{
+		{"zero", 200, `{"limits_progress":[{"feature_name":"image_gen","remaining":0}]}`, AccountActive, false},
+		{"missing", 200, `{"limits_progress":[]}`, AccountActive, true},
+		{"transient", 503, `{}`, AccountActive, true},
+		{"banned", 403, `{"error":{"code":"account_deactivated"}}`, AccountBanned, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := importSafetyServer(t, "sqlite", email)
+			s.accountLoginClientFactory = func(_ context.Context, a Account) (*UpstreamClient, error) {
+				return &UpstreamClient{token: a.AccessToken, client: upstreamDoerFunc(func(r *http.Request) (*http.Response, error) {
+					return upstreamTestResponse(tc.code, tc.body), nil
+				})}, nil
+			}
+			p := importSafetyResult(t, s, importSafetyRequest(s, "compact=1", `{"accounts":[{"email":"quota@example.com","access_token":"fixture"}]}`))
+			a, ok, err := s.store.AccountByEmail(email)
+			if (p.QuotaUnknown == 1) != (tc.code == 200 && tc.unknown) || err != nil || !ok || a.Status != tc.status || a.ImageQuotaUnknown != tc.unknown || a.ImportPendingStatus != "" || (p.Failed == 1) != (tc.code != 200) {
+				t.Fatalf("status=%s unknown=%v failed=%d err=%v", a.Status, a.ImageQuotaUnknown, p.Failed, err)
+			}
+		})
 	}
 }
 
@@ -219,12 +350,8 @@ func TestImportRejectedSessionReportsChecksWithoutPrivateData(t *testing.T) {
 	s.accountLoginClientFactory = func(_ context.Context, a Account) (*UpstreamClient, error) {
 		return &UpstreamClient{token: a.AccessToken, client: upstreamDoerFunc(func(r *http.Request) (*http.Response, error) {
 			switch r.URL.Path {
-			case accountMePath:
-				return upstreamTestResponse(401, `{"error":{"code":"token_revoked","message":"private-detail"}}`), nil
 			case "/backend-api/conversation/init":
-				return upstreamTestResponse(200, `{"limits_progress":[{"feature_name":"image_gen","remaining":5}]}`), nil
-			case accountCheckPath:
-				return upstreamTestResponse(401, `{"error":{"code":"private-code","message":"private-detail"}}`), nil
+				return upstreamTestResponse(401, `{"error":{"code":"token_revoked","message":"private-detail"}}`), nil
 			case "/oauth/token":
 				return upstreamTestResponse(400, `{"error":"invalid_grant","error_description":"private-detail"}`), nil
 			default:
@@ -236,15 +363,15 @@ func TestImportRejectedSessionReportsChecksWithoutPrivateData(t *testing.T) {
 	const body = `{"accounts":[{"email":"reimport@example.com","status":"active","access_token":"fixture","refresh_token":"fixture-rt","quota":5}]}`
 	p := importSafetyResult(t, s, importSafetyRequest(s, "compact=1", body))
 	row, ok, err := s.store.AccountByEmail(email)
-	if !ok || err != nil || row.Status != AccountAbnormal || row.StatusReason != reasonAuth || row.ImportPendingStatus != AccountActive {
+	if !ok || err != nil || row.Status != AccountAbnormal || row.StatusReason != reasonAuth || row.ImportPendingStatus != "" {
 		t.Fatalf("status=%s reason=%s hold=%s err=%v", row.Status, row.StatusReason, row.ImportPendingStatus, err)
 	}
-	const want = "授权失效（账号资料 HTTP 401 token_revoked；套餐 HTTP 401；令牌刷新 HTTP 400 invalid_grant）"
+	const want = "授权失效（图片额度 HTTP 401 token_revoked；令牌刷新 HTTP 400 invalid_grant）"
 	if p.Failed != 1 || len(p.Errors) != 1 || p.Errors[0].Error != want || row.LastRefreshError != want {
 		t.Fatalf("progress=%v stored=%q", p.Errors, row.LastRefreshError)
 	}
 	mockImportIdentity(s, email)
-	if err := s.refreshAccountByEmail(t.Context(), row); err != nil {
+	if _, err := s.refreshAccountByEmail(t.Context(), row); err != nil {
 		t.Fatal(err)
 	}
 	row, ok, err = s.store.AccountByEmail(email)
@@ -270,7 +397,7 @@ func TestQueuedRefreshRejectsRecreatedEmail(t *testing.T) {
 		if err := s.store.SaveAccounts([]Account{{Email: &email, AccessToken: "new", Quota: 1}}); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.refreshAccountByEmail(t.Context(), rows[0]); err == nil {
+		if _, err := s.refreshAccountByEmail(t.Context(), rows[0]); err == nil {
 			t.Fatal("refresh silently followed a recreated email")
 		}
 		a, ok, err := s.store.AccountByEmail(email)
@@ -339,7 +466,7 @@ func TestImportInterruptedBeforeHeartbeatRejectsWrites(t *testing.T) {
 			}
 			assertImportCleared(t, s, id)
 			a, ok, err := s.store.AccountByEmail(email)
-			if err != nil || !ok || a.Quota != 1 || a.AccessToken != "original" {
+			if err != nil || !ok || a.Quota != 1 || a.AccessToken != "candidate" || a.LastRefreshAt != "" {
 				t.Fatal("late successful response changed retained row", err)
 			}
 			if err := s.recordRefreshFailureForJob(a, errors.New("token_revoked"), true, id); !errors.Is(err, errImportClosed) {

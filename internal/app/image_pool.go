@@ -552,9 +552,9 @@ func shouldRetryImageAccount(err error) bool {
 	}
 	var phase *imagePhaseError
 	beforeSubmit := errors.As(err, &phase) && phase.phase == imageBeforeSubmit
-	if errors.Is(err, errImageToolNotInvoked) {
+	if errors.Is(err, errImageToolNotInvoked) || imageReplyOf(err) == replyTechnical {
 		var stopped *imagePoolError
-		return phase != nil && phase.phase == imageNotInvoked && !errors.As(err, &stopped)
+		return phase != nil && !beforeSubmit && !errors.As(err, &stopped)
 	}
 	var timeout *imageTimeoutError
 	if errors.As(err, &timeout) {

@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"maps"
 	"net/http"
 	"strings"
 	"time"
@@ -16,6 +17,78 @@ type imagePollTerminal struct {
 	toolFailed          bool
 }
 
+// Some snapshots contain an ordered message list instead of a node tree.
+// Only rebuild the latest turn, and only when every link is unambiguous.
+// Partial lists can still yield a result but must never prove an empty turn.
+func imagePollView(conv map[string]any) (map[string]any, string) {
+	if mapping, _ := conv["mapping"].(map[string]any); len(mapping) != 0 {
+		return conv, "poll_mapping"
+	}
+	list, ok := conv["messages"].([]any)
+	if !ok || len(list) == 0 {
+		return conv, "poll_no_messages"
+	}
+	const shape = "poll_messages"
+	mapping := make(map[string]any)
+	var leaf, childParent string
+	var child map[string]any
+	for i := len(list) - 1; i >= 0; i-- {
+		msg, _ := list[i].(map[string]any)
+		id, _ := msg["id"].(string)
+		author, _ := msg["author"].(map[string]any)
+		if id == "" || mapping[id] != nil || strAny(author["role"], "") == "" || (childParent != "" && id != childParent) {
+			return conv, shape
+		}
+		if leaf == "" {
+			leaf = id
+			if current := strAny(conv["current_node"], ""); current != "" && current != leaf {
+				return conv, shape
+			}
+		} else {
+			child["parent"] = id
+		}
+		child = map[string]any{"message": msg}
+		mapping[id] = child
+		if isUserMessage(msg) {
+			view := maps.Clone(conv)
+			view["mapping"], view["current_node"] = mapping, leaf
+			return view, shape
+		}
+		meta, _ := msg["metadata"].(map[string]any)
+		childParent = firstNonEmpty(strAny(msg["parent_id"], ""), strAny(meta["parent_id"], ""))
+	}
+	return conv, shape
+}
+
+// Don't accept a previous turn's images while the submitted turn is still
+// being appended. A missing anchor is handled separately from a known mismatch.
+func imagePollWrongTurn(conv map[string]any, requestID string) bool {
+	if requestID == "" {
+		return false
+	}
+	mapping, _ := conv["mapping"].(map[string]any)
+	id, _ := conv["current_node"].(string)
+	if len(mapping) == 0 {
+		list, _ := conv["messages"].([]any)
+		for i := len(list) - 1; i >= 0; i-- {
+			msg, _ := list[i].(map[string]any)
+			if isUserMessage(msg) {
+				user, _ := msg["id"].(string)
+				return user != "" && user != requestID
+			}
+		}
+	}
+	for steps := 0; id != "" && steps < len(mapping); steps++ {
+		entry, _ := mapping[id].(map[string]any)
+		msg, _ := entry["message"].(map[string]any)
+		if isUserMessage(msg) {
+			return strAny(msg["id"], id) != requestID
+		}
+		id, _ = entry["parent"].(string)
+	}
+	return false
+}
+
 func (t *imagePollTerminal) check(ctx context.Context, c *UpstreamClient, cid, requestID string, conv map[string]any) error {
 	metrics := imageTimingFrom(ctx)
 	candidate, reason := completedImageTurn(conv, requestID)
@@ -23,27 +96,37 @@ func (t *imagePollTerminal) check(ctx context.Context, c *UpstreamClient, cid, r
 		reason = c.imageTaskBlocker(ctx, cid)
 	}
 	if reason != "" {
-		metrics.add(reason, 1)
+		metrics.pollState(reason)
 		*t = imagePollTerminal{}
 		return nil
 	}
 	// A completed tool explicitly reported failure. Unlike a text-only
 	// snapshot, this is a positive terminal signal once tasks are ruled out.
 	if candidate.toolFailed {
-		metrics.add("poll_tool_failed", 1)
-		return &imageTextReplyError{message: candidate.text, toolFailed: true}
+		metrics.pollState("poll_tool_failed")
+		return &imageTextReplyError{message: candidate.text, kind: replyToolFailed}
 	}
 	if candidate.node != t.node || candidate.version != t.version || candidate.text != t.text {
 		*t = candidate
 		t.since = time.Now()
 	} else if t.text == "" && time.Since(t.since) >= 15*time.Second {
-		metrics.add("poll_final_empty", 1)
+		metrics.pollState("poll_final_empty")
 		return errNoImageGenerated
 	} else if t.text != "" && time.Since(t.since) >= 9500*time.Millisecond {
-		metrics.add("poll_final_text", 1)
-		return imageTextReplyFailure(t.text)
+		reply := imageTextReplyFailure(t.text)
+		switch imageReplyOf(reply) {
+		case replyTechnical:
+			metrics.pollState("poll_technical")
+		case replyRate:
+			metrics.pollState("poll_rate")
+		case replyQuota:
+			metrics.pollState("poll_quota")
+		default:
+			metrics.pollState("poll_final_text")
+		}
+		return reply
 	}
-	metrics.add("poll_confirming", 1)
+	metrics.pollState("poll_confirming")
 	return nil
 }
 
@@ -103,7 +186,13 @@ func imagePollToolFailure(msg map[string]any) string {
 		return ""
 	}
 	text, ok := imagePollText(msg)
-	if !ok || !strings.Contains(strings.ToLower(strings.Join(strings.Fields(text), " ")), "we experienced an error when generating images") {
+	if !ok {
+		return ""
+	}
+	lower := strings.ToLower(normalizedImageReply(text))
+	if !imageToolRecipient(strAny(author["name"], "")) && meta["async_task_type"] != "image_gen" &&
+		!strings.Contains(lower, "error when generating images") && !strings.Contains(lower, "image generation failed") &&
+		!strings.Contains(lower, "图片生成失败") && !strings.Contains(lower, "图像生成失败") {
 		return ""
 	}
 	return text
@@ -181,7 +270,11 @@ func completedImageTurn(conv map[string]any, requestID string) (imagePollTermina
 		if m["status"] != "finished_successfully" {
 			return none, "poll_unfinished"
 		}
-		if strAny(md["async_task_type"], "") != "" || md["async_task_id"] != nil || md["image_gen_async"] == true || md["image_gen_delayed"] == true {
+		// A finished tool can keep its type after reporting an error. A task ID
+		// or pending flag still requires recovery of the original conversation.
+		taskType := strAny(md["async_task_type"], "")
+		finishedTool := candidate.toolFailed && branch[id] && taskType == "image_gen" && imagePollToolFailure(m) != ""
+		if (taskType != "" && !finishedTool) || md["async_task_id"] != nil || strAny(md["async_status"], "") != "" || md["image_gen_async"] == true || md["image_gen_delayed"] == true {
 			return none, "poll_async"
 		}
 		if imagePreview(m) || hasImageAssetPointer(m) {

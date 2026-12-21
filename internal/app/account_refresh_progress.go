@@ -14,18 +14,28 @@ import (
 type accountRefreshFailure struct {
 	Account string `json:"account"`
 	Error   string `json:"error"`
+	Code    string `json:"code,omitempty"`
+}
+
+type accountRefreshReport struct {
+	failure *accountRefreshFailure
+	partial *accountRefreshFailure
+	unknown bool
 }
 
 type accountRefreshProgress struct {
-	Import    *accountImportProgress  `json:"import,omitempty"`
-	ID        string                  `json:"progress_id"`
-	Total     int                     `json:"total"`
-	Processed int                     `json:"processed"`
-	Refreshed int                     `json:"refreshed"`
-	Failed    int                     `json:"failed"`
-	Done      bool                    `json:"done"`
-	Errors    []accountRefreshFailure `json:"errors"`
-	updatedAt time.Time
+	Import       *accountImportProgress  `json:"import,omitempty"`
+	ID           string                  `json:"progress_id"`
+	Total        int                     `json:"total"`
+	Processed    int                     `json:"processed"`
+	Refreshed    int                     `json:"refreshed"`
+	Partial      int                     `json:"partial,omitempty"`
+	PartialItems []accountRefreshFailure `json:"partial_items,omitempty"`
+	QuotaUnknown int                     `json:"quota_unknown"`
+	Failed       int                     `json:"failed"`
+	Done         bool                    `json:"done"`
+	Errors       []accountRefreshFailure `json:"errors"`
+	updatedAt    time.Time
 }
 
 type accountImportProgress struct {
@@ -34,6 +44,8 @@ type accountImportProgress struct {
 	Existing   int    `json:"existing"`
 	Duplicates int    `json:"duplicates"`
 	Merged     int    `json:"merged"`
+	RTProvided int    `json:"rt_provided"`
+	RTWritten  int    `json:"rt_written"`
 	Error      string `json:"error,omitempty"`
 }
 
@@ -125,6 +137,10 @@ func (j *accountRefreshJobs) create(total int) (string, error) {
 }
 
 func (j *accountRefreshJobs) record(id string, failure *accountRefreshFailure) {
+	j.recordReport(id, accountRefreshReport{failure: failure})
+}
+
+func (j *accountRefreshJobs) recordReport(id string, report accountRefreshReport) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	progress := j.items[id]
@@ -132,13 +148,21 @@ func (j *accountRefreshJobs) record(id string, failure *accountRefreshFailure) {
 		return
 	}
 	progress.Processed++
-	if failure == nil {
-		progress.Refreshed++
-	} else {
+	switch {
+	case report.failure != nil:
 		progress.Failed++
 		if len(progress.Errors) < 100 {
-			progress.Errors = append(progress.Errors, *failure)
+			progress.Errors = append(progress.Errors, *report.failure)
 		}
+	case report.partial != nil:
+		progress.Partial++
+		if len(progress.PartialItems) < 100 {
+			progress.PartialItems = append(progress.PartialItems, *report.partial)
+		}
+	case report.unknown:
+		progress.QuotaUnknown++
+	default:
+		progress.Refreshed++
 	}
 	progress.updatedAt = time.Now()
 }
@@ -165,6 +189,7 @@ func (j *accountRefreshJobs) get(id string) (accountRefreshProgress, bool) {
 	}
 	copy := *progress
 	copy.Errors = append([]accountRefreshFailure{}, progress.Errors...)
+	copy.PartialItems = append([]accountRefreshFailure(nil), progress.PartialItems...)
 	return copy, true
 }
 
@@ -257,9 +282,10 @@ func selectAccountsForRefresh(accounts []Account, emails []string) ([]Account, i
 
 func (s *Server) runAccountRefreshJob(ctx context.Context, id string, accounts []Account) {
 	defer s.accountRefreshJobs.finish(id)
-	runAccountRefreshBatchReport(ctx, accounts, s.refreshAccountByEmail, func(index int, err error) {
+	runAccountRefreshBatch(ctx, accounts, s.refreshAccountByEmail, func(index int, check accountCheckResult) {
+		err := check.err
 		if err == nil {
-			s.accountRefreshJobs.record(id, nil)
+			s.accountRefreshJobs.recordReport(id, accountRefreshReport{unknown: check.outcome == quotaUnknown})
 			return
 		}
 		account := accounts[index]

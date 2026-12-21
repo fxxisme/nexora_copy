@@ -51,7 +51,7 @@ func TestLivePasswordDelivery(t *testing.T) {
 		completed := false
 		for _, item := range state.Register.Logs {
 			if strings.Contains(item.Text, email+" ") {
-				completed = strings.Contains(item.Text, "异常账号修复失败:") || strings.Contains(item.Text, "异常账号修复成功")
+				completed = strings.Contains(item.Text, "异常账号修复失败:") || strings.Contains(item.Text, "异常账号修复成功") || strings.Contains(item.Text, "部分修复：")
 			}
 		}
 		if !completed {

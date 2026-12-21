@@ -20,6 +20,42 @@ import (
 
 const testBootstrapHTML = `<html data-build="build-1"><script src="/app.js"></script></html>`
 
+func TestImageBootstrapDiagnostics(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var cache imageBootstrapCache
+		page := fmt.Sprintf(`<!DOCTYPE html><html data-build="%s" data-seq="%s"><script src="/c/path/_/app.js"></script></html>`, defaultClientVersion, defaultClientBuild)
+		headers := http.Header{"Cache-Control": {"max-age=60"}, "Age": {"10"}}
+		client := &UpstreamClient{client: upstreamDoerFunc(func(*http.Request) (*http.Response, error) {
+			return upstreamTestResponseWithHeader(200, page, headers), nil
+		})}
+		load := func() map[string]int64 {
+			ctx := timedImageRequest(httptest.NewRequest("POST", "/", nil)).Context()
+			if err := cache.load(ctx, client); err != nil {
+				t.Fatal(err)
+			}
+			return imageTimingFrom(ctx).values
+		}
+		if m := load(); m["bootstrap_miss_absent"] != 1 || m["bootstrap_cache_stores"] != 1 || m["bootstrap_ttl_ms"] != 50000 || m["bootstrap_version_match"] != 1 {
+			t.Fatalf("first response: %v", m)
+		}
+		time.Sleep(10 * time.Second)
+		if m := load(); m["bootstrap_remaining_ms"] != 40000 || m["bootstrap_requests"] != 0 || m["bootstrap_version_match"] != 0 {
+			t.Fatalf("hit: %v", m)
+		}
+		time.Sleep(40 * time.Second)
+		page = testBootstrapHTML
+		headers = http.Header{"Cache-Control": {"private"}}
+		if m := load(); m["bootstrap_miss_expired"] != 1 || m["bootstrap_version_mismatch"] != 1 || m["bootstrap_skip_private"] != 1 || m["bootstrap_cache_stores"] != 0 {
+			t.Fatalf("expired: %v", m)
+		}
+		page = `<html><script src="/app.js"></script></html>`
+		headers = http.Header{"Vary": {"Authorization"}}
+		if m := load(); m["bootstrap_skip_vary"] != 1 || m["bootstrap_version_unknown"] != 1 || m["bootstrap_cache_stores"] != 0 {
+			t.Fatalf("private response: %v", m)
+		}
+	})
+}
+
 func TestImageBootstrapSharedRefreshAndExpiry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var server Server
@@ -27,8 +63,8 @@ func TestImageBootstrapSharedRefreshAndExpiry(t *testing.T) {
 		var calls atomic.Int32
 		ready := make(chan struct{})
 		do := upstreamDoerFunc(func(req *http.Request) (*http.Response, error) {
-			if req.URL.Path != "/" || req.Header.Get("Authorization") != "" {
-				t.Errorf("unexpected authenticated or non-homepage request")
+			if req.URL.String() != chatGPTBaseURL+"/" || req.Header.Get("Authorization") != "Bearer fixture" {
+				t.Error("expected authenticated first-party homepage request")
 			}
 			n := calls.Add(1)
 			<-ready
@@ -40,7 +76,7 @@ func TestImageBootstrapSharedRefreshAndExpiry(t *testing.T) {
 		var requests [count]context.Context
 		var wg sync.WaitGroup
 		for i := range clients {
-			clients[i] = UpstreamClient{client: do, token: fmt.Sprint(i), sessionID: fmt.Sprint(i)}
+			clients[i] = UpstreamClient{client: do, token: "fixture", sessionID: fmt.Sprint(i)}
 			requests[i] = timedImageRequest(httptest.NewRequest("POST", "/", nil)).Context()
 			wg.Go(func() {
 				if err := cache.load(requests[i], &clients[i]); err != nil {
@@ -54,7 +90,7 @@ func TestImageBootstrapSharedRefreshAndExpiry(t *testing.T) {
 		wg.Wait()
 		var hits, waits, gets int64
 		for i, c := range clients {
-			if c.sessionID != fmt.Sprint(i) || c.token != fmt.Sprint(i) || c.dataBuild != "build-1" ||
+			if c.sessionID != fmt.Sprint(i) || c.token != "fixture" || c.dataBuild != "build-1" ||
 				len(c.scriptSources) != 1 || c.scriptSources[0] != "/app.js" {
 				t.Fatalf("unexpected session or resources for client %d", i)
 			}
@@ -71,7 +107,7 @@ func TestImageBootstrapSharedRefreshAndExpiry(t *testing.T) {
 			t.Fatalf("calls=%d gets=%d hits=%d waits=%d", calls.Load(), gets, hits, waits)
 		}
 		time.Sleep(10*time.Minute - time.Millisecond)
-		client := &UpstreamClient{client: do}
+		client := &UpstreamClient{client: do, token: "fixture"}
 		if err := cache.load(t.Context(), client); err != nil || client.scriptSources[0] != "/app.js" || calls.Load() != 1 {
 			t.Fatalf("cache mutated or expired early: calls=%d err=%v", calls.Load(), err)
 		}
@@ -82,6 +118,47 @@ func TestImageBootstrapSharedRefreshAndExpiry(t *testing.T) {
 		other := &Server{}
 		if err := other.imageGenerationOptions().bootstrapCache.load(t.Context(), client); err != nil || calls.Load() != 3 {
 			t.Fatalf("separate server reused cache: calls=%d err=%v", calls.Load(), err)
+		}
+	})
+}
+
+func TestImageBootstrapSharesOnlyPublicResourcesAcrossAccounts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var cache imageBootstrapCache
+		var calls atomic.Int32
+		release := make(chan struct{})
+		load := func(id int64, token string) error {
+			ctx := context.WithValue(t.Context(), imagePreflightKey{}, imagePreflightAttempt{accountID: id})
+			workspace := fmt.Sprintf("workspace-%d", id)
+			client := &UpstreamClient{token: token, accountID: workspace, sessionID: token + "-session", client: upstreamDoerFunc(func(req *http.Request) (*http.Response, error) {
+				calls.Add(1)
+				<-release
+				return upstreamTestResponseWithHeader(200, testBootstrapHTML, http.Header{"Set-Cookie": {"session=private"}}), nil
+			})}
+			if err := cache.load(ctx, client); err != nil {
+				return err
+			}
+			headers := client.headers(accountMePath, nil)
+			if client.dataBuild != "build-1" || len(client.scriptSources) != 1 || client.scriptSources[0] != "/app.js" ||
+				headers.Get("ChatGPT-Account-Id") != workspace || headers.Get("Authorization") != "Bearer "+token ||
+				headers.Get("OAI-Session-Id") != token+"-session" || headers.Get("Cookie") != "" {
+				return fmt.Errorf("incorrect resources or session for account %d", id)
+			}
+			return nil
+		}
+		done := make(chan error, 3)
+		go func() { done <- load(1, "first") }()
+		go func() { done <- load(2, "other") }()
+		go func() { done <- load(1, "rotated") }()
+		synctest.Wait()
+		close(release)
+		for range cap(done) {
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := load(3, "later"); err != nil || calls.Load() != 1 {
+			t.Fatalf("shared homepage calls=%d err=%v", calls.Load(), err)
 		}
 	})
 }
@@ -98,6 +175,8 @@ func TestImageBootstrapRespectsOriginFreshness(t *testing.T) {
 		{"expired", http.Header{"Cache-Control": {"max-age=30"}, "Age": {"30"}}, 0},
 		{"vary cookie", http.Header{"Vary": {"Accept-Encoding, Cookie"}}, 0},
 		{"vary authorization", http.Header{"Vary": {"Authorization"}}, 0},
+		{"vary device", http.Header{"Vary": {"OAI-Device-Id"}}, 0},
+		{"vary session", http.Header{"Vary": {"Accept-Encoding, OAI-Session-Id"}}, 0},
 		{"vary all", http.Header{"Vary": {"*"}}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -220,12 +299,12 @@ func TestImageBootstrapRefusalClassification(t *testing.T) {
 		reason string
 		calls  int
 	}{
-		{403, `<html>private</html>`, "上游拒绝访问（HTML 页面，原因未明）", 1},
+		{403, `<html>private</html>`, "上游请求失败", 1},
 		{403, `<!DOCTYPE html><title>Cloudflare</title>private`, "上游明确拦截访问", 1},
 		{403, `ERR_ACCESS_DENIED private`, "上游明确拦截访问", 1},
 		{403, `{"error":{"message":"<html>private Cloudflare"}}`, "上游拒绝访问", 1},
-		{403, `{"error":{"code":"invalid_token","message":"private"}}`, "公开首页认证被拒绝", 1},
-		{401, `private`, "公开首页认证被拒绝", 1},
+		{403, `{"error":{"code":"invalid_token","message":"private"}}`, "首页认证被拒绝", 1},
+		{401, `private`, "首页认证被拒绝", 1},
 	} {
 		t.Run(tc.body, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

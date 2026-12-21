@@ -50,11 +50,21 @@ func accountErrorReason(err error) AccountStatusReason {
 	var oauth *oauthRefreshError
 	var mfa *registerMFAHTTPError
 	var registration *registrationHTTPFailure
+	var reply *imageTextReplyError
 	switch {
 	case errors.As(err, &preflight):
 		return preflight.reason
+	case errors.As(err, &reply):
+		switch reply.kind {
+		case replyQuota:
+			return reasonQuota
+		case replyRate:
+			return reasonRate
+		default:
+			return ""
+		}
 	case errors.As(err, &homepage):
-		// The public document request carries no account authorization.
+		// A homepage failure is not an account API's authentication decision.
 		return ""
 	case errors.As(err, &upstream):
 		code, message := accountResponseFields(upstream.Body)
@@ -108,6 +118,9 @@ func accountResponseFields(body string) (string, string) {
 func httpAccountReason(status int, code, message string) AccountStatusReason {
 	switch {
 	case status == 429:
+		if strings.EqualFold(code, "insufficient_quota") && hasImageContext(strings.ToLower(message)) {
+			return reasonQuota
+		}
 		return limitReason(message)
 	case status == 408 || status >= 500:
 		return ""
@@ -136,7 +149,7 @@ func httpAccountReason(status int, code, message string) AccountStatusReason {
 }
 
 func limitReason(message string) AccountStatusReason {
-	if hasImageContext(strings.ToLower(message)) && isImageQuotaMessage(message) {
+	if hasImageContext(strings.ToLower(message)) && classifyImageReply(message) == replyQuota {
 		return reasonQuota
 	}
 	return reasonRate
@@ -202,6 +215,9 @@ func isUpstreamBlockErrorText(err error) bool {
 	if err == nil {
 		return false
 	}
+	if failure := imageSetupDenial(err); failure != nil {
+		return failure.accessKind == forbiddenBlock
+	}
 	var homepage *bootstrapResponseError
 	if errors.As(err, &homepage) {
 		return homepage.status == 403 && classifyForbidden(homepage.body) != forbiddenOther
@@ -253,7 +269,7 @@ func rateLimitRestoreDelayAt(err error, now time.Time, location *time.Location) 
 	if err == nil {
 		return 5 * time.Minute
 	}
-	text := strings.ToLower(err.Error())
+	text := strings.ToLower(normalizedImageReply(err.Error()))
 	if upstream != nil {
 		_, text = accountResponseFields(upstream.Body)
 		text = strings.ToLower(text)
@@ -351,7 +367,6 @@ func accountFailureReason(err error) string {
 		return denial.accessReason
 	}
 	var network net.Error
-	var reply *imageTextReplyError
 	var homepage *bootstrapResponseError
 	switch {
 	case errors.As(err, &homepage):
@@ -376,8 +391,10 @@ func accountFailureReason(err error) string {
 		return "仅返回生图参数"
 	case errors.Is(err, errImageToolNotInvoked):
 		return "未调用生图工具"
-	case errors.As(err, &reply) && reply.toolFailed:
+	case imageReplyOf(err) == replyToolFailed:
 		return "生图工具执行失败"
+	case imageReplyOf(err) == replyTechnical:
+		return "上游生图服务技术故障"
 	case isImageTextReplyFailure(err):
 		return "仅返回文本"
 	case errors.Is(err, errNoImageGenerated):

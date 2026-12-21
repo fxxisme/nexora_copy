@@ -38,7 +38,8 @@ func TestWebImageToolRetryChangesIdentityAndSettlesOnce(t *testing.T) {
 				wantAttempts = 2
 			}
 			const prompt = "保留杯子的颜色和把手"
-			var prepared, submitted []string
+			var prepared int
+			var submitted []string
 			var trace string
 			client := &UpstreamClient{token: "fixture", userAgent: "test", client: upstreamDoerFunc(func(r *fhttp.Request) (*fhttp.Response, error) {
 				switch r.URL.Path {
@@ -56,7 +57,7 @@ func TestWebImageToolRetryChangesIdentityAndSettlesOnce(t *testing.T) {
 					type message struct{ Content struct{ Parts []any } }
 					var body struct {
 						Model    string
-						Partial  message `json:"partial_query"`
+						Partial  json.RawMessage `json:"partial_query"`
 						Messages []message
 					}
 					if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Model != "gpt-image-2" {
@@ -68,7 +69,10 @@ func TestWebImageToolRetryChangesIdentityAndSettlesOnce(t *testing.T) {
 							t.Fatal("missing or reused turn trace")
 						}
 						trace = turnID
-						prepared = append(prepared, body.Partial.Content.Parts[0].(string))
+						if body.Partial != nil || len(body.Messages) != 0 {
+							t.Fatal("prepare sent the prompt before submission")
+						}
+						prepared++
 						return upstreamTestResponse(200, `{"conduit_token":"conduit"}`), nil
 					}
 					parts := body.Messages[0].Content.Parts
@@ -106,11 +110,11 @@ func TestWebImageToolRetryChangesIdentityAndSettlesOnce(t *testing.T) {
 				c := &UpstreamClient{token: account.AccessToken, userAgent: "test", client: client.client}
 				return s.runImageAttemptWithClient(ctx, c, *account, prompt, "gpt-image-2", "1:1", "1k", [][]byte{testPNG(t)})
 			})
-			if int(uploads.Load()) != wantAttempts || len(prepared) != wantAttempts || len(submitted) != wantAttempts || len(seen) != wantAttempts {
+			if int(uploads.Load()) != wantAttempts || prepared != wantAttempts || len(submitted) != wantAttempts || len(seen) != wantAttempts {
 				t.Fatalf("uploads=%d prepared=%v submitted=%v err=%v", uploads.Load(), prepared, submitted, err)
 			}
-			for i, text := range submitted {
-				if prepared[i] != text || strings.Count(text, prompt) != 1 || !strings.Contains(text, "image generation tool") || !strings.Contains(text, "1K") {
+			for _, text := range submitted {
+				if text != submitted[0] || strings.Count(text, prompt) != 1 || !strings.Contains(text, "image generation tool") || !strings.Contains(text, "1K") {
 					t.Errorf("inconsistent or incomplete instructions: %q", text)
 				}
 			}
@@ -297,6 +301,56 @@ func TestImagePollTerminalRequiresStableTurnAndNoTasks(t *testing.T) {
 	}
 }
 
+func TestImagePollOrderedMessagesAndStaleTurn(t *testing.T) {
+	const user = `{"id":"request","author":{"role":"user"}}`
+	const text = `{"id":"reply","author":{"role":"assistant"},"status":"finished_successfully","channel":"final","recipient":"all","end_turn":true,"metadata":{"is_complete":true,"finish_details":{"type":"stop"}},"content":{"content_type":"text","parts":["no image"]}}`
+	const output = `{"id":"img","author":{"role":"tool"},"status":"finished_successfully","content":{"parts":[{"asset_pointer":"sediment://new"}]}}`
+	const complete = `{"messages":[` + user + `,` + text + `]}`
+	for _, tc := range []struct{ name, first, reason string }{
+		{"stable final", complete, "poll_final_text"},
+		{"unanchored", `{"messages":[` + text + `]}`, "poll_no_anchor"},
+		{"inconsistent parent", strings.Replace(complete, `"id":"reply"`, `"id":"reply","parent_id":"other"`, 1), "poll_no_anchor"},
+		{"stale list", `{"messages":[{"id":"old","author":{"role":"user"}},` + strings.Replace(output, "://new", "://old", 1) + `]}`, "poll_wrong_turn"},
+		{"stale tree", `{"current_node":"img","mapping":{"u":{"message":{"id":"old","author":{"role":"user"}}},"img":{"parent":"u","message":` + strings.Replace(output, "://new", "://old", 1) + `}}}`, "poll_wrong_turn"},
+		{"active work", strings.Replace(complete, `"is_complete":true`, `"is_complete":true,"image_gen_async":true`, 1), "poll_async"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := timedImageRequest(httptest.NewRequest("POST", "/", nil)).Context()
+				polls, tasks := 0, 0
+				client := &UpstreamClient{client: upstreamDoerFunc(func(r *fhttp.Request) (*fhttp.Response, error) {
+					switch r.URL.Path {
+					case "/backend-api/conversation/turn":
+						polls++
+						if polls == 1 || tc.reason == "poll_final_text" {
+							return upstreamTestResponse(200, tc.first), nil
+						}
+						return upstreamTestResponse(200, `{"messages":[`+user+`,`+output+`]}`), nil
+					case "/backend-api/tasks":
+						tasks++
+						return upstreamTestResponse(200, `{"tasks":[]}`), nil
+					default:
+						t.Fatalf("unexpected call %s", r.URL.Path)
+						return nil, nil
+					}
+				})}
+				_, ids, err := client.pollTurnImageIDs(ctx, "turn", imageGenerationOptions{Timeout: time.Minute, PollInterval: 5 * time.Second, requestMessageID: "request"}, nil, nil, nil)
+				m := imageTimingFrom(ctx)
+				if m.values[tc.reason] != 1 || m.values["poll_messages"] == 0 {
+					t.Fatalf("unexpected diagnosis: %v", m.values)
+				}
+				if tc.reason == "poll_final_text" {
+					if polls != 3 || tasks != 3 || !isImageTextReplyFailure(err) || m.lastPollState != tc.reason {
+						t.Fatalf("polls=%d tasks=%d err=%v last=%s", polls, tasks, err, m.lastPollState)
+					}
+				} else if err != nil || len(ids) != 1 || ids[0] != "new" || tasks != 0 || m.lastPollState != "poll_found" {
+					t.Fatalf("ids=%v tasks=%d err=%v last=%s", ids, tasks, err, m.lastPollState)
+				}
+			})
+		})
+	}
+}
+
 func TestImagePollExplicitToolFailure(t *testing.T) {
 	const failed = `{"current_node":"tool","mapping":{
 		"u":{"message":{"id":"request","author":{"role":"user"}}},
@@ -310,6 +364,7 @@ func TestImagePollExplicitToolFailure(t *testing.T) {
 		name, turn, tasks, reason string
 	}{
 		{"failed tool leaf", failed, absent, "poll_tool_failed"},
+		{"finished tagged tool", strings.Replace(failed, `"is_error"`, `"async_task_type":"image_gen","is_error"`, 1), absent, "poll_tool_failed"},
 		{"final assistant after tool", withFinal, absent, "poll_tool_failed"},
 		{"other request", strings.Replace(failed, `"request"`, `"old"`, 1), "", "poll_wrong_turn"},
 		{"sibling failure", strings.Replace(withFinal, `"parent":"tool"`, `"parent":"call"`, 1), "", "poll_not_terminal"},
@@ -354,7 +409,7 @@ func TestImagePollExplicitToolFailure(t *testing.T) {
 				}
 				if tc.reason == "poll_tool_failed" {
 					detail := imageGenerationErrorDetails(err)
-					if polls != 1 || shouldRetryImageAccount(err) || accountFailureReason(err) != "生图工具执行失败" ||
+					if polls != 1 || shouldRetryImageAccount(err) || accountFailureReason(err) != "生图工具执行失败" || classifyImageGenerationError(err).Code != "upstream_image_tool_failed" ||
 						detail.Status != 502 || detail.Code != "upstream_image_task_error" || detail.Message != publicImageFailed || detail.Timeout {
 						t.Fatalf("polls=%d err=%v detail=%+v", polls, err, detail)
 					}

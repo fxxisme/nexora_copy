@@ -137,14 +137,107 @@ type accountRepairTarget struct {
 	account Account
 	email   string
 	pending bool
+	// The worker writes the final outcome on its private job copy. The
+	// coordinator receives it with the result, without reloading credentials.
+	rtStatus repairRTStatus
+}
+
+type repairRTStatus string
+
+const (
+	repairRTMissing   repairRTStatus = rtIssueMissing
+	repairRTInvalid   repairRTStatus = rtIssueInvalid
+	repairRTRetry     repairRTStatus = rtIssueRetry
+	repairRTUpdated   repairRTStatus = "updated"
+	repairRTRefreshed repairRTStatus = "refreshed"
+	repairRTSaved     repairRTStatus = "saved"
+)
+
+func repairTokenStatus(before, current Account) repairRTStatus {
+	rt := strings.TrimSpace(ptrString(current.RefreshToken))
+	switch {
+	case rt == "":
+		return repairRTMissing
+	case current.RefreshTokenIssue == rtIssueInvalid:
+		return repairRTInvalid
+	case current.RefreshTokenIssue == rtIssueRetry:
+		return repairRTRetry
+	case rt != strings.TrimSpace(ptrString(before.RefreshToken)):
+		return repairRTUpdated
+	case current.LastOAuthRefreshAt != "" && current.LastOAuthRefreshAt != before.LastOAuthRefreshAt:
+		return repairRTRefreshed
+	default:
+		return repairRTSaved
+	}
+}
+
+func (r repairRTStatus) partial() bool {
+	return r == repairRTMissing || r == repairRTInvalid || r == repairRTRetry
+}
+
+func (r repairRTStatus) message() string {
+	switch r {
+	case repairRTMissing:
+		return "自动授权未获取 RT，需本人重新授权"
+	case repairRTInvalid:
+		return "RT 已失效，需本人重新授权"
+	case repairRTRetry:
+		return "RT 刷新未确认，保留原记录等待复查"
+	case repairRTUpdated:
+		return "已保存新 RT"
+	case repairRTRefreshed:
+		return "原 RT 刷新成功"
+	default:
+		return "沿用已保存的 RT，本次未验证"
+	}
+}
+
+func (a Account) needsCredentialCompletion() bool {
+	return a.Status == AccountActive && a.RegistrationCompleted && !registerCredentialsComplete(a)
+}
+
+func accountNeedsRefreshTokenRepair(a Account) bool {
+	return strings.TrimSpace(ptrString(a.RefreshToken)) == "" ||
+		a.RefreshTokenIssue == rtIssueMissing ||
+		a.RefreshTokenIssue == rtIssueInvalid
+}
+
+func needsAccountRepair(a Account) bool {
+	if a.AccessToken == "" || a.StatusReason == reasonIdentity {
+		return false
+	}
+	if a.Status == AccountAbnormal || a.needsCredentialCompletion() {
+		return true
+	}
+	return a.Status.available() &&
+		(a.RefreshTokenIssue == rtIssueMissing || a.RefreshTokenIssue == rtIssueInvalid ||
+			(a.RegistrationCompleted && accountNeedsRefreshTokenRepair(a)))
+}
+
+func (target accountRepairTarget) rtOnly() bool {
+	// A missing, invalid or retry-pending RT must go through the normal
+	// reauthorization flow. Keep this local-only path for future repair
+	// metadata checks, but never use it to skip credential recovery.
+	return !target.pending &&
+		target.account.Status.available() &&
+		!target.account.needsCredentialCompletion() &&
+		!accountNeedsRefreshTokenRepair(target.account)
+}
+
+func (s *Server) prepareAccountRepair(ctx context.Context, targets []accountRepairTarget) error {
+	for _, target := range targets {
+		if !target.rtOnly() {
+			return s.ensureAccountRepairMihomo(ctx)
+		}
+	}
+	return nil
 }
 
 func accountRepairTargets(accounts []Account, pending []string) []accountRepairTarget {
 	targets := []accountRepairTarget{}
 	seen := map[string]bool{}
 	for _, account := range accounts {
-		credentialPending := account.RegistrationCompleted && !registerCredentialsComplete(account) && account.Status == AccountActive
-		if (account.Status != AccountAbnormal && !credentialPending) || account.AccessToken == "" || account.StatusReason == reasonIdentity {
+		if !needsAccountRepair(account) {
 			continue
 		}
 		email := strings.TrimSpace(ptrString(account.Email))
@@ -174,7 +267,18 @@ func (s *Server) accountRepairThreads() int {
 	return maxInt(s.register.snapshot().Threads, 1)
 }
 
-func (s *Server) repairAccountTarget(ctx context.Context, target accountRepairTarget, index int) error {
+func (s *Server) repairAccountTarget(ctx context.Context, target *accountRepairTarget, index int) error {
+	// Metadata-only repair items can finish locally. Missing, invalid or
+	// retry-pending RTs never take this path: they must reauthorize first.
+	a := target.account
+	if target.rtOnly() {
+		current, found, err := s.store.resolveAccount(a)
+		if err != nil || !found || accountEmailKey(current.Email) != accountEmailKey(a.Email) || !current.Status.available() || current.needsCredentialCompletion() {
+			return errors.New("账号已变更，请刷新列表")
+		}
+		target.rtStatus = repairTokenStatus(a, current)
+		return nil
+	}
 	var route proxyRoute
 	var err error
 	ref := ""
@@ -198,7 +302,7 @@ func (s *Server) repairAccountTarget(ctx context.Context, target accountRepairTa
 		if route.URL != "" {
 			attempted[route.URL] = true
 		}
-		err = s.repairAccountTargetOnRoute(ctx, target, index, route, ref)
+		err = s.repairAccountTargetOnRoute(ctx, *target, index, route, ref)
 		if err == nil {
 			if route.NodeID != "" && s.store != nil {
 				_ = s.store.recordProxyNodeRuntimeResult(route, true)
@@ -228,7 +332,7 @@ func (s *Server) repairAccountTarget(ctx context.Context, target accountRepairTa
 
 // Saving account details alone does not verify an imported identity. Keep
 // reconciliation outside the retry loop so a failed check cannot repeat login.
-func (s *Server) finishAccountRepair(ctx context.Context, target accountRepairTarget) error {
+func (s *Server) finishAccountRepair(ctx context.Context, target *accountRepairTarget) error {
 	observed := target.account
 	if observed.Email == nil && target.email != "" {
 		observed.Email = &target.email
@@ -247,6 +351,7 @@ func (s *Server) finishAccountRepair(ctx context.Context, target accountRepairTa
 	if err != nil {
 		return err
 	}
+	reportAccountRepairProgress(ctx, "检查刷新令牌："+repairTokenStatus(target.account, current).message())
 	if current.Status == AccountAbnormal && current.ImportPendingStatus != "" {
 		if accountEmailKey(current.Email) == "" {
 			return errImportNoEmail
@@ -284,6 +389,14 @@ func (s *Server) finishAccountRepair(ctx context.Context, target accountRepairTa
 	}
 	if current.Status != AccountActive && current.Status != AccountLimited {
 		return fmt.Errorf("修复后号池状态为「%s」", current.Status)
+	}
+	// Quota or import verification can rotate the token or discover revocation.
+	// A usable session with a missing RT must not trigger another login.
+	target.rtStatus = repairTokenStatus(target.account, current)
+	if target.rtStatus == repairRTMissing && !current.RegistrationCompleted {
+		if err := s.store.recordRefreshTokenIssue(current, rtIssueMissing, ""); err != nil {
+			return errors.New("记录修复后缺失的 RT 状态失败")
+		}
 	}
 	return nil
 }
@@ -334,7 +447,7 @@ func accountRepairTimeout(mail RegisterMailConfig) time.Duration {
 // consistently even when workers finish at the same time.
 func runAccountRepairTargets(ctx context.Context, targets []accountRepairTarget, threads int,
 	timeout time.Duration,
-	run func(context.Context, accountRepairTarget, int) error,
+	run func(context.Context, *accountRepairTarget, int) error,
 	started func(), finished func(accountRepairTarget, int, error), shouldSubmit ...func() bool) {
 	workers := min(maxInt(threads, 1), len(targets))
 	if workers == 0 {
@@ -354,7 +467,7 @@ func runAccountRepairTargets(ctx context.Context, targets []accountRepairTarget,
 			defer wg.Done()
 			for item := range jobs {
 				itemCtx, cancel := context.WithTimeout(ctx, timeout)
-				item.err = run(itemCtx, item.target, item.index)
+				item.err = run(itemCtx, &item.target, item.index)
 				cancel()
 				results <- item
 			}

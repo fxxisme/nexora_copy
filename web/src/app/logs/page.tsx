@@ -2,7 +2,7 @@
 
 import dynamic from "next/dynamic";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ChevronLeft, ChevronRight, ImageIcon, List, LoaderCircle, RefreshCw, Search, Trash2 } from "lucide-react";
+import { ChartNoAxesColumn, ChevronLeft, ChevronRight, ImageIcon, List, LoaderCircle, RefreshCw, Search, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 
 import { DateRangeFilter } from "@/components/date-range-filter";
@@ -16,7 +16,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { deleteSystemLogs, fetchSystemLogIds, fetchSystemLogs, type SystemLog } from "@/lib/api";
+import { deleteSystemLogs, fetchImageTimingStats, fetchSystemLogIds, fetchSystemLogs, type ImageTimingStats, type SystemLog } from "@/lib/api";
 import { useAuthGuard } from "@/lib/use-auth-guard";
 
 const ImageView = dynamic(() => import("./image-view"), {
@@ -141,7 +141,7 @@ const imageStageDetails: Record<string, ImageStageDetail> = {
 
 const imageRetryLabels = {
   connection_timeout: "连接超时", tls: "TLS", prepare: "会话准备", unavailable: "上游不可用",
-  empty_turn: "空回复", tool_parameters: "仅返回生图参数",
+  empty_turn: "空回复", tool_parameters: "仅返回生图参数", technical: "上游技术故障",
   upload_limit: "上传限流", bootstrap: "初始化", authorization: "授权失败", rate_limit: "生图限流", other: "其他错误",
 };
 
@@ -158,6 +158,16 @@ const sseSkipLabels = {
 const imageCounters = [
   ["attempts", "上游尝试"], ["submission_attempts", "正式提交尝试"],
   ["bootstrap_requests", "首页实际请求"], ["bootstrap_cache_hits", "首页缓存命中"], ["bootstrap_shared_waits", "等待共享首页刷新"],
+  ["bootstrap_miss_absent", "首页无缓存记录"], ["bootstrap_miss_expired", "首页缓存已过期"],
+  ["bootstrap_miss_unshared", "共享刷新结果不可复用"], ["bootstrap_cache_disabled", "未启用首页缓存"],
+  ["bootstrap_cache_stores", "首页写入缓存"], ["bootstrap_fetch_failed", "首页刷新失败"],
+  ["bootstrap_skip_vary", "未缓存：响应随身份变化"], ["bootstrap_skip_private", "未缓存：私有响应"],
+  ["bootstrap_skip_no_store", "未缓存：禁止存储"], ["bootstrap_skip_no_cache", "未缓存：要求重新验证"],
+  ["bootstrap_skip_stale", "未缓存：有效期已耗尽"], ["bootstrap_skip_invalid_ttl", "未缓存：有效期无效"],
+  ["bootstrap_skip_no_scripts", "未缓存：未找到脚本"], ["bootstrap_skip_incomplete", "未缓存：首页不完整或过大"],
+  ["bootstrap_skip_resources", "未缓存：资源不可复用"],
+  ["bootstrap_version_match", "首页与客户端版本一致"], ["bootstrap_version_mismatch", "首页与客户端版本不一致"],
+  ["bootstrap_version_unknown", "首页版本信息不足"],
   ["bootstrap_retries", "首页原地重试"], ["setup_retries", "确认上传或准备会话重试"],
   ["account_switches", "换号合计"], ["preflight_switches", "预检失败换号"], ["generation_switches", "生图失败换号"],
   ["image_candidates_checked", "已检查候选"], ["account_recently_verified", "选中近期验证账号"], ["preflight_retries", "追加预检"], ["preflight_failures", "预检失败"],
@@ -177,6 +187,7 @@ const imageCounters = [
   ["upload_put_stall_response", "等待响应停滞"], ["submit_conn_reused", "提交复用连接"], ["sse_events", "SSE 事件"],
   ["sse_direct_hits", "SSE 直取成功"], ["sse_resolve_fallbacks", "地址未就绪转轮询"],
   ["sse_recoveries", "断流后查询原会话"], ["download_url_refreshes", "重新获取成图地址"],
+  ["sse_pending_reply", "进度提示后查询原会话"],
   ["proxy_queue_yields", "等待出口时归还账号槽位"],
   ["sse_prefetch_starts", "SSE 并行取图"], ["sse_prefetch_hits", "复用并行下载"],
   ["sse_final_signals", "成图完成信号"], ["sse_early_returns", "确认成图后提前停止读流"],
@@ -197,6 +208,9 @@ const imageCounters = [
   ...Object.entries(sseSkipLabels).map(([key, label]) => [`sse_final_skip_${key}`, `未提前结束：${label}`] as const),
   ["sse_prefetch_errors", "并行取图失败"], ["sse_prefetch_discarded", "丢弃未确认候选"],
   ["poll_requests", "流结束后查询次数"], ["candidates", "候选资源 ID"],
+  ["poll_mapping", "会话节点树"], ["poll_messages", "会话消息列表"], ["poll_no_messages", "会话暂无消息"],
+  ["poll_blocked", "会话拒绝生成"], ["poll_quota", "收到额度提示"], ["poll_pending_download", "成图地址待就绪"],
+  ["poll_technical", "确认上游技术故障"], ["poll_rate", "收到频率限制提示"],
   ["poll_found", "轮询取得成图标识"], ["poll_errors", "会话查询失败"], ["poll_invalid_response", "会话响应异常"],
   ["poll_async", "存在异步任务标记"], ["poll_unfinished", "消息未完成"], ["poll_not_terminal", "未确认最终回复"],
   ["poll_no_anchor", "无法定位当前分支"], ["poll_wrong_turn", "与本次请求不符"], ["poll_pending_asset", "存在未确认的图片"],
@@ -223,12 +237,64 @@ const attemptStages: Record<string, string> = {
   preflight_plan: "预检套餐", preflight_quota: "预检额度", bootstrap: "初始化", requirements: "会话校验",
   upload: "上传参考图", upload_allocate: "申请上传地址", upload_put: "上传文件", upload_confirm: "确认上传",
   prepare: "准备会话", submit: "提交生图", submitted: "等待结果", not_invoked: "核对工具调用",
-  before_submit: "生图准备", download: "下载成图", generation: "生图",
+  before_submit: "生图准备", download: "下载成图", generation: "生图", failed_turn: "核对原会话",
 };
 const attemptPhases: Record<string, string> = {
   before_submit: "未提交", rejected: "提交被拒绝", unconfirmed: "提交结果未确认",
-  submitted: "已提交", not_invoked: "未调用生图工具", download: "已取得成图标识", unknown: "提交状态未知",
+  submitted: "已提交", not_invoked: "未调用生图工具", failed_turn: "已确认失败且无关联任务", download: "已取得成图标识", unknown: "提交状态未知",
 };
+
+const replyLabels: Record<string, string> = {
+  upstream_image_task_error: "仅返回文字",
+  upstream_image_tool_failed: "生图工具执行失败",
+  upstream_image_technical_error: "上游技术故障",
+  image_tool_not_invoked: "未调用生图工具",
+  insufficient_quota: "图片额度不足",
+  rate_limit_exceeded: "生图频率受限",
+  content_policy_violation: "内容政策拒绝",
+};
+
+function imageReplySummary(item: SystemLog | null) {
+  const detail = item?.detail;
+  if (!detail || detail.status !== "failed") return null;
+  const timing = (detail.image_timing ?? {}) as Record<string, unknown>;
+  const code = detail.error_code === "upstream_image_task_error" && Number(timing.poll_tool_failed) > 0
+    ? "upstream_image_tool_failed" : String(detail.error_code ?? "");
+  if (!Object.hasOwn(replyLabels, code)) return null;
+  const original = typeof detail.upstream_message === "string" ? detail.upstream_message.trim() : "";
+  const text = original.replace(/\s+/g, " ");
+  const preview = Array.from(text.slice(0, 320)).slice(0, 160).join("");
+  const reason = detail.image_pool_error === "image_account_unavailable" ? "没有其他可用账号，已停止重试。"
+    : detail.image_pool_error === "image_retry_exhausted" && code === "upstream_image_technical_error" ? "已用完 2 次技术故障重试。"
+    : detail.image_pool_error === "image_retry_exhausted" ? "已达到本类错误的重试上限。"
+    : detail.image_pool_error === "image_preflight_failed" ? "预检未通过，未提交生图请求。"
+    : code === "upstream_image_technical_error" ? (Number(timing.technical_retry_disabled) > 0 ? "自动重试已关闭。" : "本次提交结果不确定，未重复提交。")
+    : code === "upstream_image_tool_failed" ? "工具已报错，确认无关联任务后停止，未重复提交。"
+    : code === "upstream_image_task_error" ? "未取得成图，普通文字回复不触发重试。"
+    : code === "image_tool_not_invoked" ? "回复为空或仅包含生图参数，本轮未取得成图。"
+    : code === "insufficient_quota" ? "上游额度不足，已停止本次请求。"
+    : code === "rate_limit_exceeded" ? "请求过于频繁，请稍后再试。"
+    : "上游拒绝了本次内容，请调整提示词或参考图。";
+  return { label: replyLabels[code], reason, preview: preview + (text.length > preview.length ? "…" : ""), original };
+}
+
+function ImageReplyNotice({ item }: { item: SystemLog | null }) {
+  const reply = imageReplySummary(item);
+  if (!reply) return null;
+  return (
+    <section className="space-y-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-950">
+      <h3 className="font-semibold">{reply.label}</h3>
+      <p>停止原因：{reply.reason}</p>
+      {reply.preview && <p className="break-words text-stone-700">上游回复：{reply.preview}</p>}
+      {reply.preview !== reply.original && (
+        <details className="text-xs text-stone-600">
+          <summary className="cursor-pointer">查看完整回复</summary>
+          <p className="mt-2 max-h-56 overflow-auto break-words whitespace-pre-wrap">{reply.original}</p>
+        </details>
+      )}
+    </section>
+  );
+}
 
 function ImageAttemptFailures({ entries, timing }: { entries: unknown; timing: Record<string, unknown> }) {
   if (!Array.isArray(entries) || !entries.length) return null;
@@ -257,24 +323,23 @@ function ImageTiming({ item }: { item: SystemLog | null }) {
   const raw = item?.detail?.image_timing;
   if (!raw || typeof raw !== "object") return null;
   const timing = raw as Record<string, unknown>;
+  const lastPoll = imageCounters.find(([key]) => key === item?.detail?.image_poll_last_state)?.[1];
   const poolError = item?.detail?.image_pool_error;
   const failedStep = String(item?.detail?.image_failure_step ?? "");
   const setupStage = attemptStages[failedStep] ?? "生图准备";
   const exhausted = Object.entries(imageRetryLabels)
     .filter(([key]) => Number(timing[`retry_exhausted_${key}`]) > 0)
     .map(([, label]) => label).join("、");
-  const stopReason = poolError === "image_preflight_auth_repeated" ? "连续 3 个不同身份出现相同客户端认证错误，疑似客户端配置故障，已停止换号。"
+  const stopReason = imageReplySummary(item) ? null
+    : poolError === "image_preflight_auth_repeated" ? "连续 3 个不同身份出现相同客户端认证错误，疑似客户端配置故障，已停止换号。"
     : poolError === "image_account_unavailable" ? "没有其他符合条件的账号。"
     : poolError === "image_preflight_failed" ? "账号预检失败，本轮未提交生图请求。"
     : poolError === "image_retry_exhausted" ? (item?.detail?.image_failure_stage === "preflight" ? "本轮已达到选号检查上限。" : `已达到${exhausted || "该类生图错误"}的重试上限。`)
     : item?.detail?.error_code === "image_access_blocked" ? `${setupStage}时上游明确拦截访问（HTTP 403），本次未提交生图请求。`
     : item?.detail?.error_code === "image_access_denied" ? `${setupStage}时上游拒绝访问（HTTP 403），本次未提交生图请求。`
     : item?.detail?.error_code === "image_access_cooldown" ? "该代理出口处于 60 秒冷却期，本次未提交生图请求，未增加账号失败次数。"
-    : item?.detail?.error_code === "upstream_image_task_error" && Number(timing.poll_tool_failed) > 0 ? "上游生图工具明确报错，已确认无关联任务，未重复提交。"
-    : item?.detail?.error_code === "upstream_image_task_error" ? "上游只返回文字，没有生成图片。可在 upstream_message 查看原文。"
     : item?.detail?.error_code === "image_poll_timeout" && Number(timing.poll_requests) > 0 && timing.poll_errors === timing.poll_requests ? "查询原会话超时，所有会话查询均失败，未重复提交。"
     : item?.detail?.error_code === "image_poll_timeout" ? "查询生图结果超时，未取得可用成图，未重复提交。"
-    : item?.detail?.error_code === "content_policy_violation" ? "内容被拒绝，已停止处理。"
     : item?.detail?.error_code === "no_image_generated" ? "没有取得成图，未重复提交。"
     : item?.detail?.image_failure_stage === "not_invoked" ? "已确认上游未调用生图工具。"
     : item?.detail?.image_failure_stage === "download" ? "已取得成图标识，取图失败，未重新生成。"
@@ -328,6 +393,13 @@ function ImageTiming({ item }: { item: SystemLog | null }) {
       </div>
       <ImageAttemptFailures entries={item?.detail?.image_attempt_failures} timing={timing} />
       {stopReason && <p className="mt-3 text-sm text-amber-800">{stopReason}</p>}
+      {lastPoll && <p className="mt-2 text-xs text-stone-600">最后一次轮询：{lastPoll}</p>}
+      {(typeof timing.bootstrap_ttl_ms === "number" || typeof timing.bootstrap_remaining_ms === "number") && (
+        <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-xs text-stone-600" title="多次观察取最短值，不计入处理耗时">
+          {typeof timing.bootstrap_ttl_ms === "number" && <span>首页缓存写入有效期 {seconds(timing.bootstrap_ttl_ms)}</span>}
+          {typeof timing.bootstrap_remaining_ms === "number" && <span>命中时剩余有效期 {seconds(timing.bootstrap_remaining_ms)}</span>}
+        </div>
+      )}
       <div className="mt-4 flex flex-wrap gap-x-4 gap-y-1 border-t border-stone-100 pt-3 text-xs text-stone-600">
         {imageCounters.map(([key, label]) => typeof timing[key] === "number" ? <span key={key}>{label} {String(timing[key])}</span> : null)}
       </div>
@@ -369,6 +441,117 @@ type LogsQuery = {
   requestId: string;
   page: number;
 };
+
+const distributionStages = [
+  ["duration_ms", "总耗时"], ["web_setup_ms", "Web 准备"],
+  ...imageStages,
+  ["sse_first_tool_ms", "SSE 至首次工具信号"], ["sse_first_image_ms", "SSE 至首张图片指针"],
+  ["store_compress_ms", "保存时压缩"], ["store_remote_ms", "远端上传"],
+] as const;
+
+function metricTime(ms: number) {
+  return ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(3)} s`;
+}
+
+function TimingSummary({ stats }: { stats: ImageTimingStats }) {
+  const lookups = stats.cache_hits + stats.cache_misses;
+  const ttl = stats.stages.bootstrap_ttl_ms;
+  const rows = distributionStages.flatMap(([key, label]) => {
+    const stage = stats.stages[key];
+    return stage ? [{ key, label, ...stage }] : [];
+  });
+  const maxP95 = Math.max(1, ...rows.map((row) => row.p95_ms));
+  if (!stats.requests) return <p className="py-10 text-center text-sm text-stone-500">所选范围内没有带生图耗时的已结束调用。</p>;
+  return (
+    <div className="space-y-4">
+      <p className="text-xs text-stone-500">
+        {stats.truncated ? "最近 " : "共 "}{stats.scanned} 条已结束调用中，{stats.requests} 条有生图耗时。仅统计实际执行的阶段，含重试与多图累计耗时。
+      </p>
+      <dl className="grid grid-cols-2 gap-3 rounded-xl bg-stone-50 p-4 text-xs text-stone-500 sm:grid-cols-4">
+        <div><dt>首页缓存命中率</dt><dd className="mt-1 font-medium text-stone-900">{lookups ? `${(100 * stats.cache_hits / lookups).toFixed(1)}% · ${stats.cache_hits}/${lookups}` : "—"}</dd></div>
+        <div><dt>写入首页缓存</dt><dd className="mt-1 font-medium text-stone-900">{lookups ? `${stats.cache_stores} 次` : "—"}</dd></div>
+        <div><dt>写入有效期 P50</dt><dd className="mt-1 font-medium text-stone-900">{ttl ? metricTime(ttl.p50_ms) : "—"}</dd></div>
+        <div><dt>版本不一致 / 可比对</dt><dd className={`mt-1 font-medium ${stats.version_mismatches ? "text-amber-700" : "text-stone-900"}`}>{stats.versions_checked ? `${stats.version_mismatches} / ${stats.versions_checked}` : "—"}</dd></div>
+      </dl>
+      <Table className="text-xs tabular-nums">
+        <TableHeader>
+          <TableRow>
+            <TableHead>阶段</TableHead>
+            <TableHead className="text-right">样本数</TableHead>
+            <TableHead className="text-right">P50</TableHead>
+            <TableHead className="text-right">P95</TableHead>
+            <TableHead className="hidden w-1/4 sm:table-cell">P95 对比</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {rows.map((row) => (
+            <TableRow key={row.key} className={row.key === "duration_ms" ? "font-semibold" : ""}>
+              <TableCell>{row.label}</TableCell>
+              <TableCell className="text-right text-stone-500">{row.samples}</TableCell>
+              <TableCell className="text-right">{metricTime(row.p50_ms)}</TableCell>
+              <TableCell className="text-right">{metricTime(row.p95_ms)}</TableCell>
+              <TableCell className="hidden sm:table-cell">
+                <div className="h-1.5 rounded-full bg-stone-100" aria-hidden="true">
+                  <div className="h-full rounded-full bg-stone-500" style={{ width: `${100 * row.p95_ms / maxP95}%` }} />
+                </div>
+              </TableCell>
+            </TableRow>
+          ))}
+        </TableBody>
+      </Table>
+    </div>
+  );
+}
+
+function ImageTimingDialog({ startDate, endDate, requestId }: LogsQuery) {
+  const [open, setOpen] = useState(false);
+  const [status, setStatus] = useState("all");
+  const [stats, setStats] = useState<ImageTimingStats | null>(null);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    if (!open) return;
+    let active = true;
+    setError("");
+    setStats(null);
+    void fetchImageTimingStats({ type: LogType.Call, start_date: startDate, end_date: endDate, q: requestId }, status)
+      .then((data) => {
+        if (!data.stages) throw new Error("当前服务暂不支持生图耗时统计");
+        if (active) setStats(data);
+      })
+      .catch((err: unknown) => {
+        if (active) setError(err instanceof Error ? err.message : "读取统计失败");
+      });
+    return () => { active = false; };
+  }, [open, startDate, endDate, requestId, status]);
+  return (
+    <Dialog open={open} onOpenChange={setOpen}>
+      <Button variant="outline" className="h-10 rounded-xl border-stone-200 bg-white" onClick={() => setOpen(true)}>
+        <ChartNoAxesColumn className="size-4" /> 生图耗时统计
+      </Button>
+      <DialogContent className="flex max-h-[88vh] w-[min(94vw,760px)] flex-col overflow-hidden p-0">
+        <DialogHeader className="shrink-0 border-b border-stone-100 px-5 py-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 pr-8">
+            <DialogTitle>生图耗时统计</DialogTitle>
+            <Select value={status} onValueChange={setStatus}>
+              <SelectTrigger aria-label="调用状态" className="h-8 w-32"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">全部状态</SelectItem>
+                <SelectItem value="success">成功</SelectItem>
+                <SelectItem value="partial_success">部分成功</SelectItem>
+                <SelectItem value="failed">失败</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+          <DialogDescription>按当前筛选条件跨页统计。P50 是中位耗时，95% 的样本耗时不超过 P95。</DialogDescription>
+        </DialogHeader>
+        <div className="min-h-0 overflow-y-auto p-5">
+          {error ? <p className="text-sm text-rose-700">{error}</p> : stats ? <TimingSummary stats={stats} /> : <LoaderCircle className="mx-auto my-10 size-5 animate-spin" />}
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 function LogsContent({ initialRequestId, onOpenImages }: { initialRequestId: string; onOpenImages: (id: string) => void }) {
   const [items, setItems] = useState<SystemLog[]>([]);
   const [total, setTotal] = useState(0);
@@ -549,6 +732,7 @@ function LogsContent({ initialRequestId, onOpenImages }: { initialRequestId: str
           {isLoading ? <LoaderCircle className="size-4 animate-spin" /> : <Search className="size-4" />}
           查询
         </Button>
+        {isCallLog && <ImageTimingDialog {...query} />}
       </div>
 
       <Card className="overflow-hidden rounded-2xl border-white/80 bg-white/90 shadow-sm">
@@ -598,6 +782,7 @@ function LogsContent({ initialRequestId, onOpenImages }: { initialRequestId: str
               <TableBody>
                 {currentRows.map((item) => {
                   const urls = getUrls(item);
+                  const reply = isCallLog ? imageReplySummary(item) : null;
                   return (
                     <TableRow key={item.id} className="text-stone-600">
                       <TableCell>
@@ -639,7 +824,14 @@ function LogsContent({ initialRequestId, onOpenImages }: { initialRequestId: str
                           )}
                         </TableCell>
                       ) : null}
-                      <TableCell className="max-w-[420px] truncate text-stone-500">{item.summary || "-"}</TableCell>
+                      <TableCell className="max-w-[420px] truncate text-stone-500">
+                        {item.summary || "-"}
+                        {reply && <>
+                          <span className="text-amber-800"> · {reply.label}</span>
+                          <p className="mt-1 truncate text-xs" title={reply.reason}>{reply.reason}</p>
+                          {reply.preview && <p className="truncate text-xs text-stone-500" title={reply.preview}>{reply.preview}</p>}
+                        </>}
+                      </TableCell>
                       <TableCell>
                         <div className="flex items-center gap-1">
                           <Button variant="ghost" className="h-8 rounded-lg px-3 text-stone-600" onClick={() => openDetail(item)}>
@@ -680,10 +872,11 @@ function LogsContent({ initialRequestId, onOpenImages }: { initialRequestId: str
                   <ImageIcon className="size-4" /> 查看关联图片（{detailUrls.length}）
                 </Button>
               ) : null}
+              <ImageReplyNotice item={detailLog} />
               <ImageTiming item={detailLog} />
               <div className="grid gap-3 rounded-xl border border-stone-200 bg-white p-4 text-sm text-stone-600 md:grid-cols-2">
                 {Object.entries(detailLog?.detail || {})
-                  .filter(([key, value]) => key !== "urls" && typeof value !== "object")
+                  .filter(([key, value]) => key !== "urls" && key !== "image_poll_last_state" && key !== "upstream_message" && typeof value !== "object")
                   .map(([key, value]) => (
                     <div key={key} className="flex items-start justify-between gap-4">
                       <span className="text-stone-400">{key}</span>

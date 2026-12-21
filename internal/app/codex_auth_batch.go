@@ -355,22 +355,34 @@ func (s *Server) loginStandaloneCodex(ctx context.Context, item CodexAuthCredent
 	return codexAuthExport{AuthMode: string(mode), Name: firstNonEmpty(item.Name, item.Email, meta["chatgpt_account_id"]), Email: firstNonEmpty(meta["email"], item.Email), PlanType: meta["plan_type"], ChatGPTAccountID: meta["chatgpt_account_id"], ChatGPTUserID: meta["chatgpt_user_id"], Tokens: map[string]string{"access_token": access, "refresh_token": refresh, "id_token": idToken}, Credentials: credentials}, nil
 }
 
+func tokenClaims(token string) map[string]any {
+	parts := strings.Split(token, ".")
+	if len(parts) < 2 {
+		return nil
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return nil
+	}
+	var claims map[string]any
+	if json.Unmarshal(payload, &claims) != nil {
+		return nil
+	}
+	return claims
+}
+
 func codexTokenMetadata(accessToken, idToken string) map[string]string {
 	out := map[string]string{}
+	var subject string
 	// The ID token identifies the authorized workspace. Prefer its account
 	// and plan claims while retaining the access token's expiry for callers.
 	for _, token := range []string{idToken, accessToken} {
-		parts := strings.Split(token, ".")
-		if len(parts) < 2 {
+		claims := tokenClaims(token)
+		if claims == nil {
 			continue
 		}
-		payload, err := base64.RawURLEncoding.DecodeString(parts[1])
-		if err != nil {
-			continue
-		}
-		var claims map[string]any
-		if json.Unmarshal(payload, &claims) != nil {
-			continue
+		if client, ok := claims["client_id"].(string); ok && client != "" && (token == accessToken || out["client_id"] == "") {
+			out["client_id"] = strings.TrimSpace(client)
 		}
 		if out["email"] == "" {
 			out["email"] = strAny(claims["email"], "")
@@ -378,9 +390,7 @@ func codexTokenMetadata(accessToken, idToken string) map[string]string {
 				out["email"] = strAny(profile["email"], "")
 			}
 		}
-		if out["chatgpt_user_id"] == "" {
-			out["chatgpt_user_id"] = strAny(claims["sub"], "")
-		}
+		subject = firstNonEmpty(subject, strAny(claims["sub"], ""))
 		if exp := intAny(claims["exp"], 0); exp > 0 && (out["expires_at"] == "" || token == accessToken) {
 			out["expires_at"] = time.Unix(int64(exp), 0).UTC().Format(time.RFC3339)
 		}
@@ -395,6 +405,9 @@ func codexTokenMetadata(accessToken, idToken string) map[string]string {
 				}
 			}
 		}
+	}
+	if out["chatgpt_user_id"] == "" && subject != "" {
+		out["chatgpt_user_id"] = subject
 	}
 	return out
 }

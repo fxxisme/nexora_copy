@@ -98,12 +98,13 @@ func TestAccountRefreshProgressReportsConcurrentResults(t *testing.T) {
 	for i := range accounts {
 		accounts[i].AccessToken = fmt.Sprintf("token-%d", i)
 	}
-	runAccountRefreshBatchReport(context.Background(), accounts, func(_ context.Context, account Account) error {
+	runAccountRefreshBatch(context.Background(), accounts, func(_ context.Context, account Account) (quotaOutcome, error) {
 		if strings.HasSuffix(account.AccessToken, "1") {
-			return errors.New("test failure")
+			return quotaNotChecked, errors.New("test failure")
 		}
-		return nil
-	}, func(index int, err error) {
+		return quotaConfirmed, nil
+	}, func(index int, result accountCheckResult) {
+		err := result.err
 		if err != nil {
 			jobs.record(id, &accountRefreshFailure{Account: accounts[index].AccessToken, Error: err.Error()})
 		} else {

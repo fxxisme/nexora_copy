@@ -20,12 +20,13 @@ const (
 
 	imageBeforeSubmit = "before_submit"
 	imageNotInvoked   = "not_invoked"
+	imageFailedTurn   = "failed_turn"
 	imageSubmitted    = "submitted"
 	imageDownloading  = "download"
 )
 
 // The boundary is the non-idempotent POST. A lost response is not evidence
-// that it failed: only an explicit rejection permits another submission.
+// that it failed. Only a definitive negative outcome permits another submission.
 type imagePhaseError struct {
 	phase        string
 	step         string
@@ -104,6 +105,10 @@ func imageMayHaveStarted(err error) bool {
 	if isImageDeliveryFailure(err) {
 		return true
 	}
+	if imageReplyOf(err) == replyTechnical {
+		// A matching phrase alone cannot authorize another submission.
+		return !errors.As(err, &phase) || (phase.phase != imageNotInvoked && phase.phase != imageFailedTurn)
+	}
 	if !errors.As(err, &phase) || phase.phase == imageBeforeSubmit {
 		return false
 	}
@@ -136,7 +141,10 @@ func logImagePoolFailure(detail map[string]any, err error) {
 		}
 		if phase.accessReason != "" {
 			code := imageAccessDenied
-			if phase.accessKind == forbiddenBlock {
+			switch phase.accessKind {
+			case forbiddenHTML:
+				code = "upstream_error"
+			case forbiddenBlock:
 				code = imageAccessBlocked
 			}
 			detail["error_code"], detail["error"] = code, phase.Error()
@@ -196,10 +204,15 @@ func imageTLSFailure(text string) bool {
 }
 
 func imageRetryClass(err error) (string, int) {
+	if failure := imageSetupDenial(err); failure != nil && failure.accessKind == forbiddenHTML {
+		return "other", 0
+	}
 	var status *upstreamStatusError
 	var network net.Error
 	text := strings.ToLower(err.Error())
 	switch {
+	case imageReplyOf(err) == replyTechnical:
+		return "technical", 2
 	case errors.Is(err, errImageParametersOnly):
 		return "tool_parameters", 3
 	case errors.Is(err, errImageToolNotInvoked):
@@ -240,6 +253,9 @@ func (b *imageRetryBudget) next(ctx context.Context, err error, retry bool) erro
 		return nil
 	}
 	if !b.enabled || !retry {
+		if !b.enabled && retry && imageReplyOf(err) == replyTechnical {
+			imageTimingFrom(ctx).add("technical_retry_disabled", 1)
+		}
 		return err
 	}
 	class, limit := imageRetryClass(err)

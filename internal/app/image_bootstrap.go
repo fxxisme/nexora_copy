@@ -14,9 +14,13 @@ import (
 	"time"
 
 	http "github.com/bogdanfinn/fhttp"
+	"golang.org/x/net/html"
 )
 
-const imageBootstrapTTL = 10 * time.Minute
+const (
+	imageBootstrapTTL       = 10 * time.Minute
+	maxBootstrapScriptBytes = 64 << 10
+)
 
 type forbiddenKind uint8
 
@@ -95,7 +99,7 @@ func (kind forbiddenKind) label() string {
 	case forbiddenBlock:
 		return "上游明确拦截访问"
 	case forbiddenHTML:
-		return "上游拒绝访问（HTML 页面，原因未明）"
+		return "上游请求失败"
 	default:
 		return "上游拒绝访问"
 	}
@@ -106,25 +110,29 @@ func (e *bootstrapResponseError) reason() string {
 	case http.StatusForbidden:
 		code, _ := accountResponseFields(e.body)
 		if httpAccountReason(e.status, code, "") == reasonAuth {
-			return "公开首页认证被拒绝"
+			return "首页认证被拒绝"
 		}
 		return classifyForbidden(e.body).label()
 	case http.StatusUnauthorized:
-		return "公开首页认证被拒绝"
+		return "首页认证被拒绝"
 	case http.StatusTooManyRequests:
-		return "公开首页请求限流"
+		return "首页请求限流"
 	default:
-		return "公开首页请求失败"
+		return "首页请求失败"
 	}
 }
 
-// One public homepage per server. Never retain a client, HTTP response, cookie
-// jar or session. Each caller still runs its own authenticated checks.
+type imageBootstrapEntry struct {
+	expires time.Time
+	scripts []string
+	build   string
+}
+
+// All accounts on this server share one snapshot of public resources.
+// Authentication, HTML and cookies belong to the requesting client only.
 type imageBootstrapCache struct {
 	mu           sync.Mutex
-	expires      time.Time
-	scripts      []string
-	build        string
+	entry        imageBootstrapEntry
 	pending      *bootstrapFlight
 	blockedUntil map[[32]byte]time.Time
 	nextSweep    time.Time
@@ -185,6 +193,9 @@ type bootstrapFlight struct {
 // a refusal page. Publish the cooldown before waking waiters on this route.
 func (cache *imageBootstrapCache) fetch(ctx context.Context, client *UpstreamClient) (time.Duration, error) {
 	ttl, err := client.fetchBootstrap(ctx, true)
+	if err != nil {
+		imageTimingFrom(ctx).add("bootstrap_fetch_failed", 1)
+	}
 	var home *bootstrapResponseError
 	if errors.As(err, &home) && (home.status == http.StatusForbidden || home.status == http.StatusUnauthorized) {
 		err = imageFailureAt(imageBeforeSubmit, "bootstrap", err)
@@ -197,10 +208,11 @@ func (cache *imageBootstrapCache) fetch(ctx context.Context, client *UpstreamCli
 }
 
 func (cache *imageBootstrapCache) load(ctx context.Context, client *UpstreamClient) error {
+	metrics := imageTimingFrom(ctx)
 	if cache == nil {
+		metrics.add("bootstrap_cache_disabled", 1)
 		return client.bootstrapWithRetry(ctx, true)
 	}
-	metrics := imageTimingFrom(ctx)
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -210,11 +222,17 @@ func (cache *imageBootstrapCache) load(ctx context.Context, client *UpstreamClie
 			cache.mu.Unlock()
 			return errImageAccessCooldown
 		}
-		if time.Now().Before(cache.expires) {
-			client.scriptSources, client.dataBuild = slices.Clone(cache.scripts), cache.build
-			cache.mu.Unlock()
-			metrics.add("bootstrap_cache_hits", 1)
-			return nil
+		miss := "bootstrap_miss_absent"
+		if entry := cache.entry; !entry.expires.IsZero() {
+			if remaining := time.Until(entry.expires); remaining > 0 {
+				cache.mu.Unlock()
+				client.scriptSources, client.dataBuild = slices.Clone(entry.scripts), entry.build
+				metrics.add("bootstrap_cache_hits", 1)
+				metrics.minDuration("bootstrap_remaining_ms", remaining)
+				return nil
+			}
+			cache.entry = imageBootstrapEntry{}
+			miss = "bootstrap_miss_expired"
 		}
 		if flight := cache.pending; flight != nil {
 			cache.mu.Unlock()
@@ -234,6 +252,7 @@ func (cache *imageBootstrapCache) load(ctx context.Context, client *UpstreamClie
 				if cache.cooling(client.proxyRoute) {
 					return errImageAccessCooldown
 				}
+				metrics.add("bootstrap_miss_unshared", 1)
 				_, err := cache.fetch(ctx, client)
 				return err
 			}
@@ -244,15 +263,22 @@ func (cache *imageBootstrapCache) load(ctx context.Context, client *UpstreamClie
 		cache.pending = flight
 		cache.mu.Unlock()
 
+		metrics.add(miss, 1)
 		ttl, err := cache.fetch(ctx, client)
 		var scripts []string
-		if ttl > 0 && ctx.Err() == nil {
+		if err == nil && ttl > 0 && ctx.Err() == nil {
 			scripts = publicBootstrapScripts(client.scriptSources, client.dataBuild)
+			if len(scripts) == 0 {
+				metrics.add("bootstrap_skip_resources", 1)
+			}
 		}
 		cache.mu.Lock()
 		if len(scripts) > 0 {
-			cache.scripts, cache.build = scripts, strings.Clone(client.dataBuild)
-			cache.expires = time.Now().Add(ttl)
+			cache.entry = imageBootstrapEntry{
+				scripts: scripts, build: strings.Clone(client.dataBuild), expires: time.Now().Add(ttl),
+			}
+			metrics.add("bootstrap_cache_stores", 1)
+			metrics.minDuration("bootstrap_ttl_ms", ttl)
 		} else {
 			flight.solo = ctx.Err() == nil
 		}
@@ -268,12 +294,12 @@ func (cache *imageBootstrapCache) load(ctx context.Context, client *UpstreamClie
 
 // Only public resource metadata is shared. An upstream freshness limit can
 // shorten the local lifetime, and a cache hit never restarts that lifetime.
-func publicBootstrapTTL(headers http.Header, now time.Time) time.Duration {
+func publicBootstrapTTL(headers http.Header, now time.Time) (time.Duration, string) {
 	for _, value := range headers.Values("Vary") {
 		for field := range strings.SplitSeq(value, ",") {
 			switch strings.ToLower(strings.TrimSpace(field)) {
-			case "*", "cookie", "authorization":
-				return 0
+			case "*", "cookie", "authorization", "oai-device-id", "oai-did", "oai-session-id", "chatgpt-account-id":
+				return 0, "bootstrap_skip_vary"
 			}
 		}
 	}
@@ -281,7 +307,7 @@ func publicBootstrapTTL(headers http.Header, now time.Time) time.Duration {
 	if raw := headers.Get("Age"); raw != "" {
 		seconds, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 31)
 		if err != nil {
-			return 0
+			return 0, "bootstrap_skip_invalid_ttl"
 		}
 		age = time.Duration(seconds) * time.Second
 	}
@@ -293,13 +319,13 @@ func publicBootstrapTTL(headers http.Header, now time.Time) time.Duration {
 	for _, value := range headers.Values("Cache-Control") {
 		for part := range strings.SplitSeq(value, ",") {
 			key, raw, _ := strings.Cut(part, "=")
-			switch strings.ToLower(strings.TrimSpace(key)) {
+			switch directive := strings.ToLower(strings.TrimSpace(key)); directive {
 			case "no-store", "private", "no-cache":
-				return 0
+				return 0, "bootstrap_skip_" + strings.ReplaceAll(directive, "-", "_")
 			case "max-age", "s-maxage":
 				seconds, err := strconv.ParseUint(strings.Trim(strings.TrimSpace(raw), `"`), 10, 31)
 				if err != nil {
-					return 0
+					return 0, "bootstrap_skip_invalid_ttl"
 				}
 				hasMaxAge = true
 				ttl = min(ttl, time.Duration(seconds)*time.Second-age)
@@ -309,11 +335,53 @@ func publicBootstrapTTL(headers http.Header, now time.Time) time.Duration {
 	if raw := headers.Get("Expires"); !hasMaxAge && raw != "" {
 		expires, err := stdhttp.ParseTime(raw)
 		if err != nil {
-			return 0
+			return 0, "bootstrap_skip_invalid_ttl"
 		}
 		ttl = min(ttl, expires.Sub(now))
 	}
-	return max(0, ttl)
+	if ttl <= 0 {
+		return 0, "bootstrap_skip_stale"
+	}
+	return ttl, ""
+}
+
+// Root version and sequence are distinct from script path markers. Only
+// record comparison outcomes; don't persist HTML or untrusted attributes.
+func observeHomepageVersion(metrics *imageTimings, page string) {
+	if metrics == nil {
+		return
+	}
+	z := html.NewTokenizer(strings.NewReader(page[:min(len(page), 16<<10)]))
+	var version, build string
+	for {
+		kind := z.Next()
+		if kind == html.ErrorToken {
+			break
+		}
+		if kind != html.StartTagToken {
+			continue
+		}
+		tag := z.Token()
+		if tag.Data == "html" {
+			for _, attr := range tag.Attr {
+				switch attr.Key {
+				case "data-build":
+					version = strings.TrimSpace(attr.Val)
+				case "data-seq":
+					build = strings.TrimSpace(attr.Val)
+				}
+			}
+		}
+		break
+	}
+	switch {
+	case (version != "" && version != defaultClientVersion) || (build != "" && build != defaultClientBuild):
+		metrics.add("bootstrap_version_mismatch", 1)
+	case version == "" || build == "":
+		metrics.add("bootstrap_version_unknown", 1)
+	default:
+		metrics.add("bootstrap_version_match", 1)
+	}
 }
 
 var publicBuildMarker = regexp.MustCompile(`^[a-zA-Z0-9_./-]{0,256}$`)
@@ -325,8 +393,10 @@ func publicBootstrapScripts(sources []string, build string) []string {
 		return nil
 	}
 	scripts := make([]string, len(sources))
+	total := 0
 	for i, src := range sources {
-		if len(src) > 2048 || strings.ContainsAny(src, "?#\\") {
+		total += len(src)
+		if total > maxBootstrapScriptBytes || len(src) > 2048 || strings.ContainsAny(src, "?#\\") {
 			return nil
 		}
 		u, err := url.Parse(src)

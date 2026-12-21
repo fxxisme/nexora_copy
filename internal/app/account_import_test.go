@@ -259,13 +259,13 @@ func TestAsyncImportReturnsBeforeRefreshAndFinishesMerge(t *testing.T) {
 	if rows := s.store.LoadAccounts(); len(rows) != 2 || rows[1].AccessToken != "other" {
 		t.Fatal("new row not committed before return")
 	}
-	if a, ok, _ := s.store.AccountByEmail(email); !ok || a.AccessToken != "old" {
-		t.Fatal("unverified replacement overwrote original account")
+	if a, ok, _ := s.store.AccountByEmail(email); !ok || a.AccessToken != "test-private" || a.Status != AccountActive || a.LastRefreshAt != "" {
+		t.Fatal("existing account not updated before quota refresh")
 	}
 	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(5 * time.Millisecond) {
 		p, ok := s.accountRefreshJobs.get(start.ID)
 		if ok && p.Processed > 0 {
-			if p.Done || p.Processed != 1 || p.Import == nil || p.Import.Duplicates != 1 {
+			if p.Done || p.Processed != 1 || p.Import == nil || p.Import.Duplicates != 1 || p.Import.Merged != 1 {
 				t.Fatal("invalid intermediate counts")
 			}
 			break
@@ -276,8 +276,8 @@ func TestAsyncImportReturnsBeforeRefreshAndFinishesMerge(t *testing.T) {
 	}
 	close(gate)
 	waitImportCleared(t, s, start.ID)
-	if a, ok, _ := s.store.AccountByEmail(email); !ok || a.AccessToken != "old" {
-		t.Fatal("failed refresh replaced existing account")
+	if a, ok, _ := s.store.AccountByEmail(email); !ok || a.AccessToken != "test-private" || a.Status != AccountActive || a.LastRefreshError == "" {
+		t.Fatal("transient failure rolled back the import or lost its diagnostic")
 	}
 }
 
@@ -379,6 +379,33 @@ func TestImportDeduplicatesByEmailNotToken(t *testing.T) {
 	}
 }
 
+func TestImportStoresSelectedWorkspaceBeforeRefresh(t *testing.T) {
+	const email = "user@example.com"
+	for _, tc := range []struct{ name, fields, want string }{
+		{"token only", "", "token-workspace"},
+		{"nested", `,"credentials":{"account_id":"stored"}`, "stored"},
+		{"explicit", `,"chatgpt_account_id":"selected","credentials":{"account_id":"other"}`, "selected"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := importSafetyServer(t, "sqlite", email)
+			token := codexWorkspaceTestToken("token-workspace", "free")
+			body := fmt.Sprintf(`{"accounts":[{"access_token":%q,"email":%q%s}]}`, token, email, tc.fields)
+			resume := holdImport(t, s, body)
+			a, ok, err := s.store.AccountByEmail(email)
+			result := importSafetyResult(t, s, resume())
+			if err != nil || !ok || ptrString(a.AccountID) != tc.want || result.Refreshed != 1 {
+				t.Fatalf("stored workspace=%q refreshed=%d err=%v", ptrString(a.AccountID), result.Refreshed, err)
+			}
+			replacement := fmt.Sprintf(`{"tokens":[%q]}`, codexWorkspaceTestToken("new-token-default", "free"))
+			result = importSafetyResult(t, s, importSafetyRequest(s, "compact=1", replacement))
+			updated, ok, err := s.store.AccountByEmail(email)
+			if err != nil || !ok || updated.ID != a.ID || ptrString(updated.AccountID) != tc.want || result.Refreshed != 1 {
+				t.Fatalf("replacement lost selected workspace: %q, err=%v", ptrString(updated.AccountID), err)
+			}
+		})
+	}
+}
+
 func TestImportKeepsHistoricalRowsAndRestrictedStatus(t *testing.T) {
 	email := "owner@example.com"
 	for _, status := range []AccountStatus{AccountDisabled, AccountBanned} {
@@ -477,7 +504,7 @@ func TestStandaloneExportCredentialsRoundTrip(t *testing.T) {
 					t.Fatal("progress endpoint exposed export credentials")
 				}
 			}
-			// Cancel only the profile refresh to verify persistence without any
+			// Cancel only the quota refresh to verify persistence without any
 			// real upstream request or use of the supplied user's credentials.
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()

@@ -97,6 +97,7 @@ type Account struct {
 	EmailPassword             *string             `json:"email_password,omitempty"`
 	RefreshToken              *string             `json:"refresh_token,omitempty"`
 	HasRefreshToken           *bool               `json:"has_refresh_token,omitempty"` // Computed for compact account pages only.
+	RefreshTokenIssue         string              `json:"refresh_token_issue,omitempty"`
 	IDToken                   *string             `json:"id_token,omitempty"`
 	AccountID                 *string             `json:"account_id,omitempty"`
 	ExpiresAt                 any                 `json:"expires_at,omitempty"`

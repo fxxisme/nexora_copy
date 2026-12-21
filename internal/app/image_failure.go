@@ -74,46 +74,37 @@ func imageQueueDeadline(err error, code, stage string, started time.Time) error 
 }
 
 type imageTextReplyError struct {
-	message    string
-	blocked    bool
-	toolFailed bool
+	message string
+	kind    imageReplyKind
 }
 
 func (e *imageTextReplyError) Error() string {
-	if e.blocked {
+	switch e.kind {
+	case replyPolicy:
 		return publicImageRejected
+	case replyQuota, replyRate:
+		// The account cooldown parser needs the reset time in the reply.
+		return cleanImageMessage(e.message)
 	}
 	return publicImageFailed
 }
 
 func imageBlockedReply(message string) error {
-	return &imageTextReplyError{message: strings.TrimSpace(message), blocked: true}
+	return &imageTextReplyError{message: strings.TrimSpace(message), kind: replyPolicy}
 }
 
 func isImageBlockedReply(err error) bool {
-	var reply *imageTextReplyError
-	return errors.As(err, &reply) && reply.blocked
+	return imageReplyOf(err) == replyPolicy
 }
 
 func imageTextReplyFailure(message string) error {
 	message = strings.TrimSpace(message)
-	if isImageQuotaMessage(message) {
-		return errors.New(cleanImageMessage(message))
-	}
-	// Capability messages ("I can't generate images in this chat") are not
-	// evidence of moderation. Prefer structured refusals, then explicit policy text.
-	lower := strings.ToLower(message)
-	for _, marker := range []string{"content policy", "content_policy_violation", "safety policy", "safety guardrails", "内容政策", "内容安全策略", "防护限制", "內容政策", "防護限制"} {
-		if strings.Contains(lower, marker) {
-			return imageBlockedReply(message)
-		}
-	}
-	return &imageTextReplyError{message: message}
+	return &imageTextReplyError{message: message, kind: classifyImageReply(message)}
 }
 
 func isImageTextReplyFailure(err error) bool {
-	var textErr *imageTextReplyError
-	return errors.Is(err, errImageToolNotInvoked) || errors.As(err, &textErr)
+	kind := imageReplyOf(err)
+	return errors.Is(err, errImageToolNotInvoked) || (kind != "" && !kind.limit())
 }
 
 func imageEditInputErrorDetails(err error) v1ErrorDetail {
@@ -168,10 +159,12 @@ func isImagePrepareRejection(err error) bool {
 
 func imageGenerationErrorDetails(err error) v1ErrorDetail {
 	detail := classifyImageGenerationError(err)
-	// Keep the upstream quota classification in admin logs only. Clients
-	// still get a retryable 429, distinct from their own balance (402).
-	if detail.Code == "insufficient_quota" {
+	// Only management logs expose the more granular upstream diagnoses.
+	switch detail.Code {
+	case "insufficient_quota":
 		detail.Type, detail.Code = "rate_limit_error", "rate_limit_exceeded"
+	case "upstream_image_technical_error", "upstream_image_tool_failed":
+		detail.Code = "upstream_image_task_error"
 	}
 	return detail
 }
@@ -181,6 +174,14 @@ func imageQuotaFailure() v1ErrorDetail {
 		Status: http.StatusTooManyRequests, Type: "insufficient_quota",
 		Code: "insufficient_quota", Message: imageSimilarityMessage,
 	}
+}
+
+func imageRateFailure() v1ErrorDetail {
+	return v1ErrorDetail{Status: http.StatusTooManyRequests, Type: "rate_limit_error", Code: "rate_limit_exceeded", Message: publicImageRateLimit}
+}
+
+func imagePolicyFailure() v1ErrorDetail {
+	return v1ErrorDetail{Status: http.StatusBadRequest, Type: "invalid_request_error", Code: "content_policy_violation", Message: publicImageRejected}
 }
 
 func classifyImageGenerationError(err error) v1ErrorDetail {
@@ -209,11 +210,7 @@ func classifyImageGenerationError(err error) v1ErrorDetail {
 		case reasonQuota:
 			return imageQuotaFailure()
 		case reasonRate:
-			detail.Status = http.StatusTooManyRequests
-			detail.Type = "rate_limit_error"
-			detail.Code = "rate_limit_exceeded"
-			detail.Message = publicImageRateLimit
-			return detail
+			return imageRateFailure()
 		default:
 			// Account authorization and identity details are internal pool
 			// decisions. They must not be exposed when every retry is spent.
@@ -228,7 +225,20 @@ func classifyImageGenerationError(err error) v1ErrorDetail {
 		detail.Code = "no_image_generated"
 		return detail
 	}
-	if isImageTextReplyFailure(err) && !isImageBlockedReply(err) {
+	switch imageReplyOf(err) {
+	case replyQuota:
+		return imageQuotaFailure()
+	case replyRate:
+		return imageRateFailure()
+	case replyPolicy:
+		return imagePolicyFailure()
+	case replyToolFailed:
+		detail.Code = "upstream_image_tool_failed"
+		return detail
+	case replyTechnical:
+		detail.Code = "upstream_image_technical_error"
+		return detail
+	case replyText:
 		detail.Code = "upstream_image_task_error"
 		return detail
 	}
@@ -239,21 +249,23 @@ func classifyImageGenerationError(err error) v1ErrorDetail {
 		detail.Message = publicImagePrepareRejected
 		return detail
 	}
+	var upstreamError *upstreamStatusError
+	if errors.As(err, &upstreamError) && upstreamError.StatusCode == http.StatusTooManyRequests {
+		code, text := accountResponseFields(upstreamError.Body)
+		if code == "insufficient_quota" || classifyImageReply(text) == replyQuota {
+			return imageQuotaFailure()
+		}
+		return imageRateFailure()
+	}
 	message := strings.ToLower(err.Error())
+	if strings.Contains(message, "content policy") || strings.Contains(message, "content_policy") || strings.Contains(message, "safety policy") {
+		return imagePolicyFailure()
+	}
 	if isImageQuotaMessage(message) || strings.Contains(message, "图片额度") ||
 		(strings.Contains(message, "no available") && strings.Contains(message, "image quota")) {
 		return imageQuotaFailure()
 	}
-	if isImageBlockedReply(err) || strings.Contains(message, "content policy") ||
-		strings.Contains(message, "content_policy") || strings.Contains(message, "safety policy") {
-		detail.Status = http.StatusBadRequest
-		detail.Type = "invalid_request_error"
-		detail.Code = "content_policy_violation"
-		detail.Message = publicImageRejected
-		return detail
-	}
 	var networkError net.Error
-	var upstreamError *upstreamStatusError
 	if errors.Is(err, context.DeadlineExceeded) ||
 		strings.Contains(message, "context deadline exceeded") || strings.Contains(message, "i/o timeout") ||
 		strings.Contains(message, "timed out") ||
