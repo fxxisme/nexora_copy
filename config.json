@@ -6,7 +6,7 @@
     "model": "",
     "prompt": ""
   },
-  "auto_remove_invalid_accounts": true,
+  "auto_remove_invalid_accounts": false,
   "auto_remove_rate_limited_accounts": false,
   "backup": {
     "access_key_id": "",
@@ -34,15 +34,19 @@
     "secret_access_key": ""
   },
   "base_url": "",
-  "cleanup_protect_gallery": false,
-  "cleanup_protect_user_images": false,
   "global_system_prompt": "",
   "image_account_concurrency": 1,
+  "image_account_remote_preflight": true,
+  "image_account_retries": 2,
+  "image_batch_concurrency": 3,
+  "image_candidate_limit": 20,
   "image_poll_initial_wait_secs": 0,
   "image_poll_interval_secs": 4,
-  "image_poll_timeout_secs": 120,
-  "image_retention_days": 15,
-  "image_upload_timeout_secs": 120,
+  "image_poll_timeout_secs": 300,
+  "image_queue_timeout_secs": 0,
+  "image_result_timeout_secs": 300,
+  "image_success_cooldown_secs": 0,
+  "image_upload_timeout_secs": 300,
   "log_levels": [
     "error",
     "info",

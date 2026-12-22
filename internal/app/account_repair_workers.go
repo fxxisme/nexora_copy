@@ -178,9 +178,9 @@ func (r repairRTStatus) partial() bool {
 func (r repairRTStatus) message() string {
 	switch r {
 	case repairRTMissing:
-		return "自动授权未获取 RT，需本人重新授权"
+		return "自动授权完成，本次未获取 RT"
 	case repairRTInvalid:
-		return "RT 已失效，需本人重新授权"
+		return "自动授权完成，原 RT 已失效"
 	case repairRTRetry:
 		return "RT 刷新未确认，保留原记录等待复查"
 	case repairRTUpdated:
