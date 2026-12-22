@@ -167,3 +167,84 @@ func (s *registerService) saveRegisteredAccountAndCompleteCredentials(ctx contex
 	s.appendLog(fmt.Sprintf("[任务%d] %s 密码和 2FA 已补全并保存", index, email), "green")
 	return nil
 }
+
+func (s *registerService) accountsForEmail(email string) []Account {
+	if s == nil || s.server == nil || s.server.store == nil {
+		return nil
+	}
+	items, _ := s.server.store.selectedAccounts(context.Background(), []string{normalizeAccountEmail(email)})
+	return items
+}
+
+func (s *registerService) importRegisterAccount(rec map[string]any) error {
+	if s == nil || s.server == nil || s.server.store == nil {
+		return errors.New("account store unavailable")
+	}
+	token := strings.TrimSpace(strAny(rec["access_token"], strAny(rec["accessToken"], "")))
+	if token == "" {
+		return errors.New("access token missing")
+	}
+	source := strings.TrimSpace(strAny(rec["source_type"], "web"))
+	if source == "" {
+		source = "web"
+	}
+	next := accountFromRecord(token, source, rec)
+	err := s.server.store.updateIdentities([]Account{next}, func(accounts []Account) []Account {
+		for i, account := range accounts {
+			if accountEmailKey(account.Email) != "" && accountEmailKey(account.Email) == accountEmailKey(next.Email) {
+				// Recheck the current row under lock: registration defaults are
+				// not evidence that an existing restriction or factor changed.
+				if account.Status == AccountDisabled || account.Status == AccountBanned {
+					next.Status = account.Status
+				}
+				if account.PasswordStatus == "confirmed" && ptrString(account.Password) != "" && ptrString(next.Password) == ptrString(account.Password) {
+					next.PasswordStatus = "confirmed"
+				}
+				if account.MFAStatus == "enabled" && ptrString(account.MFASecret) != "" && next.MFAStatus != "enabled" {
+					next.MFASecret, next.MFAStatus = account.MFASecret, account.MFAStatus
+				}
+				account.AccessToken = token
+				mergeAccount(&account, next)
+				accounts[i] = account
+				return accounts
+			}
+		}
+		return append(accounts, next)
+	})
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+// Durable token import is the registration success boundary. Password, MFA,
+// quota and promo refresh are follow-up work and never delay that counter.
+func (s *registerService) refreshRegisteredAccountAsync(_ context.Context, accessToken, email string, index int) {
+	if s.server == nil || s.server.store == nil || strings.TrimSpace(accessToken) == "" {
+		return
+	}
+	go func() {
+		// Registration/repair jobs are cancelled as soon as their workers drain.
+		// The account is already persisted at this point, so its quota and promo
+		// refresh must have an independent bounded context instead of inheriting
+		// the completed job's cancellation.
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+		current, ok, err := s.server.store.resolveAccount(Account{Email: &email, AccessToken: accessToken})
+		if err != nil || !ok || current.AccessToken != accessToken {
+			return
+		}
+		if err := s.server.refreshAccountInfo(ctx, current); err != nil {
+			s.appendLog(fmt.Sprintf("[任务%d] %s 账号已保存，后台刷新状态暂未成功: %s", index, email, accountFailureReason(err)), "yellow")
+			return
+		}
+		if account, ok, _ := s.server.store.AccountByID(current.ID); ok {
+			label := firstNonEmpty(account.TrialPromoLabel, "未判定")
+			s.appendLog(fmt.Sprintf("[任务%d] %s 优惠检查: %s", index, email, label), "yellow")
+		}
+	}()
+}
+
+func (s *registerService) completeRecoveredRegisterAccount(ctx context.Context, provider registerProvider, mailbox *registerMailbox, password string, tokens map[string]any, index int) error {
+	return s.saveRegisteredAccountAndCompleteCredentials(ctx, provider, mailbox, password, tokens, index)
+}
