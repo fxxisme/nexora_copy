@@ -72,6 +72,7 @@ type registerSession struct {
 	sentinelSOToken                string
 	browser                        string
 	lastAuthorizeLanding           string
+	lastAuthorizeURL               string
 	registerOTPURL                 string
 	lastAuthorizeDebug             registerFlowDebug
 	lastValidateOTPDebug           registerFlowDebug
@@ -88,6 +89,7 @@ type registerSession struct {
 
 type registerAuthRetryKey struct{}
 type registerCallbackRetryKey struct{}
+type registerNoRedirectKey struct{}
 
 var errRegisterMFASecretMissing = errors.New("重新授权需要 2FA，账号未保存密钥；请补录原 2FA 密钥后重试")
 
@@ -103,6 +105,7 @@ func resetRegisterAuthSession(s *registerSession) error {
 	s.accessFlowID = uuid4()
 	s.documentNavigationID = uuid4()
 	s.lastAuthorizeLanding = ""
+	s.lastAuthorizeURL = ""
 	s.registerOTPURL = ""
 	s.lastAuthorizeDebug = registerFlowDebug{}
 	s.lastValidateOTPDebug = registerFlowDebug{}
@@ -514,7 +517,15 @@ func (s *registerSession) doBytesOnce(ctx context.Context, method, rawURL string
 		req.Header.Set("Content-Type", "application/json")
 	}
 	removeRegisterInternalHeaders(req.Header)
-	resp, err := s.client.Do(req)
+	client := s.client
+	if noRedirect, _ := ctx.Value(registerNoRedirectKey{}).(bool); noRedirect {
+		singleRequest := *client
+		singleRequest.CheckRedirect = func(*stdhttp.Request, []*stdhttp.Request) error {
+			return stdhttp.ErrUseLastResponse
+		}
+		client = &singleRequest
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, s.diagnoseProxyError(registerDialFailedBeforeWrite(err, written.Load()))
 	}
@@ -936,9 +947,10 @@ func shouldDisableRegisterCurlImpersonate(err error) bool {
 }
 
 func isRegisterCloudflareChallenge(status int, lowerBody string) bool {
-	if status != 403 && status != 503 {
-		return false
-	}
+	return (status == 403 || status == 503) && isRegisterCloudflareChallengeDocument(lowerBody)
+}
+
+func isRegisterCloudflareChallengeDocument(lowerBody string) bool {
 	return strings.Contains(lowerBody, "<title>just a moment") ||
 		strings.Contains(lowerBody, "<title>attention required! | cloudflare") ||
 		strings.Contains(lowerBody, "cf-chl-") ||
@@ -1135,18 +1147,39 @@ func (s *registerSession) platformAuthorize(ctx context.Context, deviceID, email
 	return s.platformAuthorizeWithHint(ctx, deviceID, email, "signup")
 }
 
-func (s *registerSession) platformAuthorizeForRegistration(ctx context.Context, deviceID, email string) (string, bool, error) {
+func (s *registerSession) platformAuthorizeForRegistration(ctx context.Context, deviceID, email string) (string, error) {
 	verifier, err := s.platformAuthorizeRetry(ctx, deviceID, email, "signup", true)
 	if err != nil {
-		return "", false, err
+		return "", err
 	}
-	if strings.HasPrefix(s.lastAuthorizeLanding, "signup path=/create-account/password") {
-		return verifier, false, nil
+	switch {
+	case s.lastAuthorizeLanding == "signup path=/create-account/password":
+		// 老流程：服务端直接落到密码注册页。
+	case strings.HasPrefix(s.lastAuthorizeLanding, "verification path=/email-verification"):
+		// 新流程：服务端先停在邮箱验证过场页。同一会话直接打开密码注册页，
+		// 提交密码后再走 sendOTP/validateOTP。
+		passwordURL := registerAuthBase + "/create-account/password"
+		if token := registerAuthPageToken(s.lastAuthorizeURL); token != "" {
+			passwordURL += "?auth_page=" + url.QueryEscape(token)
+		}
+		if err := s.visitRegisterPasswordPage(ctx, passwordURL); err != nil {
+			return "", fmt.Errorf("打开密码注册页失败（%s）: %w", s.lastAuthorizeLanding, err)
+		}
+		s.lastAuthorizeLanding = "signup path=/create-account/password"
+	default:
+		return "", registerPasswordStepUnavailableError{
+			message: fmt.Sprintf("上游未进入密码注册页（%s）", s.lastAuthorizeLanding),
+		}
 	}
-	if strings.HasPrefix(s.lastAuthorizeLanding, "verification path=") || strings.HasPrefix(s.lastAuthorizeLanding, "choice path=") || strings.HasPrefix(s.lastAuthorizeLanding, "login path=") {
-		return verifier, true, nil
+	return verifier, nil
+}
+
+func registerAuthPageToken(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return ""
 	}
-	return "", false, fmt.Errorf("授权未进入明确的注册步骤: %s", s.lastAuthorizeLanding)
+	return strings.TrimSpace(u.Query().Get("auth_page"))
 }
 
 func (s *registerSession) platformAuthorizeEmailOTP(ctx context.Context, deviceID, email string) (string, error) {
@@ -1270,6 +1303,7 @@ func (s *registerSession) platformAuthorizeOnce(ctx context.Context, deviceID, e
 		finalURL = resp.Request.URL.String()
 	}
 	s.lastAuthorizeLanding = authorizeLandingSummary(finalURL, text)
+	s.lastAuthorizeURL = finalURL
 	if !includeLoginHint {
 		s.lastAuthorizeLanding += " no-login-hint"
 	}
@@ -1850,7 +1884,14 @@ func (s *registerSession) visitAuthPage(ctx context.Context, rawURL, referer str
 	if referer == "" {
 		referer = registerAuthBase + "/email-verification"
 	}
-	_, _, err := s.requestTextResponse(ctx, stdhttp.MethodGet, rawURL, map[string]string{
+	headers := s.registerAuthPageHeaders(referer)
+	headers["X-Curl-Follow-Redirect"] = "1"
+	_, _, err := s.requestTextResponse(ctx, stdhttp.MethodGet, rawURL, headers, nil, 200)
+	return err
+}
+
+func (s *registerSession) registerAuthPageHeaders(referer string) map[string]string {
+	return map[string]string{
 		"Accept":                      "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
 		"DNT":                         "1",
 		"Referer":                     referer,
@@ -1865,9 +1906,7 @@ func (s *registerSession) visitAuthPage(ctx context.Context, rawURL, referer str
 		"Sec-Fetch-Site":              "same-origin",
 		"Sec-Fetch-User":              "?1",
 		"Upgrade-Insecure-Requests":   "1",
-		"X-Curl-Follow-Redirect":      "1",
-	}, nil, 200)
-	return err
+	}
 }
 
 func (s *registerSession) createAccount(ctx context.Context, deviceID string, profile registerProfileConfig) (string, error) {
@@ -2429,16 +2468,9 @@ func (s *registerService) probePasswordSignup(ctx context.Context, cfg RegisterC
 		s.bindRegisterProxyAPI(session, cfg, 0)
 	}
 	probeEmail := "registration-probe-" + randomToken(12) + "@example.com"
-	_, resume, err := provider.Session().platformAuthorizeForRegistration(ctx, uuid4(), probeEmail)
+	_, err = provider.Session().platformAuthorizeForRegistration(ctx, uuid4(), probeEmail)
 	if err != nil {
 		return fmt.Errorf("密码注册步骤预检失败: %w", err)
-	}
-	landing := ""
-	if rs, ok := provider.Session().(*registerSession); ok {
-		landing = rs.lastAuthorizeLanding
-	}
-	if resume && !strings.HasPrefix(landing, "verification path=") {
-		return registerPasswordStepUnavailableError{message: "授权未进入支持密码注册的步骤；未领取邮箱或创建账号"}
 	}
 	return nil
 }
@@ -2643,11 +2675,9 @@ func (s *registerService) runRegisterJob(ctx context.Context) {
 			goto finish
 		}
 	}
-	// Pending accounts use the login path, so a new-account password-step probe
-	// must not block their recovery before a mailbox can be examined.
-	if s.passwordStepProbe != nil && len(cfg.RecoveryEmails) == 0 {
+	if s.passwordStepProbe != nil {
 		if err := s.passwordStepProbe(ctx, cfg); err != nil {
-			s.appendLog("注册任务停止："+err.Error(), "red")
+			s.appendLog("注册任务停止（未领取邮箱）："+err.Error(), "red")
 			goto finish
 		}
 	}
@@ -2688,15 +2718,23 @@ func (s *registerService) runRegisterJob(ctx context.Context) {
 				if err != nil {
 					result.Message = fmt.Sprintf("[任务%d] %s", jobIndex, err.Error())
 					var recoveryErr registerRecoveryRequiredError
+					var passwordStepErr registerPasswordStepUnavailableError
 					result.Skipped = errors.As(err, &recoveryErr)
-					result.Stop = shouldStopForRegisterCapacityExhausted(err)
-					if result.Skipped {
+					switch {
+					case result.Skipped:
 						result.Counted = false
-					} else if result.Stop {
+					case shouldStopForRegisterCapacityExhausted(err):
+						result.Stop = true
 						result.StopReason = "邮箱 provider 暂无可用资源"
 						result.Counted = false
-					} else if !tokenSaved {
-						s.recordFailure(snapshot.Stats.JobID, jobIndex, err)
+					default:
+						if errors.As(err, &passwordStepErr) {
+							result.Stop = true
+							result.StopReason = "上游未提供密码注册步骤"
+						}
+						if !tokenSaved {
+							s.recordFailure(snapshot.Stats.JobID, jobIndex, err)
+						}
 					}
 				}
 				// Token success has already been counted. The terminal event
@@ -3051,15 +3089,12 @@ func (s *registerService) runRegisterTask(ctx context.Context, cfg RegisterConfi
 		return false, registerRecoveryRequiredError{message: fmt.Sprintf("%s 可在号池的注册待修复区域接续登录并设置 2FA", email)}
 	}
 	fail := func(err error) (bool, error) {
-		reason := err.Error()
-		if email != "" {
-			reason = fmt.Sprintf("%s: %s", email, reason)
-		}
-		provider.MarkFailed(mailbox, reason)
+		reason := fmt.Errorf("%s: %w", email, err)
+		provider.MarkFailed(mailbox, reason.Error())
 		if isRegisterContextCanceled(err) {
 			return false, err
 		}
-		return false, errors.New(reason)
+		return false, reason
 	}
 	password := cfg.FixedPassword
 	if strings.TrimSpace(password) == "" {
@@ -3067,32 +3102,13 @@ func (s *registerService) runRegisterTask(ctx context.Context, cfg RegisterConfi
 	}
 	deviceID := uuid4()
 	s.appendLog(fmt.Sprintf("[任务%d] 开始授权注册页", index), "yellow")
-	codeVerifier, resumeRegistration, err := provider.Session().platformAuthorizeForRegistration(ctx, deviceID, email)
+	codeVerifier, err := provider.Session().platformAuthorizeForRegistration(ctx, deviceID, email)
 	if err != nil {
 		return fail(err)
 	}
 	landing := ""
 	if rs, ok := provider.Session().(*registerSession); ok {
 		landing = strings.TrimSpace(rs.lastAuthorizeLanding)
-	}
-	if resumeRegistration && !strings.HasPrefix(landing, "verification path=") {
-		if strings.HasPrefix(landing, "login path=") {
-			savedPassword := s.pendingPasswordForEmail(email)
-			if err := s.recordRecoveryEmail(email, landing); err != nil {
-				return fail(fmt.Errorf("保存待恢复邮箱失败: %w", err))
-			}
-			if savedPassword != "" {
-				s.appendLog(fmt.Sprintf("[任务%d] %s 已有密码记录，保留邮箱供异常修复", index, email), "yellow")
-				return false, registerRecoveryRequiredError{message: fmt.Sprintf("%s 可通过异常修复验证已保存密码并设置 2FA", email)}
-			}
-			if err := s.recoverPendingRegisterAccount(ctx, provider, mailbox, password, route.URL, index); err == nil {
-				return true, nil
-			} else {
-				provider.MarkFailed(mailbox, err.Error())
-				return false, registerRecoveryRequiredError{message: fmt.Sprintf("%s 已进入登录步骤，自动接续失败: %s", email, err)}
-			}
-		}
-		return fail(fmt.Errorf("授权进入 %s，本次未执行创建账号；邮箱可能存在此前未完成的注册状态", landing))
 	}
 	if landing != "" {
 		s.appendLog(fmt.Sprintf("[任务%d] 授权注册页完成[%s]", index, landing), "yellow")
@@ -3101,15 +3117,6 @@ func (s *registerService) runRegisterTask(ctx context.Context, cfg RegisterConfi
 	}
 	if rs, ok := provider.Session().(*registerSession); ok {
 		s.appendLog(fmt.Sprintf("[任务%d] 授权注册页调试[%s]", index, rs.lastAuthorizeDebug.String()), "yellow")
-	}
-	if resumeRegistration {
-		// An email-verification page does not offer password registration.
-		// Use the same continuation as repair, then add a password only after
-		// the account exists and the eligibility endpoint permits it.
-		if err := s.registerWithDeferredPassword(ctx, provider, mailbox, password, index); err != nil {
-			return fail(err)
-		}
-		return true, nil
 	}
 	s.appendLog(fmt.Sprintf("[任务%d] 开始提交注册密码", index), "yellow")
 	if err := s.savePendingPassword(email, password, "提交待确认"); err != nil {
@@ -3232,40 +3239,6 @@ func (s *registerService) runRegisterTask(ctx context.Context, cfg RegisterConfi
 		return fail(err)
 	}
 	return true, nil
-}
-
-func (s *registerService) recoverPendingRegisterAccount(ctx context.Context, provider registerProvider, mailbox *registerMailbox, password, proxyURL string, index int) error {
-	email := strings.TrimSpace(mailbox.Address)
-	if s.pendingPasswordForEmail(email) != "" {
-		s.appendLog(fmt.Sprintf("[任务%d] %s 尝试已保存密码登录", index, email), "yellow")
-		if err := s.resumePendingRegisterAccount(ctx, provider, mailbox, password, index); err == nil {
-			return nil
-		} else {
-			for _, account := range s.accountsForEmail(email) {
-				if strings.EqualFold(ptrString(account.Email), email) {
-					return err
-				}
-			}
-			s.appendLog(fmt.Sprintf("[任务%d] %s 密码登录未完成，改走邮箱验证与密码重置", index, email), "yellow")
-		}
-	}
-	if s.pendingPasswordForEmail(email) == "" {
-		if err := s.savePendingPassword(email, password, "拟用于重置，尚未提交"); err != nil {
-			return fmt.Errorf("保存待重置密码失败: %w", err)
-		}
-	}
-	s.appendLog(fmt.Sprintf("[任务%d] %s 开始浏览器邮箱验证与密码重置", index, email), "yellow")
-	tokens, err := resetPendingRegisterPassword(ctx, provider, mailbox, password, proxyURL)
-	if err != nil {
-		if saveErr := s.savePendingPassword(email, password, "需手动验证密码或重置"); saveErr != nil {
-			return fmt.Errorf("%w; 保存手动接续密码失败: %v", err, saveErr)
-		}
-		return err
-	}
-	if session, ok := provider.Session().(*registerSession); ok {
-		session.passwordConfirmed = true
-	}
-	return s.completeRecoveredRegisterAccount(ctx, provider, mailbox, password, tokens, index)
 }
 
 func shouldFallbackPendingRegistrationToBrowser(err error) bool {
@@ -3436,7 +3409,7 @@ func randomToken(n int) string {
 
 type registerProviderSession interface {
 	platformAuthorize(ctx context.Context, deviceID, email string) (string, error)
-	platformAuthorizeForRegistration(ctx context.Context, deviceID, email string) (string, bool, error)
+	platformAuthorizeForRegistration(ctx context.Context, deviceID, email string) (string, error)
 	platformAuthorizeEmailOTP(ctx context.Context, deviceID, email string) (string, error)
 	authorizeContinue(ctx context.Context, deviceID, email string) error
 	preparePasswordSignup(ctx context.Context, deviceID string) error

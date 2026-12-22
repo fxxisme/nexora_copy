@@ -85,7 +85,11 @@ func (s *registerService) saveRegisteredAccountAndCompleteCredentials(ctx contex
 	if err := s.importRegisterAccount(record); err != nil {
 		return fmt.Errorf("获取令牌成功，但保存注册账号失败: %w", err)
 	}
-	s.appendLog(fmt.Sprintf("[任务%d] %s 注册成功，登录令牌已保存；密码和 2FA 可继续补全", index, email), "green")
+	if passwordStatus == "confirmed" {
+		s.appendLog(fmt.Sprintf("[任务%d] %s 注册成功，密码已确认，登录令牌已保存", index, email), "green")
+	} else {
+		s.appendLog(fmt.Sprintf("[任务%d] %s 注册成功，登录令牌已保存，密码和 2FA 待补全", index, email), "green")
+	}
 	if saved, ok := ctx.Value(registerTokenSavedKey{}).(func()); ok {
 		saved()
 	}

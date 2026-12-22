@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -41,7 +42,7 @@ func (d *registerRedirectDoer) Do(req *fhttp.Request) (*fhttp.Response, error) {
 	return &fhttp.Response{
 		StatusCode: http.StatusOK,
 		Header:     fhttp.Header{},
-		Body:       io.NopCloser(strings.NewReader("<html>create-account/password</html>")),
+		Body:       io.NopCloser(strings.NewReader(`<!doctype html><html><div id="app"></div></html>`)),
 		Request:    req,
 	}, nil
 }
@@ -80,15 +81,16 @@ func TestPlatformAuthorizeStopsAtLoginLanding(t *testing.T) {
 
 func TestPlatformAuthorizeForRegistrationBranches(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		landing    string
-		wantResume bool
-		wantCalls  int
+		name     string
+		landing  string
+		allowed  bool
+		requests int
 	}{
-		{name: "password signup", landing: "/create-account/password", wantCalls: 2},
-		{name: "email verification", landing: "/email-verification", wantResume: true, wantCalls: 2},
-		{name: "account choice", landing: "/log-in-or-create-account", wantResume: true, wantCalls: 2},
-		{name: "login password", landing: "/log-in/password", wantResume: true, wantCalls: 2},
+		{name: "password signup", landing: "/create-account/password", allowed: true, requests: 2},
+		{name: "email verification", landing: "/email-verification", allowed: true, requests: 3},
+		{name: "account choice", landing: "/log-in-or-create-account", requests: 2},
+		{name: "login password", landing: "/log-in/password", requests: 2},
+		{name: "unexpected password path", landing: "/create-account/password-other", requests: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			session, err := newRegisterSession("", 2, nil)
@@ -98,9 +100,80 @@ func TestPlatformAuthorizeForRegistrationBranches(t *testing.T) {
 			defer session.close()
 			doer := &registerRedirectDoer{landing: tc.landing}
 			session.curl = doer
-			verifier, resume, err := session.platformAuthorizeForRegistration(context.Background(), "device-id", "test@example.com")
-			if err != nil || verifier == "" || resume != tc.wantResume || doer.requests != tc.wantCalls {
-				t.Fatalf("verifier present=%t resume=%t requests=%d err=%v", verifier != "", resume, doer.requests, err)
+			verifier, err := session.platformAuthorizeForRegistration(t.Context(), "device-id", "test@example.com")
+			if doer.requests != tc.requests || (verifier != "") != tc.allowed || (err == nil) != tc.allowed {
+				t.Fatalf("verifier present=%t requests=%d err=%v", verifier != "", doer.requests, err)
+			}
+			if tc.allowed && session.lastAuthorizeLanding != "signup path=/create-account/password" {
+				t.Fatal("confirmed password page was not reflected in the landing diagnostic")
+			}
+			if !tc.allowed {
+				var unavailable registerPasswordStepUnavailableError
+				if !errors.As(err, &unavailable) {
+					t.Fatalf("unexpected rejection: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestRegisterPasswordPageRejectsUnconfirmedResponse(t *testing.T) {
+	const authPage = "fake-private-session"
+	const target = registerAuthBase + "/create-account/password?auth_page=" + authPage
+	const passwordPage = `<html><body><div id="app"></div></body></html>`
+	for _, tc := range []struct {
+		name, finalURL, body, mitigation, location string
+		status                                     int
+		transportError                             bool
+	}{
+		{name: "redirect response", location: "https://example.invalid/other", status: 302},
+		{name: "redirected to verification", finalURL: registerAuthBase + "/email-verification", body: passwordPage, status: 200},
+		{name: "wrong origin", finalURL: "https://example.invalid/create-account/password", body: passwordPage, status: 200},
+		{name: "access denied document", body: `<html><title>Access Denied</title></html>`, status: 200},
+		{name: "non-HTML response", body: `{"error":"invalid session"}`, status: 200},
+		{name: "access challenge", body: passwordPage, status: 200, mitigation: "challenge"},
+		{name: "access challenge document", body: `<html><title>Just a moment...</title></html>`, status: 200},
+		{name: "HTTP error", body: authPage, status: 403, mitigation: "challenge"},
+		{name: "transport error", transportError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			session, err := newRegisterSession("", 2, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer session.close()
+			calls := 0
+			session.client.Transport = mfaRoundTripper(func(req *http.Request) (*http.Response, error) {
+				calls++
+				if tc.transportError {
+					return nil, io.EOF
+				}
+				final := req
+				if tc.finalURL != "" {
+					final, _ = http.NewRequestWithContext(req.Context(), req.Method, tc.finalURL, nil)
+				}
+				header := http.Header{"Cf-Mitigated": {tc.mitigation}}
+				if tc.location != "" {
+					header.Set("Location", tc.location)
+				}
+				return &http.Response{
+					StatusCode: tc.status,
+					Header:     header,
+					Body:       io.NopCloser(strings.NewReader(tc.body)),
+					Request:    final,
+				}, nil
+			})
+			session.rotateProxy = func(context.Context) error {
+				t.Fatal("a rejected password page must not rotate proxy")
+				return nil
+			}
+			session.proxyRotationsRemaining = 1
+			err = session.visitRegisterPasswordPage(t.Context(), target)
+			if calls != 1 || err == nil || strings.Contains(err.Error(), authPage) {
+				t.Fatal("password page must stop after one request and keep session parameters out of the diagnostic")
+			}
+			if tc.transportError && !errors.Is(err, io.EOF) {
+				t.Fatal("transport cause lost")
 			}
 		})
 	}
@@ -954,6 +1027,7 @@ func TestRegisterStopsBeforeClaimWhenPasswordStepUnavailable(t *testing.T) {
 	svc.cfg.Total = 1
 	svc.cfg.Threads = 2
 	svc.cfg.Mail.Providers = []map[string]any{{"type": "icloud_api", "enable": true, "api_base": mailAPI.URL, "api_key": "test-key"}}
+	svc.cfg.RecoveryEmails = []registerRecoveryEmail{{Email: "pending@example.com"}}
 	svc.mu.Unlock()
 	svc.runRegisterJob(context.Background())
 	snapshot := svc.snapshot()
@@ -962,6 +1036,25 @@ func TestRegisterStopsBeforeClaimWhenPasswordStepUnavailable(t *testing.T) {
 	}
 	if len(snapshot.Logs) < 2 || !strings.Contains(snapshot.Logs[0].Text, "未进入设置密码页") {
 		t.Fatalf("stop logs = %#v", snapshot.Logs)
+	}
+}
+
+func TestRegisterStopsDispatchWhenMailboxCannotUsePasswordSignup(t *testing.T) {
+	svc := newRegisterService(t.TempDir())
+	svc.passwordStepProbe = func(context.Context, RegisterConfig) error { return nil }
+	svc.cfg.Enabled = true
+	svc.cfg.Mode = "total"
+	svc.cfg.Total = 2
+	svc.cfg.Threads = 1
+	launched := 0
+	svc.registerTaskRunner = func(context.Context, RegisterConfig, int) (bool, error) {
+		launched++
+		return false, fmt.Errorf("mailbox: %w", registerPasswordStepUnavailableError{message: "上游未进入密码注册页"})
+	}
+	svc.runRegisterJob(t.Context())
+	snapshot := svc.snapshot()
+	if launched != 1 || snapshot.Enabled || snapshot.Stats.Success != 0 || snapshot.Stats.Fail != 1 || len(snapshot.Failures) != 1 {
+		t.Fatalf("launched=%d enabled=%t success=%d fail=%d records=%d", launched, snapshot.Enabled, snapshot.Stats.Success, snapshot.Stats.Fail, len(snapshot.Failures))
 	}
 }
 
