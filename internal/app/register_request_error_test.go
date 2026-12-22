@@ -54,7 +54,7 @@ func TestPendingAuthorizationFailureRetainsCauseBeforeTruncation(t *testing.T) {
 				}
 				return
 			}
-			pending := s.pendingRegisterAccounts()
+			pending := s.pendingRegisterAccountsFrom(nil)
 			if len(pending) != 1 || len(s.store.LoadAccounts()) != 0 || !pending[0].PasswordSaved {
 				t.Fatal("failed authorization lost the original registration")
 			}

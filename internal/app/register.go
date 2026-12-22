@@ -102,6 +102,7 @@ type registerFailure struct {
 
 type registerService struct {
 	mu                          sync.RWMutex
+	outlookPoolMu               sync.Mutex
 	path                        string
 	store                       *Store
 	initErr                     error

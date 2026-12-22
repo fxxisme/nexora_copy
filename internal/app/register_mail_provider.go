@@ -29,7 +29,7 @@ type registerProvider interface {
 	Name() string
 	CreateMailbox(username string) (*registerMailbox, error)
 	WaitForCode(ctx context.Context, mailbox *registerMailbox) (string, error)
-	MarkFailed(mailbox *registerMailbox, reason string)
+	ReleaseMailbox(ctx context.Context, mailbox *registerMailbox) error
 	Session() registerProviderSession
 	Close()
 }
@@ -95,7 +95,10 @@ type registerProviderBase struct {
 
 func (b *registerProviderBase) Session() registerProviderSession { return b.sess }
 
-func (b *registerProviderBase) MarkFailed(mailbox *registerMailbox, reason string) {}
+func (b *registerProviderBase) ReleaseMailbox(context.Context, *registerMailbox) error {
+	// Disposable mail providers do not have a reusable mailbox pool.
+	return nil
+}
 
 func (s *registerService) createProvider(mail RegisterMailConfig) (registerProvider, error) {
 	route, err := s.resolveRegisterProxy(s.snapshot().Proxy)
@@ -203,7 +206,7 @@ func (s *registerService) createProviderWithProxy(mail RegisterMailConfig, regis
 	case "cloudmail", "cloudmail_gen":
 		return &cloudMailGenRegisterProvider{registerProviderBase{sess: sess}, entry}, nil
 	case "icloud_api":
-		provider := &iCloudAPIRegisterProvider{registerProviderBase: registerProviderBase{sess: sess}, entry: entry, service: s}
+		provider := &iCloudAPIRegisterProvider{registerProviderBase: registerProviderBase{sess: sess}, entry: entry}
 		if !mail.APIUseRegisterProxy {
 			provider.mailSess, err = newRegisterSession("", mail.RequestTimeout, nil)
 			if err != nil {
@@ -218,6 +221,7 @@ func (s *registerService) createProviderWithProxy(mail RegisterMailConfig, regis
 			entry:                entry,
 			statePath:            filepath.Join(filepath.Dir(s.path), "outlook_token_used.json"),
 			store:                s.store,
+			stateMu:              &s.outlookPoolMu,
 		}, nil
 	default:
 		return nil, fmt.Errorf("不支持的 mail.provider: %s", providerType)

@@ -43,7 +43,7 @@ func pendingRecoveryTestServer(t *testing.T) *Server {
 	return s
 }
 
-func TestPendingRegistrationExcludesActiveRegistration(t *testing.T) {
+func TestRegistrationWithoutTokenDoesNotCountAsPendingRepair(t *testing.T) {
 	s := pendingRecoveryTestServer(t)
 	email := "in-flight@example.com"
 	if err := s.register.savePendingPassword(email, "candidate", "验证码注册，密码待添加"); err != nil {
@@ -60,15 +60,15 @@ func TestPendingRegistrationExcludesActiveRegistration(t *testing.T) {
 		t.Fatalf("active registration counted as pending repair: %d", got)
 	}
 	s.register.markRegistrationInactive(email)
-	if got := s.pendingRegisterAccounts(); len(got) != 1 || got[0].Email != email {
-		t.Fatalf("completed worker checkpoint was not restored for repair: %+v", got)
+	if got := s.pendingRegisterAccounts(); len(got) != 0 {
+		t.Fatalf("tokenless checkpoint entered pending repairs: %+v", got)
 	}
-	if got := s.pendingRepairCount(); got != 1 {
-		t.Fatalf("restored checkpoint count = %d, want 1", got)
+	if got := s.pendingRepairCount(); got != 0 {
+		t.Fatalf("tokenless checkpoint counted as a repair: %d", got)
 	}
 }
 
-func TestPendingRegistrationsAppearWithoutEnteringServingPool(t *testing.T) {
+func TestAccountsListingExcludesRegistrationsWithoutTokens(t *testing.T) {
 	s := pendingRecoveryTestServer(t)
 	email := "imported@icloud.com"
 	if err := s.store.SaveAccounts([]Account{{AccessToken: "existing", Email: &email, Status: "active"}}); err != nil {
@@ -99,14 +99,11 @@ func TestPendingRegistrationsAppearWithoutEnteringServingPool(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
 		t.Fatal(err)
 	}
-	if len(result.Items) != 1 || len(result.Pending) != 2 || !result.Pending[0].PasswordSaved || result.Pending[0].State != "验证码超时" || result.Pending[1].PasswordSaved {
+	if len(result.Items) != 1 || len(result.Pending) != 0 {
 		t.Fatalf("unexpected response: %+v", result)
 	}
 	if strings.Contains(rec.Body.String(), "private-password") {
 		t.Fatal("pending credentials leaked to listing")
-	}
-	if got := s.selectPendingRegisterEmails([]string{"partial@icloud.com", "PARTIAL@icloud.com", "imported@icloud.com", "unknown@icloud.com"}); len(got) != 1 {
-		t.Fatalf("selected=%v", got)
 	}
 	if len(s.store.LoadAccounts()) != 1 {
 		t.Fatal("tokenless registration entered serving pool")
@@ -200,110 +197,23 @@ func TestPendingRegistrationRecoveryClassification(t *testing.T) {
 	}
 }
 
-func TestPendingRegistrationAccountDeactivatedIsBannedAndNotRetried(t *testing.T) {
+func TestOldDeactivatedRegistrationIsArchivedAndNotListedForRepair(t *testing.T) {
 	s := pendingRecoveryTestServer(t)
 	email := "deactivated@example.com"
-	state := "ChatGPT Web 接续未完成: HTTP 403 code=account_deactivated"
 	if err := s.register.savePendingPassword(email, "saved-candidate", "密码待提交"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.register.recordRecoveryEmail(email, state); err != nil {
+	if err := s.register.recordRecoveryEmail(email, "ChatGPT Web 接续未完成: HTTP 403 code=account_deactivated"); err != nil {
 		t.Fatal(err)
 	}
-	items := s.pendingRegisterAccounts()
-	if len(items) != 1 || items[0].Status != "banned" || items[0].RecoveryStatus != "account_deactivated" {
-		t.Fatalf("unexpected deactivated pending record: %+v", items)
+	if err := s.reconcileRegisterRecoveryAccounts(); err != nil {
+		t.Fatal(err)
 	}
-	if got := s.selectPendingRegisterEmails([]string{email}, true); len(got) != 0 {
-		t.Fatalf("deactivated pending record was retried: %v", got)
+	if row, ok, err := s.store.AccountByEmail(email); err != nil || !ok || row.Status != AccountBanned || row.AccessToken != "" {
+		t.Fatalf("deactivated registration was not archived: found=%t status=%s err=%v", ok, row.Status, err)
 	}
-}
-
-func TestPendingRegistrationAllRecordsStayVisibleAndRetry(t *testing.T) {
-	s := pendingRecoveryTestServer(t)
-	states := map[string]string{
-		"identity@icloud.com": "ChatGPT Web 当前步骤 /verify-your-identity",
-		"rejected@icloud.com": "ChatGPT Web HTTP 400 code=registration_disallowed",
-		"retry@icloud.com":    "获取邮箱验证码失败: no_code",
-	}
-	for email, state := range states {
-		if err := s.register.savePendingPassword(email, "saved-candidate", "密码待提交"); err != nil {
-			t.Fatal(err)
-		}
-		if err := s.register.recordRecoveryEmail(email, state); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if got := s.pendingRegisterAccounts(); len(got) != 3 {
-		t.Fatalf("blocked records hidden: %d", len(got))
-	} else {
-		for _, item := range got {
-			if item.Email == "identity@icloud.com" && (item.RecoveryStatus != "identity_verification" || item.repairable()) {
-				t.Fatal("identity check should be visible but paused")
-			}
-			if item.Status != "pending" {
-				t.Fatalf("unexpected pending registration status: %+v", item)
-			}
-		}
-	}
-	emails := []string{"identity@icloud.com", "rejected@icloud.com", "retry@icloud.com", "RETRY@icloud.com"}
-	if got := s.selectPendingRegisterEmails(emails); len(got) != 2 {
-		t.Fatalf("batch skipped pending records: %v", got)
-	}
-	if got := s.selectPendingRegisterEmails(emails, true); len(got) != 2 {
-		t.Fatalf("explicit retry unavailable: %v", got)
-	}
-	for _, tc := range []struct {
-		emails        []string
-		retry         bool
-		status        int
-		expectedTotal int
-		skipped       int
-	}{
-		{[]string{"identity@icloud.com"}, false, 400, 0, 0},
-		{[]string{"identity@icloud.com"}, true, 400, 0, 0},
-		{emails, false, 202, 2, 0},
-	} {
-		body, _ := json.Marshal(map[string]any{"emails": tc.emails, "retry_blocked": tc.retry})
-		req := httptest.NewRequest("POST", "/api/accounts/repair/start", strings.NewReader(string(body)))
-		req.Header.Set("Authorization", "Bearer admin-key")
-		rec := httptest.NewRecorder()
-		s.handleAccountsRepairStart(rec, req)
-		if rec.Code != tc.status {
-			t.Fatalf("pending record retry rejected: %d %s", rec.Code, rec.Body.String())
-		}
-		if rec.Code != 202 {
-			continue
-		}
-		var started struct {
-			ID      string `json:"progress_id"`
-			Total   int    `json:"total"`
-			Skipped int    `json:"skipped"`
-		}
-		_ = json.Unmarshal(rec.Body.Bytes(), &started)
-		if started.Total != tc.expectedTotal || started.Skipped != tc.skipped {
-			t.Fatalf("incorrect batch selection: %+v", started)
-		}
-		deadline := time.Now().Add(time.Second)
-		for {
-			progress, _ := s.accountRepairJobs.get(started.ID)
-			if progress.Done {
-				if progress.Total != tc.expectedTotal || progress.Processed != tc.expectedTotal || progress.Failed != tc.expectedTotal {
-					t.Fatalf("unexpected retry result: %+v", progress)
-				}
-				break // no provider configured; the original record must survive
-			}
-			if time.Now().After(deadline) {
-				t.Fatal("retry did not complete")
-			}
-			time.Sleep(time.Millisecond)
-		}
-	}
-	s.register.cfg.Enabled = true
-	s.register.cfg.Stats.JobKind = "repair_abnormal"
-	s.register.runRepairAbnormalJob(context.Background())
-	if cfg := s.register.snapshot(); cfg.Stats.Done != 2 || cfg.Stats.Fail != 2 || len(cfg.PendingPasswords) != 3 || len(cfg.RecoveryEmails) != 3 {
-		t.Fatalf("batch did not retry all records or lost credentials: %+v", cfg.Stats)
+	if got := s.pendingRepairCount(); got != 0 {
+		t.Fatalf("deactivated registration counted as repair: %d", got)
 	}
 }
 
@@ -537,38 +447,18 @@ func TestPendingRegistrationRecoveryStages(t *testing.T) {
 	}
 }
 
-func TestRepairStartAcceptsPendingRegistrationsAndKeepsFailedRecords(t *testing.T) {
+func TestRepairStartRejectsRegistrationsWithoutTokens(t *testing.T) {
 	s := pendingRecoveryTestServer(t)
 	if err := s.register.recordRecoveryEmail("missing@icloud.com", "缺少密码"); err != nil {
 		t.Fatal(err)
 	}
-	req := httptest.NewRequest("POST", "/api/accounts/repair/start", strings.NewReader(`{"emails":["missing@icloud.com","MISSING@icloud.com","unknown@icloud.com"]}`))
+	req := httptest.NewRequest("POST", "/api/accounts/repair/start", strings.NewReader(`{"emails":["missing@icloud.com"],"retry_blocked":true}`))
 	req.Header.Set("Authorization", "Bearer admin-key")
 	rec := httptest.NewRecorder()
 	s.handleAccountsRepairStart(rec, req)
-	if rec.Code != 202 {
+	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	var started struct {
-		ID    string `json:"progress_id"`
-		Total int    `json:"total"`
-	}
-	_ = json.Unmarshal(rec.Body.Bytes(), &started)
-	if started.Total != 1 {
-		t.Fatalf("total=%d", started.Total)
-	}
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		progress, _ := s.accountRepairJobs.get(started.ID)
-		if progress.Done {
-			if progress.Failed != 1 || progress.Processed != 1 || len(s.pendingRegisterAccounts()) != 1 {
-				t.Fatalf("lost pending registration: %+v", progress)
-			}
-			return
-		}
-		time.Sleep(time.Millisecond)
-	}
-	t.Fatal("repair job did not finish")
 }
 
 func TestAbnormalRepairCompletesPendingMFAWithoutLoginCredentials(t *testing.T) {
@@ -607,7 +497,7 @@ func TestAbnormalRepairCompletesPendingMFAWithoutLoginCredentials(t *testing.T) 
 	}
 }
 
-func TestRegisterRepairJobIncludesTokenlessRecovery(t *testing.T) {
+func TestRegisterRepairJobSkipsRegistrationsWithoutTokens(t *testing.T) {
 	s := pendingRecoveryTestServer(t)
 	if err := s.register.recordRecoveryEmail("missing@icloud.com", "缺少密码"); err != nil {
 		t.Fatal(err)
@@ -616,8 +506,8 @@ func TestRegisterRepairJobIncludesTokenlessRecovery(t *testing.T) {
 	s.register.cfg.Stats.JobKind = "repair_abnormal"
 	s.register.runRepairAbnormalJob(context.Background())
 	cfg := s.register.snapshot()
-	if cfg.Enabled || cfg.Stats.Done != 1 || cfg.Stats.Fail != 1 || len(cfg.RecoveryEmails) != 1 || len(s.store.LoadAccounts()) != 0 {
-		t.Fatalf("pending registration was skipped: %+v", cfg.Stats)
+	if cfg.Enabled || cfg.Stats.Done != 0 || cfg.Stats.Fail != 0 || len(s.store.LoadAccounts()) != 0 {
+		t.Fatalf("repair job picked up a registration without a token: %+v", cfg.Stats)
 	}
 }
 

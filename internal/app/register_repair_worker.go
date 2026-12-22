@@ -19,14 +19,7 @@ func (s *registerService) runRepairAbnormalJob(ctx context.Context) {
 		if loadErr != nil {
 			s.appendLog("读取待修复账号失败", "red")
 		}
-		pending := []string{}
-		for _, item := range s.server.pendingRegisterAccounts() {
-			if !item.repairable() {
-				continue
-			}
-			pending = append(pending, item.Email)
-		}
-		targets = accountRepairTargets(accounts, pending)
+		targets = accountRepairTargets(accounts, nil)
 		if err := s.server.prepareAccountRepair(ctx, targets); err != nil {
 			s.appendLog("异常账号修复停止：准备 Mihomo 代理失败: "+err.Error(), "red")
 			s.mu.Lock()
@@ -41,7 +34,7 @@ func (s *registerService) runRepairAbnormalJob(ctx context.Context) {
 		}
 	}
 	actualWorkers := min(maxInt(threads, 1), len(targets))
-	s.appendLog(fmt.Sprintf("待修复账号 %d 个（含异常、注册待接续和凭据补全），配置线程数=%d，实际并发=%d，排队=%d", len(targets), threads, actualWorkers, maxInt(len(targets)-actualWorkers, 0)), "yellow")
+	s.appendLog(fmt.Sprintf("待修复账号 %d 个，配置线程数=%d，实际并发=%d，排队=%d", len(targets), threads, actualWorkers, maxInt(len(targets)-actualWorkers, 0)), "yellow")
 	s.mu.Lock()
 	if s.cfg.Stats.JobID == cfg.Stats.JobID {
 		s.cfg.Stats.Threads = threads

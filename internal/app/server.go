@@ -141,6 +141,7 @@ func (s *Server) startBackground() {
 	for range 2 {
 		syncWorkers.Go(func() { s.runQuotaProbes(ctx) })
 	}
+	syncWorkers.Go(func() { s.runRegisterMailboxCleanup(ctx) })
 	if s.imageSyncWake != nil {
 		for range 2 {
 			syncWorkers.Go(func() { s.runImageSync(ctx) })

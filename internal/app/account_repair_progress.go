@@ -60,21 +60,18 @@ func (s *Server) handleAccountsRepairStart(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	selected := selectAbnormalAccounts(items, selection.Emails)
-	// Only include pending records eligible for automatic repair.
-	pending := s.selectPendingRegisterEmails(selection.Emails, true)
-	skipped := 0
-	if len(selected)+len(pending) == 0 {
+	if len(selected) == 0 {
 		writeErr(w, http.StatusBadRequest, "请选择待修复账号")
 		return
 	}
-	targets := accountRepairTargets(selected, pending)
+	targets := accountRepairTargets(selected, nil)
 	id, err := s.accountRepairJobs.create(len(targets))
 	if err != nil {
 		writeErr(w, http.StatusTooManyRequests, err.Error())
 		return
 	}
-	go s.runAccountRepairJob(context.WithoutCancel(r.Context()), id, selected, pending)
-	writeJSON(w, http.StatusAccepted, map[string]any{"progress_id": id, "total": len(targets), "skipped": skipped})
+	go s.runAccountRepairJob(context.WithoutCancel(r.Context()), id, selected, nil)
+	writeJSON(w, http.StatusAccepted, map[string]any{"progress_id": id, "total": len(targets), "skipped": 0})
 }
 
 func (s *Server) runAccountRepairJob(ctx context.Context, id string, accounts []Account, pendingEmails []string) {

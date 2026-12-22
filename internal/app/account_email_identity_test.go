@@ -96,7 +96,7 @@ func TestEmailDeletionCleansPoolAndPendingAtomically(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
 		t.Fatal(err)
 	}
-	if rec.Code != 200 || result.Removed != 2 || len(result.Pending) != 1 || result.Pending[0].Email != "keep@example.com" {
+	if rec.Code != 200 || result.Removed != 2 || len(result.Pending) != 0 {
 		t.Fatalf("incorrect deletion result: %d removed=%d pending=%d", rec.Code, result.Removed, len(result.Pending))
 	}
 	if items := s.store.LoadAccounts(); len(items) != 1 || items[0].Status != "banned" {

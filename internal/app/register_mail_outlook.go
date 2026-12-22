@@ -20,7 +20,7 @@ type outlookTokenRegisterProvider struct {
 	entry       map[string]any
 	statePath   string
 	store       *Store
-	stateMu     sync.Mutex
+	stateMu     *sync.Mutex
 	credentials []map[string]string
 }
 
@@ -28,11 +28,26 @@ func (p *outlookTokenRegisterProvider) Name() string { return "outlook_token" }
 
 func (p *outlookTokenRegisterProvider) Close() { p.sess.close() }
 
-func (p *outlookTokenRegisterProvider) MarkFailed(mailbox *registerMailbox, reason string) {
-	if mailbox == nil || strings.TrimSpace(mailbox.Address) == "" {
-		return
+func (p *outlookTokenRegisterProvider) ReleaseMailbox(_ context.Context, mailbox *registerMailbox) error {
+	p.stateMu.Lock()
+	defer p.stateMu.Unlock()
+	state := map[string]map[string]any{}
+	if p.store != nil {
+		if err := p.store.LoadDocument("outlook_token_used.json", &state); err != nil {
+			return err
+		}
+	} else {
+		state = loadOutlookState(p.statePath)
 	}
-	p.markOutlookState(mailbox.Address, "failed", reason)
+	key := normalizeAccountEmail(mailbox.Address)
+	if strAny(state[key]["state"], "") == "token_invalid" {
+		return nil
+	}
+	delete(state, key)
+	if p.store == nil {
+		return writeJSONFile(p.statePath, state)
+	}
+	return p.store.SaveDocument("outlook_token_used.json", state)
 }
 
 func (p *outlookTokenRegisterProvider) ensurePool() {
@@ -248,6 +263,8 @@ func saveOutlookState(path string, state map[string]map[string]any) {
 }
 
 func (s *registerService) resetOutlookPoolState(scope string) int {
+	s.outlookPoolMu.Lock()
+	defer s.outlookPoolMu.Unlock()
 	path := filepath.Join(filepath.Dir(s.path), "outlook_token_used.json")
 	state := map[string]map[string]any{}
 	if s.store != nil {

@@ -44,11 +44,11 @@ type registerPasswordStepUnavailableError struct {
 
 func (e registerPasswordStepUnavailableError) Error() string { return e.message }
 
-type registerRecoveryRequiredError struct {
+type registerMailboxAlreadyRegisteredError struct {
 	message string
 }
 
-func (e registerRecoveryRequiredError) Error() string { return e.message }
+func (e registerMailboxAlreadyRegisteredError) Error() string { return e.message }
 
 func (s *registerService) probePasswordSignup(ctx context.Context, cfg RegisterConfig) error {
 	route, err := s.resolveRegisterTaskProxy(ctx, cfg)
@@ -169,9 +169,9 @@ func (s *registerService) runRegisterJob(ctx context.Context) {
 				result := registerTaskResult{OK: ok, Counted: true, TokenSaved: tokenSaved}
 				if err != nil {
 					result.Message = fmt.Sprintf("[任务%d] %s", jobIndex, err.Error())
-					var recoveryErr registerRecoveryRequiredError
+					var registeredErr registerMailboxAlreadyRegisteredError
 					var passwordStepErr registerPasswordStepUnavailableError
-					result.Skipped = errors.As(err, &recoveryErr)
+					result.Skipped = errors.As(err, &registeredErr)
 					switch {
 					case result.Skipped:
 						result.Counted = false
@@ -416,6 +416,15 @@ func (s *registerService) runRegisterTask(ctx context.Context, cfg RegisterConfi
 	if email == "" {
 		return false, errors.New("邮箱服务未返回 address")
 	}
+	if s.server != nil {
+		lockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), registerMailboxReleaseTimeout)
+		unlock, lockErr := s.server.accountRecoveryLocks.acquire(lockCtx, accountOperationKey(email, ""))
+		cancel()
+		if lockErr != nil {
+			return false, fmt.Errorf("%s 等待邮箱状态确认失败: %w", email, lockErr)
+		}
+		defer unlock()
+	}
 	s.markRegistrationActive(email)
 	defer s.markRegistrationInactive(email)
 	label := strings.TrimSpace(firstNonEmpty(mailbox.Label, mailbox.ProviderRef, mailbox.Provider))
@@ -424,24 +433,38 @@ func (s *registerService) runRegisterTask(ctx context.Context, cfg RegisterConfi
 	} else {
 		s.appendLog(fmt.Sprintf("[任务%d] 邮箱创建完成: %s", index, email), "yellow")
 	}
-	if s.hasRecoveryEmail(email) || s.pendingPasswordForEmail(email) != "" {
-		if err := s.recordRecoveryEmail(email, "已领取，等待手动修复"); err != nil {
-			return false, fmt.Errorf("%s 保存待修复邮箱失败: %w", email, err)
+	_, banned, existingClaim := s.registerClaimCheckpoint(email)
+	if held, err := s.registrationMailboxInUse(email); err != nil {
+		if !existingClaim {
+			if saveErr := s.rememberRegisterClaim(mailbox, ""); saveErr != nil {
+				err = errors.Join(err, fmt.Errorf("保存邮箱领取记录失败: %w", saveErr))
+			}
 		}
-		s.appendLog(fmt.Sprintf("[任务%d] %s 已有密码或待接续记录，保留邮箱供异常修复", index, email), "yellow")
-		return false, registerRecoveryRequiredError{message: fmt.Sprintf("%s 可在号池的注册待修复区域接续登录并设置 2FA", email)}
+		return false, fmt.Errorf("%s 检查号池账号失败: %w", email, err)
+	} else if held {
+		return false, registerMailboxAlreadyRegisteredError{message: fmt.Sprintf("%s 已在号池，跳过注册", email)}
 	}
 	fail := func(err error) (bool, error) {
 		reason := fmt.Errorf("%s: %w", email, err)
-		provider.MarkFailed(mailbox, reason.Error())
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), registerMailboxReleaseTimeout)
+		defer cancel()
+		if cleanupErr := s.discardUnregisteredMailbox(cleanupCtx, cfg, mailbox, provider, banned || accountErrorReason(err) == reasonDeactivated); cleanupErr != nil {
+			s.appendLog(fmt.Sprintf("[任务%d] 邮箱清理失败[%s]: %s", index, email, cleanupErr), "red")
+		}
 		if isRegisterContextCanceled(err) {
 			return false, err
 		}
 		return false, reason
 	}
+	if existingClaim {
+		return fail(errors.New("此前注册未取得令牌，清理旧记录并释放邮箱"))
+	}
 	password := cfg.FixedPassword
 	if strings.TrimSpace(password) == "" {
 		password = randomPassword()
+	}
+	if err := s.rememberRegisterClaim(mailbox, password); err != nil {
+		return fail(fmt.Errorf("保存邮箱领取记录失败: %w", err))
 	}
 	deviceID := uuid4()
 	s.appendLog(fmt.Sprintf("[任务%d] 开始授权注册页", index), "yellow")
@@ -462,12 +485,6 @@ func (s *registerService) runRegisterTask(ctx context.Context, cfg RegisterConfi
 		s.appendLog(fmt.Sprintf("[任务%d] 授权注册页调试[%s]", index, rs.lastAuthorizeDebug.String()), "yellow")
 	}
 	s.appendLog(fmt.Sprintf("[任务%d] 开始提交注册密码", index), "yellow")
-	if err := s.savePendingPassword(email, password, "提交待确认"); err != nil {
-		return fail(fmt.Errorf("保存待提交密码失败: %w", err))
-	}
-	if err := s.savePendingMailbox(email, mailbox); err != nil {
-		return fail(fmt.Errorf("保存注册接续邮箱失败: %w", err))
-	}
 	if err := provider.Session().registerUser(ctx, deviceID, email, password); err != nil {
 		return fail(err)
 	}

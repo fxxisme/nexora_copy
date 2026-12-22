@@ -35,10 +35,6 @@ func pendingRegisterStatus(state string) string {
 	return pendingRegistration
 }
 
-func (p pendingRegisterAccount) repairable() bool {
-	return p.Status != bannedRegistration && p.RecoveryStatus != "identity_verification"
-}
-
 // Older records only have an error string. Use the final attempt's evidence,
 // excluding the earlier Platform error included for diagnostics. A Platform
 // rejection alone does not describe the result of Web continuation.
@@ -60,38 +56,12 @@ func pendingRegisterRecoveryInfo(state string) (string, string) {
 }
 
 func (s *Server) pendingRegisterAccounts() []pendingRegisterAccount {
-	states := s.registerRecoveryStates()
-	emails := make([]string, 0, len(states))
-	for email := range states {
-		emails = append(emails, email)
-	}
-	if len(emails) == 0 {
-		return []pendingRegisterAccount{}
-	}
-	filter, data := s.store.accountEmailFilter(emails)
-	rows, err := s.store.db.Query("SELECT email FROM app_account_records"+filter, data)
-	if err != nil {
-		return nil
-	}
-	defer rows.Close()
-	var items []Account
-	for rows.Next() {
-		var a Account
-		if rows.Scan(&a.Email) != nil {
-			return nil
-		}
-		items = append(items, a)
-	}
-	if rows.Err() != nil {
-		return nil
-	}
-	return s.pendingRegisterAccountsFrom(items)
+	// Keep the response field for existing API clients. Without a persisted
+	// access token a registration is a mailbox cleanup, never a repair target.
+	return []pendingRegisterAccount{}
 }
 
-// Registration writes a recovery checkpoint before the account has finished
-// profile, password, token, and MFA steps. Keep that in-flight checkpoint out
-// of the repair list until the registration worker returns; a failed or
-// cancelled worker removes the marker and the same record becomes repairable.
+// Keep in-flight registrations out of mailbox cleanup and account repair.
 func (s *registerService) markRegistrationActive(email string) {
 	key := strings.ToLower(strings.TrimSpace(email))
 	if s == nil || key == "" {
@@ -166,11 +136,6 @@ func (s *Server) pendingRepairCount() int {
 		traceLogf(context.Background(), "could not count pending account repairs")
 		return 0
 	}
-	for _, item := range s.pendingRegisterAccounts() {
-		if item.repairable() {
-			count++
-		}
-	}
 	return count
 }
 
@@ -214,20 +179,6 @@ func (s *Server) pendingRegisterAccountsFrom(accounts []Account) []pendingRegist
 	}
 	for i := range out {
 		out[i].RecoveryStatus, out[i].RecoveryHint = pendingRegisterRecoveryInfo(out[i].State)
-	}
-	return out
-}
-
-func (s *Server) selectPendingRegisterEmails(emails []string, retryBlocked ...bool) []string {
-	want := map[string]bool{}
-	for _, email := range emails {
-		want[strings.ToLower(strings.TrimSpace(email))] = true
-	}
-	out := []string{}
-	for _, pending := range s.pendingRegisterAccounts() {
-		if pending.repairable() && want[strings.ToLower(pending.Email)] {
-			out = append(out, pending.Email)
-		}
 	}
 	return out
 }

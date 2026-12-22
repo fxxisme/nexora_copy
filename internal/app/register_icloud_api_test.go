@@ -53,14 +53,15 @@ func TestICloudAPIRegisterProviderReleasesFailedMailboxWithoutUnsupportedClaimFi
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc := &registerService{}
-	provider := &iCloudAPIRegisterProvider{registerProviderBase: registerProviderBase{sess: session}, entry: map[string]any{"api_base": mailAPI.URL, "api_key": "test-key"}, service: svc}
+	provider := &iCloudAPIRegisterProvider{registerProviderBase: registerProviderBase{sess: session}, entry: map[string]any{"api_base": mailAPI.URL, "api_key": "test-key"}}
 	defer provider.Close()
 	mailbox, err := provider.CreateMailbox("")
 	if err != nil {
 		t.Fatal(err)
 	}
-	provider.MarkFailed(mailbox, "registration failed")
+	if err := provider.ReleaseMailbox(t.Context(), mailbox); err != nil {
+		t.Fatal(err)
+	}
 	if released != 1 {
 		t.Fatalf("released = %d", released)
 	}
@@ -69,24 +70,7 @@ func TestICloudAPIRegisterProviderReleasesFailedMailboxWithoutUnsupportedClaimFi
 	}
 }
 
-func TestICloudAPIRegisterProviderKeepsPendingRecoveryMailbox(t *testing.T) {
-	released := 0
-	mailAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		released++
-		_, _ = w.Write([]byte(`{"success":true}`))
-	}))
-	defer mailAPI.Close()
-	svc := &registerService{cfg: RegisterConfig{
-		PendingPasswords: []registerPendingPassword{{Email: "alias@icloud.com", Password: "candidate"}},
-	}}
-	provider := &iCloudAPIRegisterProvider{entry: map[string]any{"api_base": mailAPI.URL, "api_key": "test-key"}, service: svc}
-	provider.MarkFailed(&registerMailbox{Address: "alias@icloud.com"}, "browser proxy unsupported")
-	if released != 0 {
-		t.Fatalf("released pending mailbox %d times", released)
-	}
-}
-
-func TestRegisterTaskStopsAfterClaimingMailboxWithPendingPassword(t *testing.T) {
+func TestRegisterTaskReleasesClaimWithOldTokenlessCheckpoint(t *testing.T) {
 	claims, releases := 0, 0
 	mailAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -112,56 +96,11 @@ func TestRegisterTaskStopsAfterClaimingMailboxWithPendingPassword(t *testing.T) 
 		t.Fatal(err)
 	}
 	ok, err := svc.runRegisterTask(context.Background(), cfg, 1)
-	var recoveryErr registerRecoveryRequiredError
-	if ok || !errors.As(err, &recoveryErr) || claims != 1 || releases != 0 {
+	if ok || err == nil || claims != 1 || releases != 1 {
 		t.Fatalf("task result: ok=%t err=%v claims=%d releases=%d", ok, err, claims, releases)
 	}
-	if got := svc.pendingPasswordForEmail("pending@icloud.com"); got != "saved-password" {
-		t.Fatal("saved password was lost")
-	}
-	if !svc.hasRecoveryEmail("pending@icloud.com") {
-		t.Fatal("claimed mailbox was not marked for manual repair")
-	}
-}
-
-func TestRegisterJobSkipsPendingMailboxAndKeepsClaiming(t *testing.T) {
-	claims, releases := 0, 0
-	mailAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/api/v1/mailboxes/claim":
-			claims++
-			if claims == 1 {
-				_, _ = w.Write([]byte(`{"success":true,"mailbox":{"email":"pending@icloud.com","api_active":true,"icloud_active":true}}`))
-			} else {
-				_, _ = w.Write([]byte(`{"success":false,"code":"no_available_mailbox"}`))
-			}
-		case "/api/v1/mailboxes/pending@icloud.com/release":
-			releases++
-			_, _ = w.Write([]byte(`{"success":true}`))
-		default:
-			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
-		}
-	}))
-	defer mailAPI.Close()
-	store := NewStore(t.TempDir())
-	defer store.Close()
-	cfg := RegisterConfig{Enabled: true, Mode: "total", Total: 1, Threads: 1, Mail: RegisterMailConfig{
-		RequestTimeout: 2, Providers: []map[string]any{{"type": "icloud_api", "enable": true, "api_base": mailAPI.URL, "api_key": "test-key"}},
-	}}
-	svc := &registerService{store: store, server: &Server{store: store}, cfg: cfg}
-	if err := svc.savePendingPassword("pending@icloud.com", "saved-password", "注册接口已接受"); err != nil {
-		t.Fatal(err)
-	}
-	svc.runRegisterJob(context.Background())
-	snapshot := svc.snapshot()
-	if claims != 2 || releases != 0 || snapshot.Stats.Done != 0 || snapshot.Stats.Fail != 0 || len(snapshot.Failures) != 0 {
-		t.Fatalf("claims=%d releases=%d stats=%+v failures=%v", claims, releases, snapshot.Stats, snapshot.Failures)
-	}
-	for _, entry := range snapshot.Logs {
-		if strings.Contains(entry.Text, "待接续邮箱需要处理，已暂停领取新邮箱") {
-			t.Fatalf("pending mailbox stopped registration: %q", entry.Text)
-		}
+	if _, _, exists := svc.registerClaimCheckpoint("pending@icloud.com"); exists {
+		t.Fatal("released mailbox kept its old registration checkpoint")
 	}
 }
 

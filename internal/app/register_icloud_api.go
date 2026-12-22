@@ -14,7 +14,6 @@ type iCloudAPIRegisterProvider struct {
 	registerProviderBase
 	entry    map[string]any
 	mailSess *registerSession
-	service  *registerService
 }
 
 type iCloudAPIResponse struct {
@@ -101,35 +100,21 @@ func (p *iCloudAPIRegisterProvider) CreateMailbox(username string) (*registerMai
 	}, nil
 }
 
-func (p *iCloudAPIRegisterProvider) MarkFailed(mailbox *registerMailbox, reason string) {
-	if mailbox == nil || strings.TrimSpace(mailbox.Address) == "" {
-		return
-	}
-	email := strings.ToLower(strings.TrimSpace(mailbox.Address))
-	if p.service != nil {
-		for _, account := range p.service.accountsForEmail(email) {
-			if strings.EqualFold(ptrString(account.Email), email) {
-				return
-			}
-		}
-		if p.service.hasRecoveryEmail(email) || p.service.pendingPasswordForEmail(email) != "" {
-			p.service.appendLog("注册未完成，邮箱保留供手动接续["+email+"]", "yellow")
-			return
-		}
-	}
+func (p *iCloudAPIRegisterProvider) ReleaseMailbox(ctx context.Context, mailbox *registerMailbox) error {
+	email := normalizeAccountEmail(mailbox.Address)
 	var response iCloudAPIResponse
 	path := "/api/v1/mailboxes/" + url.PathEscape(email) + "/release"
-	if err := p.request(context.Background(), http.MethodPost, path, nil, &response); err != nil {
-		if p.service != nil {
-			p.service.appendLog("邮箱状态恢复失败["+email+"]: "+err.Error(), "red")
+	if err := p.request(ctx, http.MethodPost, path, nil, &response); err != nil {
+		var failure *registrationHTTPFailure
+		if errors.As(err, &failure) && failure.status == http.StatusNotFound && failure.code == "mailbox_not_found" {
+			return nil
 		}
-		return
+		return err
 	}
-	if !response.Success && p.service != nil {
-		p.service.appendLog("邮箱状态恢复失败["+email+"]: "+firstNonEmpty(response.Message, response.Code), "red")
-	} else if response.Success && p.service != nil {
-		p.service.appendLog("注册未完成，邮箱已恢复 available["+email+"]", "yellow")
+	if !response.Success && response.Code != "mailbox_not_found" {
+		return fmt.Errorf("iCloud Privacy Mail 释放邮箱失败: %s", firstNonEmpty(response.Message, response.Code, "未知错误"))
 	}
+	return nil
 }
 
 var errICloudNoCodeAtDeadline = errors.New("等待邮箱验证码超时")

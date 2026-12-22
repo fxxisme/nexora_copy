@@ -18,6 +18,11 @@ func TestRegisterResetClearsHistoryAndKeepsRecovery(t *testing.T) {
 	defer store.Close()
 	s := &Server{store: store, register: newRegisterService(dir, store), cfg: Config{AuthKey: "test"}}
 	const email = "pending@example.test"
+	if err := store.SaveAccounts([]Account{
+		{Email: emailIdentityTestPtr(email), AccessToken: "test-access-token", Status: AccountActive, RegistrationCompleted: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	s.register.cfg.Stats = RegisterStats{JobID: "old-job", Done: 2, Fail: 1, Success: 1}
 	s.register.cfg.Threads = 7
 	if err := s.register.recordRecoveryEmail(email, "pending"); err != nil {
