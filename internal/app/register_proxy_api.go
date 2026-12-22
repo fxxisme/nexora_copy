@@ -488,6 +488,16 @@ func (s *registerService) newRegisterTaskSession(proxyURL string, timeout int, b
 // proxy CONNECT denials, ordinary 403s and account errors do not.
 func (s *registerSession) requestWithProxyRotation(ctx context.Context, rawURL string, request func() (*http.Response, error)) (*http.Response, error) {
 	u, _ := url.Parse(rawURL)
+	if u != nil && u.Hostname() == "auth.openai.com" && u.Path == "/create-account/password" {
+		// An access challenge on the password page must reach the caller as a refusal.
+		resp, err := request()
+		if err == nil && resp != nil && (resp.StatusCode == http.StatusForbidden ||
+			strings.EqualFold(resp.Header.Get("Cf-Mitigated"), "challenge")) {
+			resp.Body.Close()
+			return nil, registerPasswordStepUnavailableError{message: "密码注册页返回访问拒绝"}
+		}
+		return resp, err
+	}
 	eligible := u != nil && (u.Hostname() == "auth.openai.com" || u.Hostname() == "chatgpt.com" || u.Hostname() == "sentinel.openai.com")
 	if s.proxyRoute.lease != nil && s.rotateProxy == nil {
 		lease := s.proxyRoute.lease

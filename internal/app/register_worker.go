@@ -89,7 +89,6 @@ type registerSession struct {
 
 type registerAuthRetryKey struct{}
 type registerCallbackRetryKey struct{}
-type registerNoRedirectKey struct{}
 
 var errRegisterMFASecretMissing = errors.New("重新授权需要 2FA，账号未保存密钥；请补录原 2FA 密钥后重试")
 
@@ -517,15 +516,7 @@ func (s *registerSession) doBytesOnce(ctx context.Context, method, rawURL string
 		req.Header.Set("Content-Type", "application/json")
 	}
 	removeRegisterInternalHeaders(req.Header)
-	client := s.client
-	if noRedirect, _ := ctx.Value(registerNoRedirectKey{}).(bool); noRedirect {
-		singleRequest := *client
-		singleRequest.CheckRedirect = func(*stdhttp.Request, []*stdhttp.Request) error {
-			return stdhttp.ErrUseLastResponse
-		}
-		client = &singleRequest
-	}
-	resp, err := client.Do(req)
+	resp, err := s.client.Do(req)
 	if err != nil {
 		return nil, s.diagnoseProxyError(registerDialFailedBeforeWrite(err, written.Load()))
 	}
@@ -947,10 +938,9 @@ func shouldDisableRegisterCurlImpersonate(err error) bool {
 }
 
 func isRegisterCloudflareChallenge(status int, lowerBody string) bool {
-	return (status == 403 || status == 503) && isRegisterCloudflareChallengeDocument(lowerBody)
-}
-
-func isRegisterCloudflareChallengeDocument(lowerBody string) bool {
+	if status != 403 && status != 503 {
+		return false
+	}
 	return strings.Contains(lowerBody, "<title>just a moment") ||
 		strings.Contains(lowerBody, "<title>attention required! | cloudflare") ||
 		strings.Contains(lowerBody, "cf-chl-") ||
@@ -1162,10 +1152,9 @@ func (s *registerSession) platformAuthorizeForRegistration(ctx context.Context, 
 		if token := registerAuthPageToken(s.lastAuthorizeURL); token != "" {
 			passwordURL += "?auth_page=" + url.QueryEscape(token)
 		}
-		if err := s.visitRegisterPasswordPage(ctx, passwordURL); err != nil {
-			return "", fmt.Errorf("打开密码注册页失败（%s）: %w", s.lastAuthorizeLanding, err)
+		if err := s.visitAuthPage(ctx, passwordURL, registerAuthBase+"/email-verification"); err != nil {
+			return "", registerPageRequestError(err, passwordURL, fmt.Sprintf("打开密码注册页失败（%s）", s.lastAuthorizeLanding))
 		}
-		s.lastAuthorizeLanding = "signup path=/create-account/password"
 	default:
 		return "", registerPasswordStepUnavailableError{
 			message: fmt.Sprintf("上游未进入密码注册页（%s）", s.lastAuthorizeLanding),
@@ -1296,7 +1285,7 @@ func (s *registerSession) platformAuthorizeOnce(ctx context.Context, deviceID, e
 		"X-Curl-Follow-Redirect":      "1",
 	}, nil, 10, 200)
 	if err != nil {
-		return "", registerAuthorizationRequestError(err, targetURL)
+		return "", registerPageRequestError(err, targetURL, "授权入口请求失败")
 	}
 	finalURL := ""
 	if resp != nil && resp.Request != nil && resp.Request.URL != nil {
@@ -1884,14 +1873,7 @@ func (s *registerSession) visitAuthPage(ctx context.Context, rawURL, referer str
 	if referer == "" {
 		referer = registerAuthBase + "/email-verification"
 	}
-	headers := s.registerAuthPageHeaders(referer)
-	headers["X-Curl-Follow-Redirect"] = "1"
-	_, _, err := s.requestTextResponse(ctx, stdhttp.MethodGet, rawURL, headers, nil, 200)
-	return err
-}
-
-func (s *registerSession) registerAuthPageHeaders(referer string) map[string]string {
-	return map[string]string{
+	_, _, err := s.requestTextResponse(ctx, stdhttp.MethodGet, rawURL, map[string]string{
 		"Accept":                      "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
 		"DNT":                         "1",
 		"Referer":                     referer,
@@ -1906,7 +1888,9 @@ func (s *registerSession) registerAuthPageHeaders(referer string) map[string]str
 		"Sec-Fetch-Site":              "same-origin",
 		"Sec-Fetch-User":              "?1",
 		"Upgrade-Insecure-Requests":   "1",
-	}
+		"X-Curl-Follow-Redirect":      "1",
+	}, nil, 200)
+	return err
 }
 
 func (s *registerSession) createAccount(ctx context.Context, deviceID string, profile registerProfileConfig) (string, error) {

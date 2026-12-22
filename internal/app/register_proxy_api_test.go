@@ -378,6 +378,31 @@ func TestRegisterDynamicProxyDoesNotRotateOrdinaryDenialsOrOtherHosts(t *testing
 	}
 }
 
+func TestRegisterPasswordPageRefusalDoesNotRotateProxy(t *testing.T) {
+	session, err := newRegisterSession("", 30, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.close()
+	session.rotateProxy = func(context.Context) error {
+		t.Fatal("password page refusal triggered a proxy change")
+		return nil
+	}
+	session.proxyRotationsRemaining = 2
+	session.client.Transport = mfaRoundTripper(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusForbidden,
+			Header:     http.Header{"Cf-Mitigated": {"challenge"}},
+			Body:       io.NopCloser(strings.NewReader("Access denied")),
+		}, nil
+	})
+	err = session.visitAuthPage(t.Context(), registerAuthBase+"/create-account/password", "")
+	var refused registerPasswordStepUnavailableError
+	if !errors.As(err, &refused) {
+		t.Fatalf("expected a password page refusal, got %v", err)
+	}
+}
+
 func TestSwitchRegisterProxyPreservesIdentityAndCookies(t *testing.T) {
 	session, _ := newRegisterSession("http://127.0.0.1:8000", 30, nil)
 	defer session.close()

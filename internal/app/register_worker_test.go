@@ -42,7 +42,7 @@ func (d *registerRedirectDoer) Do(req *fhttp.Request) (*fhttp.Response, error) {
 	return &fhttp.Response{
 		StatusCode: http.StatusOK,
 		Header:     fhttp.Header{},
-		Body:       io.NopCloser(strings.NewReader(`<!doctype html><html><div id="app"></div></html>`)),
+		Body:       io.NopCloser(strings.NewReader("<html>create-account/password</html>")),
 		Request:    req,
 	}, nil
 }
@@ -104,76 +104,11 @@ func TestPlatformAuthorizeForRegistrationBranches(t *testing.T) {
 			if doer.requests != tc.requests || (verifier != "") != tc.allowed || (err == nil) != tc.allowed {
 				t.Fatalf("verifier present=%t requests=%d err=%v", verifier != "", doer.requests, err)
 			}
-			if tc.allowed && session.lastAuthorizeLanding != "signup path=/create-account/password" {
-				t.Fatal("confirmed password page was not reflected in the landing diagnostic")
-			}
 			if !tc.allowed {
 				var unavailable registerPasswordStepUnavailableError
 				if !errors.As(err, &unavailable) {
 					t.Fatalf("unexpected rejection: %v", err)
 				}
-			}
-		})
-	}
-}
-
-func TestRegisterPasswordPageRejectsUnconfirmedResponse(t *testing.T) {
-	const authPage = "fake-private-session"
-	const target = registerAuthBase + "/create-account/password?auth_page=" + authPage
-	const passwordPage = `<html><body><div id="app"></div></body></html>`
-	for _, tc := range []struct {
-		name, finalURL, body, mitigation, location string
-		status                                     int
-		transportError                             bool
-	}{
-		{name: "redirect response", location: "https://example.invalid/other", status: 302},
-		{name: "redirected to verification", finalURL: registerAuthBase + "/email-verification", body: passwordPage, status: 200},
-		{name: "wrong origin", finalURL: "https://example.invalid/create-account/password", body: passwordPage, status: 200},
-		{name: "access denied document", body: `<html><title>Access Denied</title></html>`, status: 200},
-		{name: "non-HTML response", body: `{"error":"invalid session"}`, status: 200},
-		{name: "access challenge", body: passwordPage, status: 200, mitigation: "challenge"},
-		{name: "access challenge document", body: `<html><title>Just a moment...</title></html>`, status: 200},
-		{name: "HTTP error", body: authPage, status: 403, mitigation: "challenge"},
-		{name: "transport error", transportError: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			session, err := newRegisterSession("", 2, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer session.close()
-			calls := 0
-			session.client.Transport = mfaRoundTripper(func(req *http.Request) (*http.Response, error) {
-				calls++
-				if tc.transportError {
-					return nil, io.EOF
-				}
-				final := req
-				if tc.finalURL != "" {
-					final, _ = http.NewRequestWithContext(req.Context(), req.Method, tc.finalURL, nil)
-				}
-				header := http.Header{"Cf-Mitigated": {tc.mitigation}}
-				if tc.location != "" {
-					header.Set("Location", tc.location)
-				}
-				return &http.Response{
-					StatusCode: tc.status,
-					Header:     header,
-					Body:       io.NopCloser(strings.NewReader(tc.body)),
-					Request:    final,
-				}, nil
-			})
-			session.rotateProxy = func(context.Context) error {
-				t.Fatal("a rejected password page must not rotate proxy")
-				return nil
-			}
-			session.proxyRotationsRemaining = 1
-			err = session.visitRegisterPasswordPage(t.Context(), target)
-			if calls != 1 || err == nil || strings.Contains(err.Error(), authPage) {
-				t.Fatal("password page must stop after one request and keep session parameters out of the diagnostic")
-			}
-			if tc.transportError && !errors.Is(err, io.EOF) {
-				t.Fatal("transport cause lost")
 			}
 		})
 	}
