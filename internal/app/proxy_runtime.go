@@ -28,7 +28,7 @@ func (d *proxyHealthDoer) Do(req *http.Request) (*http.Response, error) {
 		}
 	}
 	if err != nil {
-		err = redactProxyTransportError(err, d.route.URL)
+		err = diagnoseProxyTransportError(err, d.route.URL)
 		if chatGPTRequest && resp == nil && req.Context().Err() == nil {
 			err = &proxyConnectionError{cause: err}
 		}
@@ -42,6 +42,10 @@ func (e *proxyConnectionError) Error() string { return e.cause.Error() }
 func (e *proxyConnectionError) Unwrap() error { return e.cause }
 
 func isProxyConnectionFailure(err error) bool {
+	var transportErr *proxyTransportError
+	if errors.As(err, &transportErr) {
+		return true
+	}
 	var proxyErr *proxyConnectionError
 	if errors.As(err, &proxyErr) {
 		return true
@@ -72,6 +76,9 @@ func (e *redactedTransportError) Error() string { return e.message }
 func (e *redactedTransportError) Unwrap() error { return e.cause }
 
 func redactProxyTransportError(err error, proxyURL string) error {
+	if err == nil {
+		return nil
+	}
 	parsed, parseErr := url.Parse(proxyURL)
 	if parseErr != nil || parsed.User == nil {
 		return err

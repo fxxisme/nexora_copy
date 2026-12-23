@@ -5,7 +5,6 @@ import { useRef, useState, type ChangeEvent } from "react";
 import {
   ArrowLeft,
   Bot,
-  Copy,
   ExternalLink,
   FileJson,
   FileText,
@@ -15,6 +14,7 @@ import {
   LogIn,
   ServerCog,
   Upload,
+  Copy,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -29,31 +29,27 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Textarea } from "@/components/ui/textarea";
-import {
-  createAccounts,
-  finishOAuthLogin,
-  startOAuthLogin,
-  type Account,
-  type AccountImportRecord,
-  type OAuthLoginStartResponse,
-} from "@/lib/api";
+import { createAccounts, finishOAuthLogin, previewAccounts, startOAuthLogin, type AccountImportRecord, type AccountImportStream, type AccountSourceType, type OAuthLoginStartResponse } from "@/lib/api";
+import { parseAccountImportJSON } from "@/lib/account-import";
 import { cn } from "@/lib/utils";
 
 type ImportMethod = "menu" | "token" | "session" | "cpa" | "oauth";
-type AccountSourceType = "web" | "codex";
+
+type ImportSelection = {
+  tokens: string[];
+  source?: AccountSourceType;
+  records?: AccountImportRecord[];
+  successText?: string;
+};
 
 type AccountImportDialogProps = {
   disabled?: boolean;
-  onImported: (items: Account[]) => void;
+  onImported: (progressId?: string, stream?: AccountImportStream) => void;
 };
 
 type PendingCpaImport = {
-  tokens: string[];
   records: AccountImportRecord[];
   parsedFileCount: number;
-  parsedAccountCount: number;
-  codexCount: number;
-  webCount: number;
   errorCount: number;
 };
 
@@ -75,30 +71,6 @@ function getCpaAccessToken(value: unknown) {
   const payload = value as { access_token?: unknown; accessToken?: unknown };
   const token = payload?.access_token ?? payload?.accessToken;
   return typeof token === "string" ? token.trim() : "";
-}
-
-function extractAccountsFromValue(
-  parsed: unknown,
-  sourceFileName?: string,
-): { tokens: string[]; records: AccountImportRecord[] } {
-  const items = Array.isArray(parsed) ? parsed : [parsed];
-  const tokens: string[] = [];
-  const records: AccountImportRecord[] = [];
-
-  for (const item of items) {
-    if (item && typeof item === "object") {
-      const token = getCpaAccessToken(item);
-      if (token) {
-        tokens.push(token);
-        records.push({
-          ...(item as Record<string, unknown>),
-          ...(sourceFileName ? { cpa_file_name: sourceFileName } : {}),
-        } as AccountImportRecord);
-      }
-    }
-  }
-
-  return { tokens, records };
 }
 
 function readFileAsText(file: File) {
@@ -125,16 +97,16 @@ function MethodCard({
     <button
       type="button"
       onClick={onClick}
-      className="w-full rounded-2xl border border-border bg-card p-0 text-left transition hover:border-foreground/20 hover:bg-accent"
+      className="w-full rounded-2xl border border-stone-200 bg-white p-0 text-left transition hover:border-stone-300 hover:bg-stone-50"
     >
       <Card className="rounded-2xl border-0 bg-transparent shadow-none">
         <CardContent className="flex items-start gap-4 p-4">
-          <div className="rounded-xl bg-secondary p-3 text-foreground">
+          <div className="rounded-xl bg-stone-100 p-3 text-stone-700">
             <Icon className="size-5" />
           </div>
           <div className="space-y-1">
-            <div className="text-sm font-semibold text-foreground">{title}</div>
-            <div className="text-sm leading-6 text-muted-foreground">{description}</div>
+            <div className="text-sm font-semibold text-stone-900">{title}</div>
+            <div className="text-sm leading-6 text-stone-500">{description}</div>
           </div>
         </CardContent>
       </Card>
@@ -148,11 +120,11 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
   const [method, setMethod] = useState<ImportMethod>("menu");
   const [tokenInput, setTokenInput] = useState("");
   const [sessionInput, setSessionInput] = useState("");
-  const [cpaJsonInput, setCpaJsonInput] = useState("");
-  const [sourceType, setSourceType] = useState<AccountSourceType>("web");
+  const [sourceType, setSourceType] = useState<AccountSourceType>();
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [pendingCpaImport, setPendingCpaImport] = useState<PendingCpaImport | null>(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [preview, setPreview] = useState<(ImportSelection & { data: Awaited<ReturnType<typeof previewAccounts>> }) | null>(null);
   const [oauthEmailHint, setOauthEmailHint] = useState("");
   const [oauthSession, setOauthSession] = useState<OAuthLoginStartResponse | null>(null);
   const [oauthCallbackInput, setOauthCallbackInput] = useState("");
@@ -165,10 +137,10 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
     setMethod("menu");
     setTokenInput("");
     setSessionInput("");
-    setCpaJsonInput("");
-    setSourceType("web");
+    setSourceType(undefined);
     setPendingCpaImport(null);
     setConfirmOpen(false);
+    setPreview(null);
     setOauthEmailHint("");
     setOauthSession(null);
     setOauthCallbackInput("");
@@ -183,40 +155,47 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
   };
 
   const submitTokens = async (
-    tokens: string[],
-    successText?: string,
-    overrideSourceType?: AccountSourceType,
-    accountRecords: AccountImportRecord[] = [],
+    { tokens, source, records = [], successText }: ImportSelection,
+    confirmed = false,
   ) => {
     const normalizedTokens = tokens.map((item) => item.trim()).filter(Boolean);
-    const normalizedRecords = accountRecords.filter((item) => getCpaAccessToken(item));
-
-    if (normalizedTokens.length === 0 && normalizedRecords.length === 0) {
+    if (normalizedTokens.length === 0 && !records.some(getCpaAccessToken)) {
       toast.error("请先提供至少一个可用 Token");
       return;
     }
 
     setIsSubmitting(true);
     try {
-      const data = await createAccounts(normalizedTokens, overrideSourceType ?? sourceType, normalizedRecords);
-      onImported(data.items);
+      if (!confirmed) {
+        const data = await previewAccounts(normalizedTokens, source, records);
+        setPreview({ data, tokens: normalizedTokens, source, records, successText });
+        setConfirmOpen(true);
+        return;
+      }
+      const data = await createAccounts(normalizedTokens, source, records);
+      onImported(data.progress_id, data.stream);
       setOpen(false);
       resetState();
 
       const signupCount = data.signup_tokens ?? 0;
-      const summary = `${successText ?? "导入完成"}，新增 ${data.added ?? 0} 个，资料刷新 ${data.refreshed ?? 0} 个`;
+      if (data.progress_id) {
+        toast.success(`已接收 ${data.total} 条记录，正在后台刷新额度和套餐${signupCount ? `，其中 ${signupCount} 个带注册阶段标记` : ""}`);
+        return;
+      }
+      const mergedNote = data.merged ? `，同邮箱合并 ${data.merged} 个` : "";
+      const duplicateNote = data.duplicates ? `，批内去重 ${data.duplicates} 条` : "";
+      const existingNote = data.skipped ? `，已有账号 ${data.skipped} 个` : "";
+      const summary = `${successText ?? "导入完成"}，新增 ${data.added ?? 0} 个${existingNote}${duplicateNote}${mergedNote}，额度已确认 ${data.refreshed ?? 0} 个，额度未知 ${data.quota_unknown ?? 0} 个`;
       const signupNote = signupCount > 0 ? `，其中 ${signupCount} 个带注册阶段标记` : "";
       if ((data.errors?.length ?? 0) > 0) {
         const firstError = data.errors?.[0]?.error;
         toast.error(
-          `${summary}${signupNote}，资料刷新失败 ${data.errors?.length ?? 0} 个${firstError ? `，首个错误：${firstError}` : ""}`,
+          `${summary}${signupNote}，处理失败 ${data.errors?.length ?? 0} 条${firstError ? `，首个错误：${firstError}` : ""}`,
         );
       } else if (signupCount > 0) {
         toast.warning(`${summary}${signupNote}`);
       } else {
-        toast.success(
-          `${summary}，跳过 ${data.skipped ?? 0} 个重复项`,
-        );
+        toast.success(summary);
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : "导入账户失败";
@@ -226,78 +205,8 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
     }
   };
 
-  const handleStartOAuth = async () => {
-    setOauthStarting(true);
-    try {
-      const data = await startOAuthLogin(oauthEmailHint.trim());
-      setOauthSession(data);
-      setOauthCallbackInput("");
-      if (typeof window !== "undefined") {
-        window.open(data.authorize_url, "_blank", "noopener,noreferrer");
-      }
-      toast.success("已打开 OpenAI 授权页面，请在登录后复制 callback URL 回来");
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "OAuth 起始失败";
-      toast.error(message);
-    } finally {
-      setOauthStarting(false);
-    }
-  };
-
-  const handleFinishOAuth = async () => {
-    if (!oauthSession) {
-      toast.error("请先点击\"打开授权页面\"获取 session");
-      return;
-    }
-    const trimmed = oauthCallbackInput.trim();
-    if (!trimmed) {
-      toast.error("请粘贴 callback URL 或 code");
-      return;
-    }
-
-    setIsSubmitting(true);
-    try {
-      const data = await finishOAuthLogin(oauthSession.session_id, trimmed);
-      onImported(data.items);
-      setOpen(false);
-      resetState();
-
-      if ((data.errors?.length ?? 0) > 0) {
-        const firstError = data.errors?.[0]?.error;
-        toast.error(
-          `OAuth 登录完成，新增 ${data.added ?? 0} 个，已刷新 ${data.refreshed ?? 0} 个，失败 ${data.errors?.length ?? 0} 个${firstError ? `，首个错误：${firstError}` : ""}`,
-        );
-      } else {
-        toast.success(
-          `OAuth 登录完成，新增 ${data.added ?? 0} 个，跳过 ${data.skipped ?? 0} 个重复项，已自动刷新账号信息`,
-        );
-      }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "OAuth 换 token 失败";
-      toast.error(message);
-    } finally {
-      setIsSubmitting(false);
-    }
-  };
-
-  const handleCopyAuthorizeUrl = async () => {
-    if (!oauthSession) {
-      return;
-    }
-    try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(oauthSession.authorize_url);
-        toast.success("授权 URL 已复制到剪贴板");
-      } else {
-        toast.error("当前环境不支持自动复制，请手动选择并复制");
-      }
-    } catch {
-      toast.error("复制失败，请手动选择并复制");
-    }
-  };
-
   const handleImportTokenText = async () => {
-    await submitTokens(splitTokens(tokenInput), "Access Token 导入完成");
+    await submitTokens({ tokens: splitTokens(tokenInput), source: sourceType, successText: "Access Token 导入完成" });
   };
 
   const handleTxtSelected = async (event: ChangeEvent<HTMLInputElement>) => {
@@ -317,8 +226,11 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
         return;
       }
 
-      setTokenInput((prev) => (prev.trim() ? `${prev.trim()}\n${tokens.join("\n")}` : tokens.join("\n")));
-      toast.success(`已从 ${file.name} 追加 ${tokens.length} 个 Token`);
+      setTokenInput((prev) => {
+        const next = [...splitTokens(prev), ...tokens];
+        return next.join("\n");
+      });
+      toast.success(`已从 ${file.name} 读取 ${tokens.length} 个 Token`);
     } catch (error) {
       const message = error instanceof Error ? error.message : "读取 TXT 文件失败";
       toast.error(message);
@@ -326,25 +238,72 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
   };
 
   const handleImportSessionJson = async () => {
-    const raw = sessionInput.trim();
-    if (!raw) {
-      toast.error("请先粘贴 Session JSON");
+    if (!sessionInput.trim()) {
+      toast.error("请先粘贴完整 Session JSON");
       return;
     }
 
     try {
-      const parsed = JSON.parse(raw) as unknown;
-      const token = getSessionAccessToken(parsed);
+      const payload = JSON.parse(sessionInput) as unknown;
+      const token = getSessionAccessToken(payload);
 
       if (!token) {
-        toast.error("未在 JSON 中找到 accessToken");
+        toast.error("未从 Session JSON 中提取到 accessToken");
         return;
       }
 
-      await submitTokens([token], "Session JSON 导入完成", "web");
+      await submitTokens({ tokens: [token], source: "web", successText: "Session JSON 导入完成" });
     } catch (error) {
       const message = error instanceof Error ? error.message : "Session JSON 解析失败";
       toast.error(message);
+    }
+  };
+
+  const handleStartOAuth = async () => {
+    setOauthStarting(true);
+    try {
+      const data = await startOAuthLogin(oauthEmailHint.trim());
+      setOauthSession(data);
+      setOauthCallbackInput("");
+      window.open(data.authorize_url, "_blank", "noopener,noreferrer");
+      toast.success("已打开 OpenAI 授权页面，请登录后复制 callback URL 回来");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "OAuth 起始失败");
+    } finally {
+      setOauthStarting(false);
+    }
+  };
+
+  const handleFinishOAuth = async () => {
+    if (!oauthSession || !oauthCallbackInput.trim()) {
+      toast.error("请先获取授权会话并粘贴 callback URL 或 code");
+      return;
+    }
+    setIsSubmitting(true);
+    try {
+      const data = await finishOAuthLogin(oauthSession.session_id, oauthCallbackInput.trim());
+      onImported();
+      setOpen(false);
+      resetState();
+      if ((data.errors?.length ?? 0) > 0) {
+        toast.warning(`OAuth 登录完成，新增 ${data.added ?? 0} 个，刷新失败 ${data.errors?.length ?? 0} 个`);
+      } else {
+        toast.success(`OAuth 登录完成，新增 ${data.added ?? 0} 个，跳过重复项 ${data.skipped ?? 0} 个`);
+      }
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "OAuth 换 Token 失败");
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleCopyAuthorizeUrl = async () => {
+    if (!oauthSession) return;
+    try {
+      await navigator.clipboard.writeText(oauthSession.authorize_url);
+      toast.success("授权 URL 已复制到剪贴板");
+    } catch {
+      toast.error("复制失败，请手动选择并复制授权 URL");
     }
   };
 
@@ -357,87 +316,32 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
     }
 
     try {
-      let parsedFileCount = 0;
-      let errorCount = 0;
-      const allTokens: string[] = [];
-      const allRecords: AccountImportRecord[] = [];
-
-      for (const file of files) {
-        try {
+      const results = await Promise.all(
+        files.map(async (file) => {
           const raw = await readFileAsText(file);
           const parsed = JSON.parse(raw) as unknown;
-          const { tokens, records } = extractAccountsFromValue(parsed, file.name);
-          if (records.length > 0) {
-            allTokens.push(...tokens);
-            allRecords.push(...records);
-            parsedFileCount++;
-          } else {
-            errorCount++;
-          }
-        } catch {
-          errorCount++;
-        }
-      }
+          return parseAccountImportJSON(parsed, file.name);
+        }),
+      );
 
-      if (allRecords.length === 0) {
-        toast.error("所选 JSON 文件里没有读取到可用 access_token");
+      const records = results.flatMap((item) => item.rows);
+      const parsedFileCount = results.reduce((count, item) => count + item.records.length, 0);
+      const errorCount = results.reduce((count, item) => count + item.rejected, 0);
+
+      if (parsedFileCount === 0) {
+        toast.error("这些 JSON 文件里没有读取到可用 access_token");
         return;
       }
 
-      const codexCount = allRecords.filter(
-        (r) => String(r.type || r.source_type || "").toLowerCase() === "codex",
-      ).length;
-      const webCount = allRecords.length - codexCount;
-
       setPendingCpaImport({
-        tokens: allTokens,
-        records: allRecords,
+        records,
         parsedFileCount,
-        parsedAccountCount: allRecords.length,
-        codexCount,
-        webCount,
         errorCount,
       });
-      setConfirmOpen(true);
+      await submitTokens({ tokens: [], records });
     } catch (error) {
-      const message = error instanceof Error ? error.message : "读取 JSON 文件失败";
+      const message = error instanceof Error ? error.message : "读取账号 JSON 文件失败";
       toast.error(message);
-    }
-  };
-
-  const handleParsePastedCpaJson = () => {
-    const raw = cpaJsonInput.trim();
-    if (!raw) {
-      toast.error("请先粘贴 JSON 内容");
-      return;
-    }
-
-    try {
-      const parsed = JSON.parse(raw) as unknown;
-      const { tokens, records } = extractAccountsFromValue(parsed, "pasted-json");
-
-      if (records.length === 0) {
-        toast.error("未在粘贴的内容中识别到有效的 access_token");
-        return;
-      }
-
-      const codexCount = records.filter(
-        (r) => String(r.type || r.source_type || "").toLowerCase() === "codex",
-      ).length;
-      const webCount = records.length - codexCount;
-
-      setPendingCpaImport({
-        tokens,
-        records,
-        parsedFileCount: 1,
-        parsedAccountCount: records.length,
-        codexCount,
-        webCount,
-        errorCount: 0,
-      });
-      setConfirmOpen(true);
-    } catch {
-      toast.error("JSON 格式错误，请检查语法");
     }
   };
 
@@ -448,99 +352,58 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
           <button
             type="button"
             onClick={() => setMethod("menu")}
-            className="inline-flex items-center gap-1 text-sm text-muted-foreground transition hover:text-foreground"
+            className="inline-flex items-center gap-1 text-sm text-stone-500 transition hover:text-stone-800 dark:hover:text-stone-200"
           >
             <ArrowLeft className="size-4" />
             返回导入方式
           </button>
-          <div className="rounded-2xl border border-border bg-muted/40 p-4 text-sm leading-6 text-muted-foreground space-y-2">
-            <div className="font-medium text-foreground">操作步骤</div>
-            <ol className="list-decimal pl-5 space-y-1">
-              <li>（可选）填写你 ChatGPT 账号的邮箱，登录页会预填。</li>
-              <li>点击下方"打开授权页面"，在新标签里登录自己的 ChatGPT 账号。</li>
-              <li>登录完成后浏览器会跳到 <code className="rounded bg-muted px-1 font-mono text-xs text-foreground">platform.openai.com/auth/callback?code=...</code>。立刻从地址栏复制整段 URL（或开 F12 在 Network 里抓到 callback 那一行，右键 Copy → Copy URL）。</li>
-              <li>把 callback URL 粘到下面输入框，点"完成导入"。</li>
-            </ol>
+          <div className="rounded-2xl border border-border bg-muted/40 p-4 text-sm leading-6 text-muted-foreground">
+            生成授权链接后，在新标签页登录 ChatGPT；登录完成后复制 callback URL，回到这里完成导入。系统会保存 refresh token 并自动续期。
           </div>
           <div className="space-y-2">
             <label className="text-sm font-medium text-foreground">邮箱（可选预填）</label>
             <input
               type="email"
-              placeholder="you@example.com"
               value={oauthEmailHint}
               onChange={(event) => setOauthEmailHint(event.target.value)}
               disabled={Boolean(oauthSession) || oauthStarting}
+              placeholder="you@example.com"
               className="w-full rounded-xl border border-border bg-card px-3 py-2 text-sm text-foreground outline-none focus:border-primary"
             />
           </div>
           {!oauthSession ? (
-            <Button
-              type="button"
-              className="h-10 rounded-xl bg-primary px-5 text-primary-foreground hover:bg-primary/90"
-              onClick={() => void handleStartOAuth()}
-              disabled={oauthStarting}
-            >
+            <Button type="button" onClick={() => void handleStartOAuth()} disabled={oauthStarting}>
               {oauthStarting ? <LoaderCircle className="size-4 animate-spin" /> : <ExternalLink className="size-4" />}
               打开授权页面
             </Button>
           ) : (
             <div className="space-y-3">
-              <div className="rounded-2xl border border-border bg-muted/30 p-3 text-xs leading-6 text-foreground break-all font-mono">
-                {oauthSession.authorize_url}
-              </div>
+              <div className="break-all rounded-xl border border-border bg-muted/30 p-3 font-mono text-xs text-foreground">{oauthSession.authorize_url}</div>
               <div className="flex flex-wrap gap-2">
-                <Button
-                  type="button"
-                  variant="outline"
-                  className="rounded-xl border-border bg-card"
-                  onClick={() => void handleCopyAuthorizeUrl()}
-                >
-                  <Copy className="size-4" />
-                  复制授权 URL
+                <Button type="button" variant="outline" onClick={() => void handleCopyAuthorizeUrl()}>
+                  <Copy className="size-4" />复制授权 URL
                 </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  className="rounded-xl border-border bg-card"
-                  onClick={() => window.open(oauthSession.authorize_url, "_blank", "noopener,noreferrer")}
-                >
-                  <ExternalLink className="size-4" />
-                  再次打开
+                <Button type="button" variant="outline" onClick={() => window.open(oauthSession.authorize_url, "_blank", "noopener,noreferrer")}>
+                  <ExternalLink className="size-4" />再次打开
                 </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  className="rounded-xl border-border bg-card"
-                  onClick={() => {
-                    setOauthSession(null);
-                    setOauthCallbackInput("");
-                  }}
-                >
+                <Button type="button" variant="outline" onClick={() => { setOauthSession(null); setOauthCallbackInput(""); }}>
                   重新生成
                 </Button>
               </div>
               <div className="space-y-2">
                 <label className="text-sm font-medium text-foreground">粘贴 callback URL（或仅 code）</label>
                 <Textarea
-                  placeholder="https://platform.openai.com/auth/callback?code=...&state=..."
                   value={oauthCallbackInput}
                   onChange={(event) => setOauthCallbackInput(event.target.value)}
+                  placeholder="https://platform.openai.com/auth/callback?code=...&state=..."
                   className="min-h-24 resize-none rounded-xl border-border font-mono text-xs"
                 />
               </div>
             </div>
           )}
-          <div className="rounded-2xl border border-amber-500/20 bg-amber-500/10 p-4 text-sm leading-6 text-amber-600 dark:text-amber-400">
-            <div className="font-medium">注意</div>
-            <div>
-              授权码（code）只能使用一次。如果浏览器的 callback 页加载完成、显示了 OpenAI 的错误页，那 code 大概率已经被消耗，
-              请点击"重新生成"再走一次。整个流程在 10 分钟内完成即可。
-            </div>
-          </div>
         </div>
       );
     }
-
     if (method === "token") {
       const tokenCount = splitTokens(tokenInput).length;
 
@@ -550,61 +413,63 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
             <button
               type="button"
               onClick={() => setMethod("menu")}
-              className="inline-flex items-center gap-1 text-sm text-muted-foreground transition hover:text-foreground"
+              className="inline-flex items-center gap-1 text-sm text-stone-500 transition hover:text-stone-800"
             >
               <ArrowLeft className="size-4" />
               返回导入方式
             </button>
-            <span className="text-xs text-muted-foreground">当前识别 {tokenCount} 个 Token</span>
+            <span className="text-xs text-stone-400">当前识别 {tokenCount} 个 Token</span>
           </div>
           <div className="space-y-2">
-            <label className="text-sm font-medium text-foreground">Access Token 列表</label>
+            <label className="text-sm font-medium text-stone-700">Access Token 列表</label>
             <Textarea
               placeholder="每行一个 Access Token..."
               value={tokenInput}
               onChange={(event) => setTokenInput(event.target.value)}
-              className="min-h-56 resize-none rounded-xl border-border"
+              className="min-h-56 resize-none rounded-xl border-stone-200"
             />
           </div>
-          <div className="grid grid-cols-2 gap-2">
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
             {([
+              { value: undefined, label: "自动识别", desc: "按令牌判断，默认 Web" },
               { value: "web", label: "Web", desc: "普通 ChatGPT Web 画图" },
               { value: "codex", label: "Codex", desc: "Codex Responses 高分辨率" },
             ] as const).map((item) => {
               const active = sourceType === item.value;
               return (
                 <button
-                  key={item.value}
+                  key={item.label}
                   type="button"
+                  aria-pressed={active}
                   onClick={() => setSourceType(item.value)}
                   className={cn(
                     "rounded-xl border p-3 text-left transition",
                     active
-                      ? "border-primary bg-primary text-primary-foreground"
-                      : "border-border bg-card text-foreground hover:bg-accent",
+                      ? "border-stone-900 bg-stone-950 text-white"
+                      : "border-stone-200 bg-white text-stone-700 hover:border-stone-300",
                   )}
                 >
                   <div className="flex items-center gap-2 text-sm font-semibold">
                     {item.value === "codex" ? <Bot className="size-4" /> : <KeyRound className="size-4" />}
                     {item.label}
                   </div>
-                  <div className={cn("mt-1 text-xs", active ? "text-white/65" : "text-muted-foreground")}>
+                  <div className={cn("mt-1 text-xs", active ? "text-white/65" : "text-stone-500")}>
                     {item.desc}
                   </div>
                 </button>
               );
             })}
           </div>
-          <div className="rounded-2xl border border-dashed border-border bg-muted/40 p-4">
+          <div className="rounded-2xl border border-dashed border-stone-200 bg-stone-50 p-4">
             <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <div className="space-y-1">
-                <div className="text-sm font-medium text-foreground">从 TXT 文件导入</div>
-                <div className="text-sm leading-6 text-muted-foreground">支持 `.txt`，文件内容也是一行一个 Token。</div>
+                <div className="text-sm font-medium text-stone-800">从 TXT 文件导入</div>
+                <div className="text-sm leading-6 text-stone-500">支持 `.txt`，文件内容也是一行一个 Token。</div>
               </div>
               <Button
                 type="button"
                 variant="outline"
-                className="rounded-xl border-border bg-card"
+                className="rounded-xl border-stone-200 bg-white"
                 onClick={() => txtInputRef.current?.click()}
                 disabled={isSubmitting}
               >
@@ -630,19 +495,19 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
           <button
             type="button"
             onClick={() => setMethod("menu")}
-            className="inline-flex items-center gap-1 text-sm text-muted-foreground transition hover:text-foreground"
+            className="inline-flex items-center gap-1 text-sm text-stone-500 transition hover:text-stone-800"
           >
             <ArrowLeft className="size-4" />
             返回导入方式
           </button>
-          <div className="rounded-2xl border border-border bg-muted/40 p-4 text-sm leading-6 text-muted-foreground">
+          <div className="rounded-2xl border border-stone-200 bg-stone-50 p-4 text-sm leading-6 text-stone-600">
             打开
             {" "}
             <a
               href={sessionUrl}
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center gap-1 font-medium text-foreground underline underline-offset-4"
+              className="inline-flex items-center gap-1 font-medium text-stone-900 underline underline-offset-4"
             >
               {sessionUrl}
               <ExternalLink className="size-3.5" />
@@ -656,12 +521,12 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
             </div>
           </div>
           <div className="space-y-2">
-            <label className="text-sm font-medium text-foreground">Session JSON</label>
+            <label className="text-sm font-medium text-stone-700">Session JSON</label>
             <Textarea
               placeholder='粘贴完整 JSON，例如包含 "accessToken" 的对象...'
               value={sessionInput}
               onChange={(event) => setSessionInput(event.target.value)}
-              className="min-h-56 resize-none rounded-xl border-border font-mono text-xs"
+              className="min-h-56 resize-none rounded-xl border-stone-200 font-mono text-xs"
             />
           </div>
         </div>
@@ -671,55 +536,31 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
     if (method === "cpa") {
       return (
         <div className="space-y-4">
-          <div className="flex items-center justify-between">
-            <button
-              type="button"
-              onClick={() => setMethod("menu")}
-              className="inline-flex items-center gap-1 text-sm text-muted-foreground transition hover:text-foreground"
-            >
-              <ArrowLeft className="size-4" />
-              返回导入方式
-            </button>
-          </div>
-
-          <div className="rounded-2xl border border-dashed border-border bg-muted/40 p-5">
+          <button
+            type="button"
+            onClick={() => setMethod("menu")}
+            className="inline-flex items-center gap-1 text-sm text-stone-500 transition hover:text-stone-800"
+          >
+            <ArrowLeft className="size-4" />
+            返回导入方式
+          </button>
+          <div className="rounded-2xl border border-dashed border-stone-200 bg-stone-50 p-5">
             <div className="space-y-2">
-              <div className="text-sm font-medium text-foreground">选择本地 JSON 文件 / 备份文件</div>
-              <div className="text-sm leading-6 text-muted-foreground">
-                支持导入 <strong>完整账号导出备份（如 chatgpt2api 导出的 JSON 数组）</strong> 或 <strong>多选单个 CPA JSON 文件</strong>。系统将自动完整保留 <code>access_token</code>、<code>refresh_token</code>、<code>id_token</code>、<code>email</code> 等全部凭据与账号类型。
+              <div className="text-sm font-medium text-stone-800">选择账号 JSON 文件</div>
+              <div className="text-sm leading-6 text-stone-500">
+                支持 CPA 单账号对象、Sub2API 账号数组及本系统网页授权导出。自动识别 Web / Codex，保留 Token 等凭据；已有邮箱更新原账号。
               </div>
             </div>
             <Button
               type="button"
-              className="mt-4 rounded-xl bg-primary text-primary-foreground hover:bg-primary/90"
+              className="mt-4 rounded-xl bg-stone-950 text-white hover:bg-stone-800"
               onClick={() => cpaInputRef.current?.click()}
               disabled={isSubmitting}
             >
               <Files className="size-4" />
-              选择 JSON 文件（支持单文件数组或多个文件）
+              选择多个 JSON 文件
             </Button>
           </div>
-
-          <div className="space-y-2">
-            <label className="text-sm font-medium text-foreground">或者直接粘贴 JSON 文本</label>
-            <Textarea
-              placeholder='在此粘贴 JSON 文本（支持单个账号对象，或 [...] 完整账号数组）...'
-              value={cpaJsonInput}
-              onChange={(event) => setCpaJsonInput(event.target.value)}
-              className="min-h-32 resize-none rounded-xl border-border font-mono text-xs"
-            />
-            {cpaJsonInput.trim() ? (
-              <Button
-                type="button"
-                variant="outline"
-                className="mt-2 rounded-xl border-border bg-card"
-                onClick={handleParsePastedCpaJson}
-              >
-                解析粘贴的 JSON
-              </Button>
-            ) : null}
-          </div>
-
           <input
             ref={cpaInputRef}
             type="file"
@@ -728,11 +569,10 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
             className="hidden"
             onChange={(event) => void handleCpaSelected(event)}
           />
-
           {pendingCpaImport ? (
-            <div className="rounded-2xl border border-border bg-card p-4 text-sm leading-6 text-muted-foreground">
-              已就绪：共识别到 <strong className="text-foreground">{pendingCpaImport.parsedAccountCount}</strong> 个账号（来自 {pendingCpaImport.parsedFileCount} 个来源，其中 Codex 账号 {pendingCpaImport.codexCount} 个，Web 账号 {pendingCpaImport.webCount} 个）
-              {pendingCpaImport.errorCount > 0 ? `，另有 ${pendingCpaImport.errorCount} 个文件未能读取` : ""}。
+            <div className="rounded-2xl border border-stone-200 bg-white p-4 text-sm leading-6 text-stone-600">
+              最近一次读取到 {pendingCpaImport.parsedFileCount} 个 Token
+              {pendingCpaImport.errorCount > 0 ? `，另有 ${pendingCpaImport.errorCount} 条记录未提取成功` : ""}。
             </div>
           ) : null}
         </div>
@@ -742,8 +582,8 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
     return (
       <div className="space-y-3">
         <MethodCard
-          title="OAuth 登录已有账号（带自动刷新）"
-          description="用浏览器登录自己的 ChatGPT 账号，回填 callback URL 即可拿到 refresh_token，后台会自动续期。"
+          title="OAuth 登录已有账号（自动刷新）"
+          description="用浏览器登录自己的 ChatGPT 账号并粘贴 callback URL，自动导入 refresh token。"
           icon={LogIn}
           onClick={() => setMethod("oauth")}
         />
@@ -760,8 +600,8 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
           onClick={() => setMethod("session")}
         />
         <MethodCard
-          title="导入 JSON 账号备份 / CPA 文件"
-          description="支持导入 chatgpt2api 导出的完整备份（JSON 数组）或多个 CPA 文件，保留全部 token 与凭据元数据。"
+          title="导入账号 JSON 文件"
+          description="支持 CPA、Sub2API 及网页授权导出，可一次选择多个 JSON 文件。"
           icon={Files}
           onClick={() => setMethod("cpa")}
         />
@@ -795,55 +635,55 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
     <>
       <Dialog open={open} onOpenChange={handleOpenChange}>
         <Button
+          className="h-9 rounded-md bg-stone-950 px-4 text-white hover:bg-stone-800"
           onClick={() => setOpen(true)}
           disabled={disabled}
-          className="h-10 rounded-xl bg-primary px-5 text-primary-foreground hover:bg-primary/90"
         >
           <Upload className="size-4" />
-          导入账号
+          导入
         </Button>
-        <DialogContent className="flex max-h-[85vh] w-[min(92vw,560px)] flex-col rounded-2xl p-6">
+        <DialogContent showCloseButton={false} className="rounded-2xl p-6">
           <DialogHeader className="gap-2">
-            <DialogTitle>导入账号</DialogTitle>
+            <DialogTitle>
+              {method === "menu"
+                ? "导入账户"
+                : method === "token"
+                  ? "导入 Access Token"
+                  : method === "session"
+                    ? "导入 Session JSON"
+                    : method === "oauth"
+                      ? "OAuth 登录已有账号"
+                      : "导入账号 JSON"}
+            </DialogTitle>
             <DialogDescription className="text-sm leading-6">
-              请选择要导入账号的方式，支持直接输入或解析外部导出的凭据文件。
+              {method === "menu"
+                ? "选择一种导入方式。导入成功后会自动拉取邮箱、类型和额度。"
+                : method === "token"
+                  ? "支持手动粘贴或从 TXT 文件导入，一行一个 Token。"
+                  : method === "session"
+                    ? "粘贴完整 Session JSON，系统会自动提取 accessToken。"
+                    : method === "oauth"
+                      ? "在浏览器登录后粘贴 callback URL，完成 OAuth Token 导入。"
+                      : "支持一次读取多个本地 JSON 文件，并在提交前做数量确认。"}
             </DialogDescription>
           </DialogHeader>
 
-          <div className="flex-1 overflow-y-auto pr-1">
-            {renderMethodBody()}
-          </div>
+          {renderMethodBody()}
 
           <DialogFooter className="pt-2">
             <Button
               variant="secondary"
-              className="h-10 rounded-xl bg-secondary px-5 text-secondary-foreground hover:bg-secondary/80"
-              onClick={() => {
-                setOpen(false);
-                resetState();
-              }}
-              disabled={isSubmitting}
+              className="h-10 rounded-xl bg-stone-100 px-5 text-stone-700 hover:bg-stone-200"
+              onClick={() => setOpen(false)}
+              disabled={footerDisabled}
             >
               取消
             </Button>
-            {method === "oauth" ? (
-              <Button
-                className={cn(
-                  "h-10 rounded-xl bg-primary px-5 text-primary-foreground hover:bg-primary/90",
-                  !oauthSession ? "hidden" : "",
-                )}
-                onClick={() => void handleFinishOAuth()}
-                disabled={footerDisabled || !oauthSession || !oauthCallbackInput.trim()}
-              >
-                {isSubmitting ? <LoaderCircle className="size-4 animate-spin" /> : null}
-                完成导入
-              </Button>
-            ) : null}
             {method === "token" ? (
               <Button
-                className="h-10 rounded-xl bg-primary px-5 text-primary-foreground hover:bg-primary/90"
+                className="h-10 rounded-xl bg-stone-950 px-5 text-white hover:bg-stone-800"
                 onClick={() => void handleImportTokenText()}
-                disabled={footerDisabled || splitTokens(tokenInput).length === 0}
+                disabled={footerDisabled}
               >
                 {isSubmitting ? <LoaderCircle className="size-4 animate-spin" /> : null}
                 导入 Token
@@ -851,7 +691,7 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
             ) : null}
             {method === "session" ? (
               <Button
-                className="h-10 rounded-xl bg-primary px-5 text-primary-foreground hover:bg-primary/90"
+                className="h-10 rounded-xl bg-stone-950 px-5 text-white hover:bg-stone-800"
                 onClick={() => void handleImportSessionJson()}
                 disabled={footerDisabled}
               >
@@ -862,13 +702,23 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
             {method === "cpa" ? (
               <Button
                 className={cn(
-                  "h-10 rounded-xl bg-primary px-5 text-primary-foreground hover:bg-primary/90",
+                  "h-10 rounded-xl bg-stone-950 px-5 text-white hover:bg-stone-800",
                   !pendingCpaImport ? "hidden" : "",
                 )}
-                onClick={() => setConfirmOpen(true)}
+                onClick={() => void submitTokens({ tokens: [], records: pendingCpaImport?.records })}
                 disabled={footerDisabled || !pendingCpaImport}
               >
                 查看导入确认
+              </Button>
+            ) : null}
+            {method === "oauth" ? (
+              <Button
+                className="h-10 rounded-xl bg-stone-950 px-5 text-white hover:bg-stone-800"
+                onClick={() => void handleFinishOAuth()}
+                disabled={footerDisabled || !oauthSession || !oauthCallbackInput.trim()}
+              >
+                {isSubmitting ? <LoaderCircle className="size-4 animate-spin" /> : null}
+                完成导入
               </Button>
             ) : null}
           </DialogFooter>
@@ -878,39 +728,39 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
       <Dialog open={confirmOpen} onOpenChange={setConfirmOpen}>
         <DialogContent className="rounded-2xl p-6">
           <DialogHeader className="gap-2">
-            <DialogTitle>确认导入账号数据</DialogTitle>
+            <DialogTitle>确认导入账号</DialogTitle>
             <DialogDescription className="text-sm leading-6">
-              {pendingCpaImport
-                ? `共识别到 ${pendingCpaImport.parsedAccountCount} 个账号（其中 Codex 账号 ${pendingCpaImport.codexCount} 个，Web 账号 ${pendingCpaImport.webCount} 个），全部凭据（refresh_token、id_token 等）均已就绪，是否确认导入？`
-                : "尚未读取到可导入的账号。"}
-              {pendingCpaImport?.errorCount
-                ? `另有 ${pendingCpaImport.errorCount} 个文件未能读取。`
-                : ""}
+              {preview && (
+                <>
+                  <span className="block">预计新增 {preview.data.summary.added} · 已有 {preview.data.summary.existing} · 批内重复 {preview.data.summary.duplicates}</span>
+                  {method === "cpa" && preview.data.summary.rt_provided != null && (
+                    <span className="block">
+                      提供 RT {preview.data.summary.rt_provided} · 未提供 {preview.data.summary.added + preview.data.summary.existing - preview.data.summary.rt_provided}（保留已有 RT）
+                    </span>
+                  )}
+                  <span className="block">格式错误 {preview.data.format_errors ?? preview.data.summary.invalid} · 邮箱冲突 {preview.data.identity_conflicts ?? 0}（跳过）</span>
+                  <span className="block">未识别邮箱 {preview.data.unidentified_email ?? preview.data.unknown}（导入后核验，核验前不参与调度）</span>
+                </>
+              )}
+              {preview?.data.errors?.map((row,i)=><span key={i} className="block text-destructive">{row.account}：{row.error}</span>)}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter className="pt-2">
             <Button
               variant="secondary"
-              className="h-10 rounded-xl bg-secondary px-5 text-secondary-foreground hover:bg-secondary/80"
+              className="h-10 rounded-xl bg-stone-100 px-5 text-stone-700 hover:bg-stone-200"
               onClick={() => setConfirmOpen(false)}
               disabled={isSubmitting}
             >
               返回
             </Button>
             <Button
-              className="h-10 rounded-xl bg-primary px-5 text-primary-foreground hover:bg-primary/90"
-              onClick={() =>
-                void submitTokens(
-                  pendingCpaImport?.tokens ?? [],
-                  "JSON 账号数据导入完成",
-                  undefined,
-                  pendingCpaImport?.records ?? [],
-                )
-              }
-              disabled={isSubmitting || !pendingCpaImport}
+              className="h-10 rounded-xl bg-stone-950 px-5 text-white hover:bg-stone-800"
+              onClick={() => { if (preview) void submitTokens(preview, true); }}
+              disabled={isSubmitting || !preview || preview.data.summary.added+preview.data.summary.existing===0}
             >
               {isSubmitting ? <LoaderCircle className="size-4 animate-spin" /> : null}
-              确认导入 ({pendingCpaImport?.parsedAccountCount ?? 0})
+              确认导入有效账号
             </Button>
           </DialogFooter>
         </DialogContent>

@@ -27,22 +27,19 @@ func TestImageGenerationErrorReturnsDetailedOpenAIMessage(t *testing.T) {
 
 	s.handleV1ImagesGenerations(response, request)
 
-	if response.Code != http.StatusBadGateway {
-		t.Fatalf("status = %d, want %d: %s", response.Code, http.StatusBadGateway, response.Body.String())
+	if response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want %d: %s", response.Code, http.StatusServiceUnavailable, response.Body.String())
 	}
 	var body struct {
 		Error struct {
 			Message string `json:"message"`
 			Type    string `json:"type"`
 		} `json:"error"`
-		Detail struct {
-			Error string `json:"error"`
-		} `json:"detail"`
 	}
 	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
 		t.Fatal(err)
 	}
-	if body.Error.Message != "no available image quota" || body.Detail.Error != body.Error.Message {
+	if body.Error.Message != v1Unavailable.Message {
 		t.Fatalf("expected detailed error in both response formats, got %+v", body)
 	}
 	if body.Error.Type != "server_error" {

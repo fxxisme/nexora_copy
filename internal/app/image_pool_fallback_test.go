@@ -19,6 +19,11 @@ func TestImageProxyFallbackRequiresPreflightConnectionFailure(t *testing.T) {
 	if !shouldRetryImageWithFallback(ctx, Account{}, client, connectErr, "gpt-image-2", "") {
 		t.Fatal("preflight proxy failure should use a fallback outlet")
 	}
+	disabled := new(Server).withImageRetryPolicy(ctx)
+	if canRetryImageProxyPreflight(disabled, client, connectErr, "gpt-image-2", "") ||
+		shouldRetryImageWithFallback(disabled, Account{}, client, connectErr, "gpt-image-2", "") {
+		t.Fatal("disabled retries must stop both sibling and fallback route attempts")
+	}
 	client.imageConversationStarted = true
 	if shouldRetryImageWithFallback(ctx, Account{}, client, connectErr, "gpt-image-2", "") {
 		t.Fatal("conversation dispatch must not be repeated")
@@ -121,14 +126,14 @@ func TestImageFallbackUsesDistinctConfiguredOutlet(t *testing.T) {
 func TestProxyConnectionFailureDoesNotCountAgainstAccount(t *testing.T) {
 	store := NewStore(filepath.Join(t.TempDir(), "data"))
 	defer store.Close()
-	if err := store.SaveAccounts([]Account{{AccessToken: "token", Status: "正常", Quota: 3}}); err != nil {
+	if err := store.SaveAccounts([]Account{{AccessToken: "token", Status: "active", Quota: 3}}); err != nil {
 		t.Fatal(err)
 	}
 	s := &Server{store: store}
-	s.markAccountFailure("token", &proxyConnectionError{cause: errors.New("connection reset")}, true, "")
-	s.markAccountFailure("token", &upstreamStatusError{StatusCode: http.StatusProxyAuthRequired}, true, "")
+	s.markAccountFailureFor(s.store.LoadAccounts()[0], &proxyConnectionError{cause: errors.New("connection reset")}, true, "")
+	s.markAccountFailureFor(s.store.LoadAccounts()[0], &upstreamStatusError{StatusCode: http.StatusProxyAuthRequired}, true, "")
 	account := store.LoadAccounts()[0]
-	if account.Fail != 0 || account.Status != "正常" || account.Quota != 3 {
+	if account.Fail != 0 || account.Status != "active" || account.Quota != 3 {
 		t.Fatalf("proxy failure changed account health: %+v", account)
 	}
 }

@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -19,6 +21,38 @@ type mfaRoundTripper func(*http.Request) (*http.Response, error)
 
 func (fn mfaRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) { return fn(req) }
 
+func TestMFAFailurePreservesAccountClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name, code string
+		wantStatus AccountStatus
+		status     int
+	}{
+		{"expired", "token_expired", "abnormal", 401},
+		{"deactivated", "account_deactivated", "banned", 403},
+		{"temporary", "server_error", "abnormal", 503},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := pendingRecoveryTestServer(t)
+			password := "saved-password"
+			if err := s.store.SaveAccounts([]Account{{AccessToken: "saved-token", Email: emailIdentityTestPtr("saved-token@example.com"), Password: &password, Status: "active", MFAStatus: "failed"}}); err != nil {
+				t.Fatal(err)
+			}
+			session := &registerSession{client: &http.Client{Transport: mfaRoundTripper(func(*http.Request) (*http.Response, error) {
+				body := fmt.Sprintf(`{"error":{"code":%q},"secret":"must-not-leak","session_id":"must-not-leak"}`, tc.code)
+				return &http.Response{StatusCode: tc.status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+			})}}
+			err := s.register.enableRegisterMFA(context.Background(), session, s.store.LoadAccounts()[0], "device")
+			got := s.store.LoadAccounts()[0]
+			if err == nil || strings.Contains(err.Error(), "must-not-leak") || got.Status != tc.wantStatus || got.MFAStatus != "failed" || ptrString(got.Password) != password || got.AccessToken != "saved-token" {
+				t.Fatalf("incorrect MFA failure handling: err=%v status=%s mfa=%s", err, got.Status, got.MFAStatus)
+			}
+			if tc.code == "account_deactivated" && !isAccountDeactivatedError(err) {
+				t.Fatal("deactivation code was lost")
+			}
+		})
+	}
+}
+
 func TestRegisterTOTP(t *testing.T) {
 	code, err := registerTOTP("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", time.Unix(59, 0))
 	if err != nil || code != "287082" {
@@ -26,6 +60,195 @@ func TestRegisterTOTP(t *testing.T) {
 	}
 	if _, err := registerTOTP("invalid!", time.Now()); err == nil {
 		t.Fatal("invalid secret accepted")
+	}
+}
+
+func TestUnsupportedCountryIsEligibleForProxyFailover(t *testing.T) {
+	if !isTransientRegisterNetworkError(errors.New(`GET authorize failed: status=403 code=unsupported_country_region_territory`)) {
+		t.Fatal("unsupported country rejection should rotate the egress proxy")
+	}
+}
+
+func TestAuthTimeoutIsEligibleForProxyFailoverButMailboxTimeoutIsNot(t *testing.T) {
+	if !isTransientRegisterNetworkError(errors.New(`POST https://auth.openai.com/api/accounts/create_account: context deadline exceeded`)) {
+		t.Fatal("auth request timeout should rotate the egress proxy")
+	}
+	if isTransientRegisterNetworkError(errors.New(`获取邮箱验证码失败: iCloud Privacy Mail 等待验证码中断: context deadline exceeded`)) {
+		t.Fatal("mailbox OTP timeout should preserve the recovery record")
+	}
+}
+
+func TestOAuthTokenTimeoutIsRetryable(t *testing.T) {
+	if !registerShouldRetryOAuthToken(context.DeadlineExceeded) {
+		t.Fatal("OAuth token timeout should be retried")
+	}
+	if registerShouldRetryOAuthToken(errors.New("POST oauth/token failed: status=400 code=invalid_grant")) {
+		t.Fatal("invalid OAuth grant must not be retried")
+	}
+}
+
+func TestEmailOTPResendRateLimitIsEligibleForProxyFailover(t *testing.T) {
+	if !isTransientRegisterNetworkError(errors.New("账号接口请求未被接受: HTTP 429 code=rate_limit_exceeded")) {
+		t.Fatal("email OTP resend rate limit should rotate the egress proxy")
+	}
+	if isTransientRegisterNetworkError(errors.New("image generation usage_limit_reached")) {
+		t.Fatal("account usage limit must not rotate the registration proxy")
+	}
+}
+
+func TestRegisterMFAEnrollmentSwitchesProxyAfterConnectionReset(t *testing.T) {
+	store := NewStore(t.TempDir())
+	defer store.Close()
+	group, err := store.SaveProxyGroup(proxyGroupInput{Name: "register", Strategy: "round_robin", Nodes: []proxyNodeInput{
+		{URL: "http://127.0.0.1:7801"}, {URL: "http://127.0.0.1:7802"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveAccounts([]Account{{AccessToken: "token", Email: emailIdentityTestPtr("token@example.com"), Status: "abnormal", MFAStatus: "pending"}}); err != nil {
+		t.Fatal(err)
+	}
+	firstCalls, secondCalls := 0, 0
+	first := &registerSession{
+		proxyRoute: proxyRoute{URL: group.Nodes[0].URL, NodeID: group.Nodes[0].ID},
+		client: &http.Client{Transport: mfaRoundTripper(func(*http.Request) (*http.Response, error) {
+			firstCalls++
+			return nil, syscall.ECONNRESET
+		})},
+	}
+	svc := &registerService{store: store, server: &Server{store: store}, cfg: RegisterConfig{Proxy: "group:" + group.ID}}
+	svc.mfaSessionFactory = func(proxyURL string) (*registerSession, error) {
+		if proxyURL != group.Nodes[1].URL {
+			t.Fatalf("fallback proxy=%q", proxyURL)
+		}
+		return &registerSession{client: &http.Client{Transport: mfaRoundTripper(func(req *http.Request) (*http.Response, error) {
+			secondCalls++
+			response := `{"secret":"GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ","session_id":"session"}`
+			if strings.HasSuffix(req.URL.Path, "/activate_enrollment") {
+				response = `{"success":true}`
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(response)), Header: http.Header{}}, nil
+		})}}, nil
+	}
+	if err := svc.enableRegisterMFAWithFailover(context.Background(), first, store.LoadAccounts()[0], "device"); err != nil {
+		t.Fatal(err)
+	}
+	if firstCalls != 1 || secondCalls != 2 {
+		t.Fatalf("calls on failed/healthy nodes=%d/%d", firstCalls, secondCalls)
+	}
+	groups, err := store.LoadProxyGroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if groups[0].Nodes[0].Health.State != "unhealthy" || groups[0].Nodes[1].Health.State != "healthy" {
+		t.Fatalf("proxy health after failover=%v/%v", groups[0].Nodes[0].Health.State, groups[0].Nodes[1].Health.State)
+	}
+	if route, err := svc.resolveRegisterProxy("group:" + group.ID); err != nil || route.NodeID != group.Nodes[1].ID {
+		t.Fatalf("next registration route=%+v err=%v", route, err)
+	}
+	if account := store.LoadAccounts()[0]; account.MFAStatus != "enabled" || account.Status != "active" {
+		t.Fatalf("account after failover: status=%q mfa=%q", account.Status, account.MFAStatus)
+	}
+}
+
+func TestRegisterMFAActivationSwitchesProxyWithoutReenrollment(t *testing.T) {
+	store := NewStore(t.TempDir())
+	defer store.Close()
+	group, err := store.SaveProxyGroup(proxyGroupInput{Name: "register", Nodes: []proxyNodeInput{
+		{URL: "http://127.0.0.1:7811"}, {URL: "http://127.0.0.1:7812"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveAccounts([]Account{{AccessToken: "token", Email: emailIdentityTestPtr("token@example.com"), Status: "abnormal", MFAStatus: "pending"}}); err != nil {
+		t.Fatal(err)
+	}
+	first := &registerSession{
+		proxyRoute: proxyRoute{URL: group.Nodes[0].URL, NodeID: group.Nodes[0].ID},
+		client: &http.Client{Transport: mfaRoundTripper(func(req *http.Request) (*http.Response, error) {
+			if strings.HasSuffix(req.URL.Path, "/enroll") {
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"secret":"GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ","session_id":"session"}`)), Header: http.Header{}}, nil
+			}
+			return nil, syscall.ECONNRESET
+		})},
+	}
+	svc := &registerService{store: store, server: &Server{store: store}, cfg: RegisterConfig{Proxy: "group:" + group.ID}}
+	svc.mfaSessionFactory = func(proxyURL string) (*registerSession, error) {
+		return &registerSession{client: &http.Client{Transport: mfaRoundTripper(func(req *http.Request) (*http.Response, error) {
+			if !strings.HasSuffix(req.URL.Path, "/activate_enrollment") {
+				t.Errorf("unexpected reenrollment on fallback: %s", req.URL.Path)
+			}
+			var body map[string]string
+			if err := json.NewDecoder(req.Body).Decode(&body); err != nil || body["session_id"] != "session" || len(body["code"]) != 6 {
+				t.Errorf("activation body=%v err=%v", body, err)
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"success":true}`)), Header: http.Header{}}, nil
+		})}}, nil
+	}
+	if err := svc.enableRegisterMFAWithFailover(context.Background(), first, store.LoadAccounts()[0], "device"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRegisterMFAEnrollDoesNotRetryHTTPError(t *testing.T) {
+	calls := 0
+	session := &registerSession{client: &http.Client{Transport: mfaRoundTripper(func(req *http.Request) (*http.Response, error) {
+		calls++
+		return &http.Response{StatusCode: http.StatusConflict, Body: io.NopCloser(strings.NewReader(`{}`)), Header: http.Header{}}, nil
+	})}}
+	_, err := session.registerMFARequest(context.Background(), http.MethodPost, "/enroll", "token", "device", nil)
+	if calls != 1 || err == nil || !strings.Contains(err.Error(), "HTTP 409") {
+		t.Fatalf("HTTP error retry: calls=%d err=%v", calls, err)
+	}
+}
+
+func TestFailedMFAEnrollmentPreservesSavedSecret(t *testing.T) {
+	for _, status := range []string{"pending", "enabled"} {
+		t.Run(status, func(t *testing.T) {
+			store := NewStore(t.TempDir())
+			defer store.Close()
+			secret := "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+			if err := store.SaveAccounts([]Account{{AccessToken: "token", Email: emailIdentityTestPtr("token@example.com"), MFAStatus: status, MFASecret: &secret}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.updateObservedMFA(store.LoadAccounts()[0], "failed", ""); err != nil {
+				t.Fatal(err)
+			}
+			account := store.LoadAccounts()[0]
+			if account.MFAStatus != status || ptrString(account.MFASecret) != secret {
+				t.Fatal("failed enrollment discarded a key that may already be active upstream")
+			}
+		})
+	}
+}
+
+func TestAccountMFASetupRejectsAccountWithoutFailedEnrollment(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "config.json"), []byte(`{"auth-key":"admin-key"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewServer(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Shutdown(t.Context())
+	if err := s.store.SaveAccounts([]Account{{AccessToken: "token", Email: emailIdentityTestPtr("token@example.com"), MFAStatus: "enabled"}}); err != nil {
+		t.Fatal(err)
+	}
+	request := func(admin bool) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/accounts/mfa/setup", strings.NewReader(`{"email":"token@example.com"}`))
+		if admin {
+			req.Header.Set("Authorization", "Bearer admin-key")
+		}
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+	if got := request(false).Code; got != http.StatusUnauthorized {
+		t.Fatalf("anonymous status=%d", got)
+	}
+	if got := request(true).Code; got != http.StatusConflict {
+		t.Fatalf("already enabled status=%d", got)
 	}
 }
 
@@ -56,47 +279,45 @@ func TestImportRegisterAccountConcurrent(t *testing.T) {
 	}
 }
 
-func TestAccountMFACodeRequiresAdminAndEnabledStatus(t *testing.T) {
-	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, "config.json"), []byte(`{"auth-key":"admin-key"}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	s, err := NewServer(root)
-	if err != nil {
-		t.Fatal(err)
-	}
+func TestAccountMFACodeRequiresAdminAndAvailableSecret(t *testing.T) {
+	s := pendingRecoveryTestServer(t)
 	secret := "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
-	if err := s.store.SaveAccounts([]Account{{AccessToken: "token", Status: "正常", MFAStatus: "enabled", MFASecret: &secret}}); err != nil {
+	if err := s.store.SaveAccounts([]Account{{AccessToken: "token", Email: emailIdentityTestPtr("token@example.com"), Status: "active", MFAStatus: "enabled", MFASecret: &secret}}); err != nil {
 		t.Fatal(err)
 	}
 	request := func(admin bool) *httptest.ResponseRecorder {
 		t.Helper()
-		req := httptest.NewRequest(http.MethodPost, "/api/accounts/mfa/code", strings.NewReader(`{"access_token":"token"}`))
+		req := httptest.NewRequest(http.MethodPost, "/api/accounts/mfa/code", strings.NewReader(`{"email":"token@example.com"}`))
 		if admin {
 			req.Header.Set("Authorization", "Bearer admin-key")
 		}
 		rec := httptest.NewRecorder()
-		s.Handler().ServeHTTP(rec, req)
+		s.handleAccountMFACode(rec, req)
 		return rec
 	}
 	if rec := request(false); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("anonymous status = %d", rec.Code)
 	}
-	rec := request(true)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("admin status = %d: %s", rec.Code, rec.Body.String())
+	checkCode := func() {
+		t.Helper()
+		rec := request(true)
+		var result struct {
+			Code string `json:"code"`
+		}
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &result) != nil || len(result.Code) != 6 {
+			t.Fatalf("invalid code response: HTTP %d", rec.Code)
+		}
 	}
-	var result struct {
-		Code string `json:"code"`
+	checkCode()
+	if err := s.store.updateObservedMFA(s.store.LoadAccounts()[0], "pending", secret); err != nil {
+		t.Fatal(err)
 	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil || len(result.Code) != 6 {
-		t.Fatalf("code response invalid: %v", err)
-	}
-	if err := s.store.updateAccountMFA("token", "pending", secret); err != nil {
+	checkCode()
+	if err := s.store.SaveAccounts([]Account{{AccessToken: "token", Email: emailIdentityTestPtr("token@example.com"), MFAStatus: "pending"}}); err != nil {
 		t.Fatal(err)
 	}
 	if rec := request(true); rec.Code != http.StatusConflict {
-		t.Fatalf("pending status = %d", rec.Code)
+		t.Fatalf("pending without secret status = %d", rec.Code)
 	}
 }
 
@@ -105,16 +326,16 @@ func TestRegisterMFAActivationAndPersistence(t *testing.T) {
 		name              string
 		activation        string
 		wantStatus        string
-		wantAccountStatus string
+		wantAccountStatus AccountStatus
 		wantError         bool
 	}{
-		{"enabled", `{"success":true}`, "enabled", "正常", false},
-		{"not confirmed", `{"success":false}`, "pending", "异常", true},
+		{"enabled", `{"success":true}`, "enabled", "active", false},
+		{"not confirmed", `{"success":false}`, "pending", "abnormal", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
 			store := NewStore(root)
-			if err := store.SaveAccounts([]Account{{AccessToken: "test-token", Status: "异常", MFAStatus: "pending"}}); err != nil {
+			if err := store.SaveAccounts([]Account{{AccessToken: "test-token", Email: emailIdentityTestPtr("test-token@example.com"), Status: "abnormal", MFAStatus: "pending"}}); err != nil {
 				t.Fatal(err)
 			}
 			calls := 0
@@ -143,7 +364,7 @@ func TestRegisterMFAActivationAndPersistence(t *testing.T) {
 				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(response)), Header: http.Header{}}, nil
 			})}}
 			svc := &registerService{server: &Server{store: store}}
-			err := svc.enableRegisterMFA(context.Background(), session, "test-token", "device-id")
+			err := svc.enableRegisterMFA(context.Background(), session, store.LoadAccounts()[0], "device-id")
 			if (err != nil) != tc.wantError {
 				t.Fatalf("error = %v", err)
 			}

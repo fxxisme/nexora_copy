@@ -34,7 +34,7 @@ func writeImageErr(w http.ResponseWriter, status int, msg string) {
 }
 func readBody[T any](w http.ResponseWriter, r *http.Request, dst *T) bool {
 	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
-		writeErr(w, 400, "invalid json body")
+		writeSharedRequestError(w, r, v1InvalidJSON, "invalid json body")
 		return false
 	}
 	return true
@@ -84,6 +84,8 @@ func intAny(v any, def int) int {
 		return int(x)
 	case int:
 		return x
+	case int64:
+		return int(x)
 	case json.Number:
 		i, _ := x.Int64()
 		return int(i)

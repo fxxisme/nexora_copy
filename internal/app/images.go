@@ -4,227 +4,202 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
-	"crypto/md5"
 	"encoding/json"
 	"fmt"
-	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 )
 
-func (s *Server) webdavClient() *WebDAVClient {
-	if strings.TrimSpace(s.cfg.WebDAVURL) == "" {
-		return nil
-	}
-	key := fmt.Sprintf("%s|%s|%s|%s", s.cfg.WebDAVURL, s.cfg.WebDAVUsername, s.cfg.WebDAVPassword, s.cfg.WebDAVRootPath)
-	s.webdavMu.RLock()
-	if s.cachedDAV != nil && s.davCacheKey == key {
-		c := s.cachedDAV
-		s.webdavMu.RUnlock()
-		return c
-	}
-	s.webdavMu.RUnlock()
-
-	s.webdavMu.Lock()
-	defer s.webdavMu.Unlock()
-	if s.cachedDAV != nil && s.davCacheKey == key {
-		return s.cachedDAV
-	}
-	s.cachedDAV = NewWebDAVClient(s.cfg.WebDAVURL, s.cfg.WebDAVUsername, s.cfg.WebDAVPassword, s.cfg.WebDAVRootPath)
-	s.davCacheKey = key
-	return s.cachedDAV
-}
-
-func detectImageFormat(data []byte) (mimeType, ext string) {
-	if len(data) >= 8 && bytes.Equal(data[:8], []byte("\x89PNG\r\n\x1a\n")) {
-		return "image/png", ".png"
-	}
-	if len(data) >= 6 && (bytes.Equal(data[:6], []byte("GIF87a")) || bytes.Equal(data[:6], []byte("GIF89a"))) {
-		return "image/gif", ".gif"
-	}
-	if len(data) >= 3 && bytes.Equal(data[:3], []byte("\xff\xd8\xff")) {
-		return "image/jpeg", ".jpg"
-	}
-	if len(data) >= 12 && bytes.Equal(data[:4], []byte("RIFF")) && bytes.Equal(data[8:12], []byte("WEBP")) {
-		return "image/webp", ".webp"
-	}
-	return "image/png", ".png"
+type storedImage struct {
+	Rel  string
+	URL  string
+	Data []byte
 }
 
 func (s *Server) saveImage(r *http.Request, data []byte) (string, string, error) {
-	return s.saveImageWithBaseURL(s.baseURL(r), data)
+	return s.saveImageWithBaseURL(r.Context(), s.baseURL(r), data)
 }
 
-func (s *Server) saveImageWithBaseURL(baseURL string, data []byte) (string, string, error) {
-	s.maybeCleanupOldImages()
-	sum := md5.Sum(data)
-	relDir := filepath.Join(time.Now().Format("2006"), time.Now().Format("01"), time.Now().Format("02"))
-	mimeType, ext := detectImageFormat(data)
-	name := fmt.Sprintf("%d_%x%s", time.Now().Unix(), sum, ext)
-	rel := filepath.ToSlash(filepath.Join(relDir, name))
-
-	mode := strings.ToLower(strings.TrimSpace(s.cfg.ImageStorageMode))
-	if mode == "" {
-		mode = "local"
-	}
-	client := s.webdavClient()
-	if (mode == "webdav" || mode == "both") && client == nil {
-		mode = "local"
-	}
-
-	// 1. 本地快速持久化（无论何种模式均优先秒级写入本地，保证客户端即刻响应且绝不因云端抖动丢图）
-	localPath := filepath.Join(s.imagesDir, relDir, name)
-	if err := os.MkdirAll(filepath.Dir(localPath), 0755); err != nil {
-		return "", "", err
-	}
-	if err := os.WriteFile(localPath, data, 0644); err != nil {
-		return "", "", err
-	}
-
-	// 2. 生成本地极速预览缩略图（几十KB）
-	s.generateThumbnailFromData(rel, data)
-
-	// 3. 先以 local 状态落库图片元数据
-	_ = s.store.UpdateImageMeta(func(m map[string]ImageMeta) map[string]ImageMeta {
-		if m == nil {
-			m = map[string]ImageMeta{}
-		}
-		m[rel] = ImageMeta{
-			Rel:       rel,
-			Name:      name,
-			Date:      time.Now().Format("2006-01-02"),
-			Size:      int64(len(data)),
-			CreatedAt: time.Now().Format(time.RFC3339),
-			Storage:   "local",
-		}
-		return m
-	})
-
-	// 4. 若开启了 WebDAV 或双写，在后台启动异步协程转存（彻底解除生图主链路对 WebDAV/云盘的网络阻塞）
-	if (mode == "webdav" || mode == "both") && client != nil {
-		go func(targetRel, targetLocalPath string, payload []byte, targetMode, targetMime string) {
-			uploadCtx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-			defer cancel()
-			if err := client.Put(uploadCtx, targetRel, payload, targetMime); err != nil {
-				if s.logSvc != nil {
-					s.logSvc.add("system", "WebDAV图片异步备份失败", map[string]any{"rel": targetRel, "error": err.Error()})
-				}
-				return
-			}
-			actualStorage := "both"
-			if targetMode == "webdav" {
-				actualStorage = "webdav"
-				// 纯 WebDAV 模式下，远端上传成功后删除本地大图，达成节省本地磁盘的目的
-				_ = os.Remove(targetLocalPath)
-			}
-			_ = s.store.UpdateImageMeta(func(m map[string]ImageMeta) map[string]ImageMeta {
-				if m != nil {
-					if meta, exists := m[targetRel]; exists {
-						meta.Storage = actualStorage
-						m[targetRel] = meta
-					}
-				}
-				return m
-			})
-		}(rel, localPath, data, mode, mimeType)
-	}
-
-	imageURL := baseURL + "/images/" + rel
-	if strings.TrimSpace(s.cfg.ImageStoragePublicBaseURL) != "" {
-		imageURL = strings.TrimRight(strings.TrimSpace(s.cfg.ImageStoragePublicBaseURL), "/") + "/" + rel
-	}
-
-	return rel, imageURL, nil
+func (s *Server) saveImageWithBaseURL(ctx context.Context, baseURL string, data []byte) (string, string, error) {
+	stored, err := s.storeImage(ctx, baseURL, data)
+	return stored.Rel, stored.URL, err
 }
 
-func (s *Server) recordOwner(id *Identity, rel string) {
-	if id == nil {
-		return
+func writeStoredImageFile(ctx context.Context, path string, data []byte, staged bool) error {
+	defer imageBreakdown(ctx, "store_write_ms")()
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return err
 	}
-	_ = s.store.UpdateOwners(func(owners map[string]string) map[string]string {
-		owners[rel] = id.ID
-		return owners
-	})
+	if !staged {
+		return os.WriteFile(path, data, 0644)
+	}
+	tmp := path + ".tmp"
+	defer os.Remove(tmp)
+	if err := os.WriteFile(tmp, data, 0644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
-func (s *Server) recordPrompt(rel, prompt string, isEdit bool) {
-	_ = s.store.UpdatePrompts(func(ps map[string]map[string]any) map[string]map[string]any {
-		ps[rel] = map[string]any{"prompt": prompt, "is_edit": isEdit, "created_at": time.Now().Unix()}
-		return ps
-	})
+// Inline results match the immediately available copy. Dual storage compresses
+// only the remote copy, after the local file and its sync job are durable.
+func (s *Server) storeImage(ctx context.Context, baseURL string, data []byte) (storedImage, error) {
+	return s.storeImageResult(ctx, baseURL, upstreamImageResult{Bytes: data})
 }
 
-func (s *Server) maybeCleanupOldImages() {
-	s.imageCleanupMu.Lock()
-	if time.Since(s.lastImageCleanup) < time.Hour {
-		s.imageCleanupMu.Unlock()
-		return
+func newGeneratedImageEntry(ctx context.Context, result upstreamImageResult) imageStorageEntry {
+	now := time.Now()
+	requestID := traceIDFromContext(ctx)
+	base := requestID
+	// Text streams may unexpectedly return images after sending their headers.
+	// Keep their original trace for lookup, but never use an arbitrary ID as a path.
+	if !imageRequestIDPattern.MatchString(base) {
+		base = newImageRequestID(now)
 	}
-	s.lastImageCleanup = time.Now()
-	s.imageCleanupMu.Unlock()
-	s.cleanupOldImages()
+	imageID := fmt.Sprintf("task_%s-%d", base, max(1, result.outputNumber))
+	return imageStorageEntry{
+		RequestID: firstNonEmpty(requestID, base), ImageID: imageID,
+		Rel:  imageID + imageFileExtension(result.Bytes),
+		Size: int64(len(result.Bytes)), CreatedAt: now.Format(time.RFC3339),
+	}
 }
 
-func (s *Server) cleanupOldImages() int {
-	days := s.cfg.ImageRetentionDays
-	if days <= 0 {
-		days = 30
+func (s *Server) storeImageResult(ctx context.Context, baseURL string, result upstreamImageResult) (storedImage, error) {
+	return s.storeOwnedImageResult(ctx, baseURL, result, nil, false)
+}
+
+func (s *Server) storeOwnedImageResult(ctx context.Context, baseURL string, result upstreamImageResult, id *Identity, isEdit bool) (storedImage, error) {
+	defer imageStage(ctx, "store_ms")()
+	data := result.Bytes
+	entry := newGeneratedImageEntry(ctx, result)
+	if id != nil {
+		entry.OwnerID = id.ID
 	}
-	cutoff := time.Now().Add(-time.Duration(days) * 24 * time.Hour)
-	protected := map[string]bool{}
-	if s.cfg.CleanupProtectGallery {
-		for _, it := range s.store.LoadGallery() {
-			if rel := relClean(it.ImageRel); rel != "" {
-				protected[rel] = true
-			}
+	entry.IsEdit = isEdit
+	rel := entry.Rel
+	settings := s.imageStorageSettings()
+	if s.imageSyncWake != nil && (settings.Mode == "both" || settings.Mode == "r2_both" ||
+		settings.Mode == "local" && settings.CompressGeneratedBeforeUpload && generatedPNG(data)) {
+		return s.queueStoredImage(ctx, settings, baseURL, entry, data)
+	}
+	data, err := settings.prepareGeneratedImage(ctx, data, result.preparedPNG)
+	if err != nil {
+		return storedImage{}, imageDeadline(err, "image_storage_timeout", "压缩生成图片")
+	}
+	webdav := settings.Mode == "webdav" || settings.Mode == "both"
+	r2 := settings.Mode == "r2" || settings.Mode == "r2_both"
+	if settings.Mode == "local" || settings.Mode == "both" || settings.Mode == "r2_both" {
+		path := filepath.Join(s.imagesDir, rel)
+		if err := writeStoredImageFile(ctx, path, data, false); err != nil {
+			return storedImage{}, err
 		}
 	}
-	if s.cfg.CleanupProtectUserImages {
-		for rel, owner := range s.store.LoadOwners() {
-			owner = strings.ToLower(strings.TrimSpace(owner))
-			if rel = relClean(rel); rel != "" && owner != "" && owner != "admin" && owner != "__admin__" {
-				protected[rel] = true
-			}
+	if webdav || r2 {
+		put := settings.put
+		if r2 {
+			put = settings.r2Put
+		}
+		endRemote := imageBreakdown(ctx, "store_remote_ms")
+		err := put(ctx, rel, data)
+		endRemote()
+		if err != nil {
+			return storedImage{}, imageDeadline(err, "image_storage_timeout", "保存生成图片")
 		}
 	}
+	entry.Size, entry.WebDAV, entry.R2 = int64(len(data)), webdav, r2
+	if r2 {
+		entry.R2Key = settings.r2Key(rel)
+	}
+	endIndex := imageBreakdown(ctx, "store_index_ms")
+	err = s.updateImageIndex(rel, &entry)
+	endIndex()
+	if err != nil {
+		return storedImage{}, err
+	}
+	return storedImage{Rel: rel, URL: s.imageURLForEntry(baseURL, rel, entry), Data: data}, nil
+}
+
+func (s *Server) cleanupOldImages(ctx context.Context, cutoff time.Time) (int, error) {
+	if s.imagesDir == "" {
+		return 0, nil
+	}
+	pending, err := s.store.pendingImageSyncPaths(ctx)
+	if err != nil {
+		return 0, err
+	}
+	var dirs []string
 	removed := 0
-	_ = filepath.WalkDir(s.imagesDir, func(path string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+	var firstErr error
+	err = filepath.WalkDir(s.imagesDir, func(path string, d os.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil {
+			if !os.IsNotExist(err) && firstErr == nil {
+				firstErr = err
+			}
 			return nil
 		}
-		st, err := d.Info()
-		if err != nil || st.ModTime().After(cutoff) {
+		if d.IsDir() {
+			if path != s.imagesDir {
+				dirs = append(dirs, path)
+			}
+			return nil
+		}
+		if !d.Type().IsRegular() || !isImageFile(path) {
 			return nil
 		}
 		rel, err := filepath.Rel(s.imagesDir, path)
-		if err == nil && protected[filepath.ToSlash(rel)] {
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		if pending[rel] {
 			return nil
 		}
-		if os.Remove(path) == nil {
-			removed++
+		st, err := d.Info()
+		if err != nil {
+			if !os.IsNotExist(err) && firstErr == nil {
+				firstErr = err
+			}
+			return nil
+		}
+		if !st.ModTime().Before(cutoff) {
+			return nil
+		}
+		unlock, err := s.imageSyncLocks.acquire(ctx, rel)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		if err := os.Remove(path); err != nil {
+			if !os.IsNotExist(err) && firstErr == nil {
+				firstErr = err
+			}
+			return nil
+		}
+		removed++
+		if err := s.store.forgetExpiredLocal(rel); err != nil && firstErr == nil {
+			firstErr = err
 		}
 		return nil
 	})
-	dirs := []string{}
-	_ = filepath.WalkDir(s.imagesDir, func(path string, d os.DirEntry, err error) error {
-		if err == nil && d.IsDir() && path != s.imagesDir {
-			dirs = append(dirs, path)
+	if err != nil {
+		return removed, err
+	}
+	// WalkDir visits parents first; reverse the list to remove empty directories.
+	for i := len(dirs) - 1; i >= 0; i-- {
+		if ctx.Err() != nil {
+			return removed, ctx.Err()
 		}
-		return nil
-	})
-	sort.Slice(dirs, func(i, j int) bool { return len(dirs[i]) > len(dirs[j]) })
-	for _, d := range dirs {
-		_ = os.Remove(d)
+		_ = os.Remove(dirs[i])
 	}
-	if removed > 0 && s.logSvc != nil {
-		s.logSvc.add("system", "清理旧图片", map[string]any{"removed": removed, "retention_days": days})
-	}
-	return removed
+	return removed, firstErr
 }
 
 func relFromURL(u string) string {
@@ -262,151 +237,59 @@ func (s *Server) imagePath(rel string) (string, error) {
 	return target, nil
 }
 
-func (s *Server) handleServeImage(w http.ResponseWriter, r *http.Request) {
-	rel := strings.TrimPrefix(r.URL.Path, "/images/")
-	cleanedRel, err := safeImageRel(rel)
+func (s *Server) listImages(r *http.Request, owner string) map[string]any {
+	result, err := s.imagePage(r, owner)
 	if err != nil {
-		http.NotFound(w, r)
+		log.Printf("list images: %v", err)
+		return map[string]any{"items": []map[string]any{}}
+	}
+	return result
+}
+func (s *Server) writeImagePage(w http.ResponseWriter, r *http.Request, owner string) {
+	f := imageFilter(r, owner)
+	if _, _, err := s.store.imageFilterSQL(f); err != nil {
+		writeErr(w, 400, err.Error())
 		return
 	}
-
-	// 1. 本地文件优先
-	localPath, err := s.imagePath(cleanedRel)
-	if err == nil {
-		if st, err := os.Stat(localPath); err == nil && !st.IsDir() {
-			http.ServeFile(w, r, localPath)
+	if r.URL.Path == "/api/images" && r.URL.Query().Get("paths_only") == "true" {
+		paths, err := s.store.imagePaths(r.Context(), f)
+		if err != nil {
+			writeErr(w, 500, "读取图片路径失败")
 			return
 		}
+		writeJSON(w, 200, map[string]any{"paths": paths})
+		return
 	}
-
-	// 2. 本地不存在时尝试从 WebDAV 回源读取
-	client := s.webdavClient()
-	if client != nil {
-		stream, size, contentType, err := client.GetStream(r.Context(), cleanedRel)
-		if err == nil {
-			defer stream.Close()
-			if contentType != "" {
-				w.Header().Set("Content-Type", contentType)
-			} else {
-				w.Header().Set("Content-Type", "image/png")
-			}
-			if size > 0 {
-				w.Header().Set("Content-Length", fmt.Sprintf("%d", size))
-			}
-			w.Header().Set("Cache-Control", "public, max-age=86400")
-			_, _ = io.Copy(w, stream)
-			return
-		}
+	result, err := s.imagePage(r, owner)
+	if err != nil {
+		log.Printf("list images: %v", err)
+		writeErr(w, 500, "读取图片失败")
+		return
 	}
-
-	http.NotFound(w, r)
+	writeJSON(w, 200, result)
 }
 
-func (s *Server) listImages(r *http.Request, ownerFilter string) map[string]any {
-	owners := s.store.LoadOwners()
-	prompts := s.store.LoadPrompts()
-	tags := s.store.LoadTags()
-	metaMap := s.store.LoadImageMeta()
-
-	itemsMap := map[string]map[string]any{}
-
-	// 1. 加载元数据索引（涵盖保存在 WebDAV 或两端的图片）
-	for rel, m := range metaMap {
-		owner := owners[rel]
-		if ownerFilter != "" {
-			if ownerFilter == "__unowned__" && owner != "" {
-				continue
-			}
-			if ownerFilter != "__unowned__" && owner != ownerFilter {
-				continue
-			}
-		}
-		pr := prompts[rel]
-		imgURL := s.baseURL(r) + "/images/" + rel
-		if strings.TrimSpace(s.cfg.ImageStoragePublicBaseURL) != "" {
-			imgURL = strings.TrimRight(strings.TrimSpace(s.cfg.ImageStoragePublicBaseURL), "/") + "/" + rel
-		}
-		storage := m.Storage
-		if storage == "" {
-			storage = "local"
-		}
-		itemsMap[rel] = map[string]any{
-			"rel":           rel,
-			"path":          rel,
-			"name":          m.Name,
-			"date":          m.Date,
-			"size":          m.Size,
-			"url":           imgURL,
-			"thumbnail_url": s.baseURL(r) + "/image-thumbnails/" + rel,
-			"created_at":    m.CreatedAt,
-			"tags":          tags[rel],
-			"owner_id":      owner,
-			"prompt":        strAny(pr["prompt"], ""),
-			"storage":       storage,
-		}
+func imageStorageMode(local bool, entry imageStorageEntry) string {
+	if local && entry.R2 {
+		return "r2_both"
 	}
-
-	// 2. 扫描合并本地历史未入索引的图片
-	_ = filepath.WalkDir(s.imagesDir, func(path string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return nil
-		}
-		ext := strings.ToLower(filepath.Ext(path))
-		if ext != ".png" && ext != ".jpg" && ext != ".jpeg" && ext != ".webp" {
-			return nil
-		}
-		rel, _ := filepath.Rel(s.imagesDir, path)
-		rel = filepath.ToSlash(rel)
-		if _, exists := itemsMap[rel]; exists {
-			return nil
-		}
-		owner := owners[rel]
-		if ownerFilter != "" {
-			if ownerFilter == "__unowned__" && owner != "" {
-				return nil
-			}
-			if ownerFilter != "__unowned__" && owner != ownerFilter {
-				return nil
-			}
-		}
-		st, _ := d.Info()
-		pr := prompts[rel]
-		imgURL := s.baseURL(r) + "/images/" + rel
-		if strings.TrimSpace(s.cfg.ImageStoragePublicBaseURL) != "" {
-			imgURL = strings.TrimRight(strings.TrimSpace(s.cfg.ImageStoragePublicBaseURL), "/") + "/" + rel
-		}
-		itemsMap[rel] = map[string]any{
-			"rel":           rel,
-			"path":          rel,
-			"name":          d.Name(),
-			"date":          st.ModTime().Format("2006-01-02"),
-			"size":          st.Size(),
-			"url":           imgURL,
-			"thumbnail_url": s.baseURL(r) + "/image-thumbnails/" + rel,
-			"created_at":    st.ModTime().Format(time.RFC3339),
-			"tags":          tags[rel],
-			"owner_id":      owner,
-			"prompt":        strAny(pr["prompt"], ""),
-			"storage":       "local",
-		}
-		return nil
-	})
-
-	items := make([]map[string]any, 0, len(itemsMap))
-	for _, it := range itemsMap {
-		items = append(items, it)
+	if entry.R2 {
+		return "r2"
 	}
-	sort.Slice(items, func(i, j int) bool { return strAny(items[i]["created_at"], "") > strAny(items[j]["created_at"], "") })
-	return map[string]any{"items": items}
+	if local && entry.WebDAV {
+		return "both"
+	}
+	if entry.WebDAV {
+		return "webdav"
+	}
+	return "local"
 }
-
 func (s *Server) handleImages(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAdmin(w, r); !ok {
 		return
 	}
-	writeJSON(w, 200, s.listImages(r, r.URL.Query().Get("owner")))
+	s.writeImagePage(w, r, r.URL.Query().Get("owner"))
 }
-
 func (s *Server) handleMyImages(w http.ResponseWriter, r *http.Request) {
 	id, ok := s.requireIdentity(w, r)
 	if !ok {
@@ -416,27 +299,54 @@ func (s *Server) handleMyImages(w http.ResponseWriter, r *http.Request) {
 	if id.Role == "admin" {
 		owner = "admin"
 	}
-	writeJSON(w, 200, s.listImages(r, owner))
+	s.writeImagePage(w, r, owner)
 }
-
 func (s *Server) handleImageOwners(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAdmin(w, r); !ok {
 		return
 	}
-	owners := s.store.LoadOwners()
-	counts := map[string]int{}
-	for _, o := range owners {
-		counts[o]++
+	rows, err := s.store.db.QueryContext(r.Context(), `SELECT owner_id,COUNT(*) FROM app_image_index WHERE listed=TRUE GROUP BY owner_id`)
+	if err != nil {
+		writeErr(w, 500, "读取图片归属失败")
+		return
 	}
-	items := []map[string]any{{"id": "__admin__", "name": "管理员", "deleted": false, "count": counts["admin"]}, {"id": "__unowned__", "name": "未归属", "deleted": false, "count": 0}}
-	for _, k := range s.store.LoadAuthKeys() {
-		if k.Role == "user" {
-			items = append(items, map[string]any{"id": k.ID, "name": k.Name, "deleted": false, "count": counts[k.ID]})
+	defer rows.Close()
+	counts := map[string]int{}
+	for rows.Next() {
+		var owner string
+		var count int
+		if err = rows.Scan(&owner, &count); err != nil {
+			writeErr(w, 500, "读取图片归属失败")
+			return
 		}
+		counts[owner] += count
+	}
+	if rows.Err() != nil {
+		writeErr(w, 500, "读取图片归属失败")
+		return
+	}
+	rows.Close()
+	items := []map[string]any{{"id": "__admin__", "name": "管理员", "deleted": false, "count": counts["admin"]}, {"id": "__unowned__", "name": "未归属", "deleted": false, "count": counts[""]}}
+	users, err := s.store.db.QueryContext(r.Context(), `SELECT key_id,name FROM app_auth_keys WHERE role='user' ORDER BY ordinal,key_id`)
+	if err != nil {
+		writeErr(w, 500, "读取用户失败")
+		return
+	}
+	defer users.Close()
+	for users.Next() {
+		var id, name string
+		if err = users.Scan(&id, &name); err != nil {
+			writeErr(w, 500, "读取用户失败")
+			return
+		}
+		items = append(items, map[string]any{"id": id, "name": name, "deleted": false, "count": counts[id]})
+	}
+	if users.Err() != nil {
+		writeErr(w, 500, "读取用户失败")
+		return
 	}
 	writeJSON(w, 200, map[string]any{"items": items})
 }
-
 func (s *Server) handleImageDelete(w http.ResponseWriter, r *http.Request) {
 	id, ok := s.requireIdentity(w, r)
 	if !ok {
@@ -448,67 +358,46 @@ func (s *Server) handleImageDelete(w http.ResponseWriter, r *http.Request) {
 	if !readBody(w, r, &b) {
 		return
 	}
-	owners := s.store.LoadOwners()
-	metaMap := s.store.LoadImageMeta()
-	prompts := s.store.LoadPrompts()
-	tags := s.store.LoadTags()
-	client := s.webdavClient()
-
 	removed := 0
 	for _, p := range b.Paths {
 		rel, err := safeImageRel(p)
 		if err != nil {
 			continue
 		}
-		if id.Role != "admin" && owners[rel] != id.ID {
+		if id.Role != "admin" {
+			var owned bool
+			err := s.store.db.QueryRowContext(r.Context(), "SELECT EXISTS(SELECT 1 FROM app_image_index WHERE rel="+s.store.bind(1)+" AND owner_id="+s.store.bind(2)+")", rel, id.ID).Scan(&owned)
+			if err != nil {
+				writeErr(w, 500, "读取图片归属失败")
+				return
+			}
+			if !owned {
+				continue
+			}
+		}
+		path, err := s.imagePath(rel)
+		if err != nil {
 			continue
 		}
-
-		deletedThis := false
-		// 1. 删除本地原图（如果存在）
-		if localPath, err := s.imagePath(rel); err == nil {
-			if os.Remove(localPath) == nil {
-				deletedThis = true
-			}
+		_, localErr := os.Stat(path)
+		entry, err := s.store.imageEntry(rel)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
 		}
-		// 2. 删除本地缩略图
-		_ = os.Remove(s.thumbnailPath(rel))
-
-		// 3. 删除 WebDAV 远端（如果存在）
-		if client != nil {
-			if err := client.Delete(r.Context(), rel); err == nil {
-				deletedThis = true
-			}
+		if os.IsNotExist(localErr) && !entry.WebDAV && !entry.R2 {
+			continue
 		}
-
-		if deletedThis || metaMap[rel].Rel != "" {
+		if err := s.deleteStoredImage(r.Context(), rel); err == nil {
 			removed++
-			delete(owners, rel)
-			delete(metaMap, rel)
-			delete(prompts, rel)
-			delete(tags, rel)
+
+		} else {
+			writeErr(w, http.StatusBadGateway, err.Error())
+			return
 		}
 	}
-
-	_ = s.store.SaveOwners(owners)
-	_ = s.store.SaveImageMeta(metaMap)
-	_ = s.store.SavePrompts(prompts)
-	_ = s.store.SaveTags(tags)
 	writeJSON(w, 200, map[string]any{"removed": removed})
 }
-
-func (s *Server) getImageData(ctx context.Context, rel string) ([]byte, error) {
-	if localPath, err := s.imagePath(rel); err == nil {
-		if data, err := os.ReadFile(localPath); err == nil {
-			return data, nil
-		}
-	}
-	if client := s.webdavClient(); client != nil {
-		return client.Get(ctx, rel)
-	}
-	return nil, fmt.Errorf("image not found: %s", rel)
-}
-
 func (s *Server) handleImageDownload(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAdmin(w, r); !ok {
 		return
@@ -524,18 +413,22 @@ func (s *Server) handleImageDownload(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			continue
 		}
-		data, err := s.getImageData(r.Context(), rel)
-		if err == nil {
-			f, _ := zw.Create(filepath.Base(rel))
-			_, _ = f.Write(data)
+		data, err := s.readStoredImage(r.Context(), rel)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				http.Error(w, "image storage unavailable", http.StatusBadGateway)
+				return
+			}
+			continue
 		}
+		f, _ := zw.Create(filepath.Base(rel))
+		_, _ = f.Write(data)
 	}
 	_ = zw.Close()
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", "attachment; filename=images.zip")
 	_, _ = w.Write(buf.Bytes())
 }
-
 func (s *Server) handleImageDownloadSingle(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAdmin(w, r); !ok {
 		return
@@ -545,59 +438,46 @@ func (s *Server) handleImageDownloadSingle(w http.ResponseWriter, r *http.Reques
 		http.NotFound(w, r)
 		return
 	}
-
-	// 1. 本地有直接服务
-	if localPath, err := s.imagePath(rel); err == nil {
-		if st, err := os.Stat(localPath); err == nil && !st.IsDir() {
-			http.ServeFile(w, r, localPath)
-			return
+	data, err := s.readStoredImage(r.Context(), rel)
+	if err != nil {
+		if os.IsNotExist(err) {
+			http.NotFound(w, r)
+		} else {
+			http.Error(w, "image storage unavailable", http.StatusBadGateway)
 		}
+		return
 	}
-
-	// 2. 本地无则从 WebDAV 获取流
-	if client := s.webdavClient(); client != nil {
-		stream, size, contentType, err := client.GetStream(r.Context(), rel)
-		if err == nil {
-			defer stream.Close()
-			if contentType != "" {
-				w.Header().Set("Content-Type", contentType)
-			} else {
-				w.Header().Set("Content-Type", "image/png")
-			}
-			if size > 0 {
-				w.Header().Set("Content-Length", fmt.Sprintf("%d", size))
-			}
-			w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%s", filepath.Base(rel)))
-			_, _ = io.Copy(w, stream)
-			return
-		}
-	}
-
-	http.NotFound(w, r)
+	w.Header().Set("Content-Disposition", "attachment; filename="+filepath.Base(rel))
+	http.ServeContent(w, r, filepath.Base(rel), time.Time{}, bytes.NewReader(data))
 }
-
 func (s *Server) handleThumbnail(w http.ResponseWriter, r *http.Request) {
 	rel := strings.TrimPrefix(r.URL.Path, "/image-thumbnails/")
-	s.serveThumbnail(w, r, rel)
+	s.serveStoredImage(w, r, rel)
 }
-
 func (s *Server) handleImageTags(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAdmin(w, r); !ok {
 		return
 	}
-	tags := s.store.LoadTags()
 	if r.Method == http.MethodGet {
-		set := map[string]bool{}
-		for _, ts := range tags {
-			for _, t := range ts {
-				set[t] = true
-			}
+		rows, err := s.store.db.QueryContext(r.Context(), "SELECT DISTINCT tag FROM app_image_tags ORDER BY tag")
+		if err != nil {
+			writeErr(w, 500, "读取标签失败")
+			return
 		}
+		defer rows.Close()
 		arr := []string{}
-		for t := range set {
-			arr = append(arr, t)
+		for rows.Next() {
+			var tag string
+			if err := rows.Scan(&tag); err != nil {
+				writeErr(w, 500, "读取标签失败")
+				return
+			}
+			arr = append(arr, tag)
 		}
-		sort.Strings(arr)
+		if rows.Err() != nil {
+			writeErr(w, 500, "读取标签失败")
+			return
+		}
 		writeJSON(w, 200, map[string]any{"tags": arr})
 		return
 	}
@@ -609,71 +489,35 @@ func (s *Server) handleImageTags(w http.ResponseWriter, r *http.Request) {
 		if !readBody(w, r, &b) {
 			return
 		}
-		tags[relClean(b.Path)] = b.Tags
-		_ = s.store.SaveTags(tags)
+		rel, err := safeImageRel(b.Path)
+		if err != nil {
+			writeErr(w, 400, "无效图片路径")
+			return
+		}
+		b.Tags = unique(b.Tags)
+		if err = s.store.setImageTags(r.Context(), rel, b.Tags); err != nil {
+			writeErr(w, 500, "保存标签失败")
+			return
+		}
 		writeJSON(w, 200, map[string]any{"ok": true, "tags": b.Tags})
 		return
 	}
 	writeErr(w, 405, "method not allowed")
 }
-
 func (s *Server) handleImageTagDelete(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAdmin(w, r); !ok {
 		return
 	}
 	tag, _ := url.PathUnescape(strings.TrimPrefix(r.URL.Path, "/api/images/tags/"))
-	tags := s.store.LoadTags()
-	n := 0
-	for rel, ts := range tags {
-		out := []string{}
-		for _, t := range ts {
-			if t == tag {
-				n++
-			} else {
-				out = append(out, t)
-			}
-		}
-		tags[rel] = out
-	}
-	_ = s.store.SaveTags(tags)
-	writeJSON(w, 200, map[string]any{"ok": true, "removed_from": n})
-}
-
-func (s *Server) handleImageModels(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireIdentity(w, r); !ok {
+	res, err := s.store.db.ExecContext(r.Context(), "DELETE FROM app_image_tags WHERE tag="+s.store.bind(1), tag)
+	if err != nil {
+		writeErr(w, 500, "删除标签失败")
 		return
 	}
-	accounts := s.store.LoadAccounts()
-	hasWeb := false
-	codexTypes := map[string]bool{}
-	for _, a := range accounts {
-		if a.AccessToken == "" || a.Status == "禁用" || a.Status == "异常" {
-			continue
-		}
-		if strings.ToLower(a.SourceType) == "codex" {
-			codexTypes[strings.ToLower(a.Type)] = true
-		} else {
-			hasWeb = true
-		}
+	n, err := res.RowsAffected()
+	if err != nil {
+		writeErr(w, 500, "删除标签失败")
+		return
 	}
-
-	items := []map[string]any{}
-	if hasWeb || len(accounts) == 0 {
-		items = append(items,
-			map[string]any{"id": "gpt-image-2", "name": "GPT Image 2", "desc": "经典标准生图", "sourceType": "web"},
-			map[string]any{"id": "gpt-image-2.5", "name": "GPT Image 2.5", "desc": "最新一代生图模型", "sourceType": "web"},
-			map[string]any{"id": "gpt-image-2.5-flare", "name": "GPT Image 2.5 Flare", "desc": "细节构图增强版", "sourceType": "web"},
-			map[string]any{"id": "gpt-image-2.5-sunburst", "name": "GPT Image 2.5 Sunburst", "desc": "色彩光影增强版", "sourceType": "web"},
-			map[string]any{"id": "gpt-image-2.6", "name": "GPT Image 2.6", "desc": "最新一代 2.6 绘图模型", "sourceType": "web"},
-			map[string]any{"id": "gpt-image-2.6-flare", "name": "GPT Image 2.6 Flare", "desc": "2.6 细节构图增强版", "sourceType": "web"},
-			map[string]any{"id": "gpt-image-2.6-sunburst", "name": "GPT Image 2.6 Sunburst", "desc": "2.6 色彩光影增强版", "sourceType": "web"},
-		)
-	}
-	if codexTypes["plus"] || codexTypes["team"] || codexTypes["pro"] {
-		items = append(items,
-			map[string]any{"id": "codex-gpt-image-2", "name": "Codex Image 2 (超清)", "desc": "Codex 专有通道，原生 2K/4K", "sourceType": "codex"},
-			map[string]any{"id": "codex-gpt-image-2.6", "name": "Codex Image 2.6 (超清)", "desc": "Codex 专有通道 2.6 版", "sourceType": "codex"},
-		)
-	}
-	writeJSON(w, 200, map[string]any{"items": items})
+	writeJSON(w, 200, map[string]any{"ok": true, "removed_from": n})
 }

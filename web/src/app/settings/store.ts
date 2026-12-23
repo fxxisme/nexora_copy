@@ -12,7 +12,7 @@ import {
   fetchBackups,
   fetchRegisterConfig,
   resetRegister as resetRegisterApi,
-  repairAbnormalAccounts,
+  startRegisterRepair,
   fetchSettingsConfig,
   runBackupNow,
   startRegister,
@@ -29,6 +29,7 @@ import {
   type CPARemoteFile,
   type RegisterConfig,
   type SettingsConfig,
+  type ImageStorageSettings,
 } from "@/lib/api";
 
 export const PAGE_SIZE_OPTIONS = ["50", "100", "200"] as const;
@@ -36,6 +37,7 @@ export const PAGE_SIZE_OPTIONS = ["50", "100", "200"] as const;
 export type PageSizeOption = (typeof PAGE_SIZE_OPTIONS)[number];
 
 function normalizeConfig(config: SettingsConfig): SettingsConfig {
+  const legacyCompression = config.image_storage?.compress_before_upload ?? true;
   const backup = typeof config.backup === "object" && config.backup
     ? config.backup as BackupSettings
     : {
@@ -66,13 +68,36 @@ function normalizeConfig(config: SettingsConfig): SettingsConfig {
   return {
     ...config,
     refresh_account_interval_minute: Number(config.refresh_account_interval_minute || 5),
-    image_retention_days: Number(config.image_retention_days || 30),
-    cleanup_protect_gallery: Boolean(config.cleanup_protect_gallery ?? true),
-    cleanup_protect_user_images: Boolean(config.cleanup_protect_user_images ?? true),
-    image_poll_timeout_secs: Number(config.image_poll_timeout_secs || 120),
+    log_retention_days: Number(config.log_retention_days ?? 0),
+    image_account_remote_preflight: config.image_account_remote_preflight ?? true,
+    image_success_cooldown_secs: Number(config.image_success_cooldown_secs ?? 0),
+    image_candidate_limit: Number(config.image_candidate_limit ?? 20),
+    image_account_retries: Number(config.image_account_retries ?? 2),
+    image_queue_timeout_secs: Number(config.image_queue_timeout_secs ?? 0),
+    image_result_timeout_secs: Number(config.image_result_timeout_secs || 300),
+    image_batch_concurrency: Number(config.image_batch_concurrency || 3),
+    image_poll_timeout_secs: Number(config.image_poll_timeout_secs || 300),
+    image_upload_timeout_secs: Number(config.image_upload_timeout_secs || 300),
     image_poll_interval_secs: Number(config.image_poll_interval_secs || 4),
     image_poll_initial_wait_secs: Number(config.image_poll_initial_wait_secs || 0),
     image_account_concurrency: Number(config.image_account_concurrency || 3),
+    image_storage: {
+      enabled: Boolean(config.image_storage?.enabled),
+      compress_reference_before_upload: config.image_storage?.compress_reference_before_upload ?? legacyCompression,
+      compress_generated_before_upload: config.image_storage?.compress_generated_before_upload ?? legacyCompression,
+      mode: config.image_storage?.mode || "local",
+      webdav_url: String(config.image_storage?.webdav_url || ""),
+      webdav_username: String(config.image_storage?.webdav_username || ""),
+      webdav_password: String(config.image_storage?.webdav_password || ""),
+      webdav_root_path: String(config.image_storage?.webdav_root_path || "chatgpt2api/images"),
+      public_base_url: String(config.image_storage?.public_base_url || ""),
+      r2_endpoint: String(config.image_storage?.r2_endpoint || ""),
+      r2_bucket: String(config.image_storage?.r2_bucket || ""),
+      r2_access_key_id: String(config.image_storage?.r2_access_key_id || ""),
+      r2_secret_access_key: String(config.image_storage?.r2_secret_access_key || ""),
+      r2_prefix: String(config.image_storage?.r2_prefix || "images"),
+      r2_public_url: String(config.image_storage?.r2_public_url || ""),
+    },
     auto_remove_invalid_accounts: Boolean(config.auto_remove_invalid_accounts),
     auto_remove_rate_limited_accounts: Boolean(config.auto_remove_rate_limited_accounts),
     log_levels: Array.isArray(config.log_levels) ? config.log_levels : [],
@@ -213,13 +238,18 @@ type SettingsStore = {
   removeBackup: (key: string) => Promise<void>;
   testBackup: () => Promise<void>;
   setRefreshAccountIntervalMinute: (value: string) => void;
-  setImageRetentionDays: (value: string) => void;
-  setCleanupProtectGallery: (value: boolean) => void;
-  setCleanupProtectUserImages: (value: boolean) => void;
+  setLogRetentionDays: (value: string) => void;
+  setRemoteImagePreflight: (value: boolean) => void;
+  setImageSuccessCooldown: (value: string) => void;
+  setImageCandidateLimit: (value: string) => void;
+  setImageAccountRetries: (value: string) => void;
+  setImageScheduling: (key: "image_queue_timeout_secs" | "image_result_timeout_secs" | "image_batch_concurrency", value: string) => void;
   setImagePollTimeoutSecs: (value: string) => void;
+  setImageUploadTimeoutSecs: (value: string) => void;
   setImagePollIntervalSecs: (value: string) => void;
   setImagePollInitialWaitSecs: (value: string) => void;
   setImageAccountConcurrency: (value: string) => void;
+  setImageStorageField: (key: keyof ImageStorageSettings, value: string | boolean) => void;
   setAutoRemoveInvalidAccounts: (value: boolean) => void;
   setAutoRemoveRateLimitedAccounts: (value: boolean) => void;
   setLogLevel: (level: string, enabled: boolean) => void;
@@ -240,6 +270,7 @@ type SettingsStore = {
   loadRegister: (silent?: boolean) => Promise<void>;
   setRegisterConfig: (config: RegisterConfig) => void;
   setRegisterProxy: (value: string) => void;
+  setRegisterProxyAPI: (patch: Partial<NonNullable<RegisterConfig["proxy_api"]>>) => void;
   setRegisterTotal: (value: string) => void;
   setRegisterThreads: (value: string) => void;
   setRegisterMode: (value: "total" | "quota" | "available") => void;
@@ -385,16 +416,43 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
 
     set({ isSavingConfig: true });
     try {
+      const logDays = Number(config.log_retention_days);
+      if (config.log_retention_days === "" || !Number.isInteger(logDays) || logDays < 0 || logDays > 36500) {
+        throw new Error("日志保留天数必须是 0 至 36500 的整数");
+      }
       const data = await updateSettingsConfig({
         ...config,
         refresh_account_interval_minute: Math.max(1, Number(config.refresh_account_interval_minute) || 1),
-        image_retention_days: Math.max(1, Number(config.image_retention_days) || 30),
-        cleanup_protect_gallery: Boolean(config.cleanup_protect_gallery ?? true),
-        cleanup_protect_user_images: Boolean(config.cleanup_protect_user_images ?? true),
-        image_poll_timeout_secs: Math.max(1, Number(config.image_poll_timeout_secs) || 120),
+        log_retention_days: logDays,
+        image_account_remote_preflight: config.image_account_remote_preflight ?? true,
+        image_success_cooldown_secs: Math.min(86400, Math.max(0, Math.trunc(Number(config.image_success_cooldown_secs ?? 0)))),
+        image_candidate_limit: Math.min(100, Math.max(1, Math.trunc(Number(config.image_candidate_limit ?? 20)))),
+        image_account_retries: Math.max(0, Math.trunc(Number(config.image_account_retries ?? 2))),
+        image_queue_timeout_secs: Math.min(86400, Math.max(0, Math.trunc(Number(config.image_queue_timeout_secs) || 0))),
+        image_result_timeout_secs: Math.min(86400, Math.max(1, Math.trunc(Number(config.image_result_timeout_secs) || 300))),
+        image_batch_concurrency: Math.min(4, Math.max(1, Math.trunc(Number(config.image_batch_concurrency) || 3))),
+        image_poll_timeout_secs: Math.max(1, Number(config.image_poll_timeout_secs) || 300),
+        image_upload_timeout_secs: Math.min(3600, Math.max(1, Math.trunc(Number(config.image_upload_timeout_secs) || 300))),
         image_poll_interval_secs: Math.max(1, Number(config.image_poll_interval_secs) || 4),
         image_poll_initial_wait_secs: Math.max(0, Number(config.image_poll_initial_wait_secs) || 0),
         image_account_concurrency: Math.max(1, Number(config.image_account_concurrency) || 3),
+        image_storage: {
+          enabled: Boolean(config.image_storage?.enabled),
+          compress_reference_before_upload: config.image_storage?.compress_reference_before_upload ?? true,
+          compress_generated_before_upload: config.image_storage?.compress_generated_before_upload ?? true,
+          mode: config.image_storage?.enabled ? config.image_storage.mode : "local",
+          webdav_url: String(config.image_storage?.webdav_url || "").trim(),
+          webdav_username: String(config.image_storage?.webdav_username || "").trim(),
+          webdav_password: String(config.image_storage?.webdav_password || ""),
+          webdav_root_path: String(config.image_storage?.webdav_root_path || "chatgpt2api/images").trim(),
+          public_base_url: String(config.image_storage?.public_base_url || "").trim(),
+          r2_endpoint: String(config.image_storage?.r2_endpoint || "").trim(),
+          r2_bucket: String(config.image_storage?.r2_bucket || "").trim(),
+          r2_access_key_id: String(config.image_storage?.r2_access_key_id || "").trim(),
+          r2_secret_access_key: String(config.image_storage?.r2_secret_access_key || ""),
+          r2_prefix: String(config.image_storage?.r2_prefix || "images").trim(),
+          r2_public_url: String(config.image_storage?.r2_public_url || "").trim(),
+        },
         auto_remove_invalid_accounts: Boolean(config.auto_remove_invalid_accounts),
         auto_remove_rate_limited_accounts: Boolean(config.auto_remove_rate_limited_accounts),
         proxy: config.proxy.trim(),
@@ -455,18 +513,28 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
     });
   },
 
-  setImageRetentionDays: (value) => {
-    set((state) => state.config ? { config: { ...state.config, image_retention_days: value }, isDirty: true } : {});
+  setLogRetentionDays: (value) => {
+    set((state) => state.config ? { config: { ...state.config, log_retention_days: value }, isDirty: true } : {});
   },
 
-  setCleanupProtectGallery: (value) => {
-    set((state) => state.config ? { config: { ...state.config, cleanup_protect_gallery: value }, isDirty: true } : {});
+  setImageUploadTimeoutSecs: (value) => {
+    set((state) => state.config ? { config: { ...state.config, image_upload_timeout_secs: value }, isDirty: true } : {});
   },
-
-  setCleanupProtectUserImages: (value) => {
-    set((state) => state.config ? { config: { ...state.config, cleanup_protect_user_images: value }, isDirty: true } : {});
+  setRemoteImagePreflight: (value) => {
+    set((state) => state.config ? { config: { ...state.config, image_account_remote_preflight: value }, isDirty: true } : {});
   },
-
+  setImageSuccessCooldown: (value) => {
+    set((state) => state.config ? { config: { ...state.config, image_success_cooldown_secs: value }, isDirty: true } : {});
+  },
+  setImageCandidateLimit: (value) => {
+    set((state) => state.config ? { config: { ...state.config, image_candidate_limit: value }, isDirty: true } : {});
+  },
+  setImageAccountRetries: (value) => {
+    set((state) => state.config ? { config: { ...state.config, image_account_retries: value }, isDirty: true } : {});
+  },
+  setImageScheduling: (key, value) => {
+    set((state) => state.config ? { config: { ...state.config, [key]: value }, isDirty: true } : {});
+  },
   setImagePollTimeoutSecs: (value) => {
     set((state) => state.config ? { config: { ...state.config, image_poll_timeout_secs: value }, isDirty: true } : {});
   },
@@ -500,6 +568,13 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
 
   setImageAccountConcurrency: (value) => {
     set((state) => state.config ? { config: { ...state.config, image_account_concurrency: value }, isDirty: true } : {});
+  },
+
+  setImageStorageField: (key, value) => {
+    set((state) => state.config?.image_storage ? {
+      config: { ...state.config, image_storage: { ...state.config.image_storage, [key]: value } },
+      isDirty: true,
+    } : {});
   },
 
   setAutoRemoveInvalidAccounts: (value) => {
@@ -700,6 +775,15 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
     set((state) => state.registerConfig ? { registerConfig: { ...state.registerConfig, proxy: value } } : {});
   },
 
+  setRegisterProxyAPI: (patch) => {
+    set((state) => state.registerConfig ? {
+      registerConfig: {
+        ...state.registerConfig,
+        proxy_api: { enabled: false, mode: "api", url: "", protocol: "http", template: "", ...state.registerConfig.proxy_api, ...patch },
+      },
+    } : {});
+  },
+
   setRegisterTotal: (value) => {
     set((state) => state.registerConfig ? { registerConfig: { ...state.registerConfig, total: Number(value) || 0 } } : {});
   },
@@ -799,6 +883,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
       const data = await updateRegisterConfig({
         mail: registerConfig.mail,
         proxy: registerConfig.proxy.trim(),
+        proxy_api: registerConfig.proxy_api,
         total: Math.max(1, Number(registerConfig.total) || 1),
         threads: Math.max(1, Number(registerConfig.threads) || 1),
         mode: registerConfig.mode,
@@ -825,6 +910,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
         await updateRegisterConfig({
           mail: registerConfig.mail,
           proxy: registerConfig.proxy.trim(),
+          proxy_api: registerConfig.proxy_api,
           total: Math.max(1, Number(registerConfig.total) || 1),
           threads: Math.max(1, Number(registerConfig.threads) || 1),
           mode: registerConfig.mode,
@@ -849,9 +935,13 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
     try {
       const data = await resetRegisterApi();
       set({ registerConfig: data.register });
-      toast.success("注册统计已重置");
+      if (data.register.failures?.length) {
+        toast.warning("注册统计已重置，失败记录仍保留，请更新并重启后端");
+      } else {
+        toast.success("注册统计已重置，日志和失败记录已清空");
+      }
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "重置注册统计失败");
+      toast.error(error instanceof Error ? error.message : "重置注册统计、日志和失败记录失败");
     } finally {
       set({ isSavingRegister: false });
     }
@@ -872,6 +962,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
         await updateRegisterConfig({
           mail: registerConfig.mail,
           proxy: registerConfig.proxy.trim(),
+          proxy_api: registerConfig.proxy_api,
           total: Math.max(1, Number(registerConfig.total) || 1),
           threads: Math.max(1, Number(registerConfig.threads) || 1),
           mode: registerConfig.mode,
@@ -881,7 +972,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
           fixed_password: registerConfig.fixed_password,
         });
       }
-      const data = await repairAbnormalAccounts();
+      const data = await startRegisterRepair();
       set({ registerConfig: data.register });
       toast.success(registerConfig.enabled ? "已有任务正在运行" : "已启动异常账号修复任务");
     } catch (error) {

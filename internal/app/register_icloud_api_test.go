@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -10,6 +11,98 @@ import (
 	"testing"
 	"time"
 )
+
+func TestICloudAPIRegisterProviderReleasesFailedMailboxWithoutUnsupportedClaimFields(t *testing.T) {
+	claimed := 0
+	released := 0
+	mailAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer test-key" {
+			t.Error("missing global API key")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/mailboxes/claim":
+			claimed++
+			var body struct {
+				Project string `json:"project"`
+				Purpose string `json:"purpose"`
+				Count   int    `json:"count"`
+			}
+			decoder := json.NewDecoder(r.Body)
+			decoder.DisallowUnknownFields()
+			if err := decoder.Decode(&body); err != nil {
+				t.Fatal(err)
+			}
+			if body.Project != "openai" || body.Purpose != "register" || body.Count != 1 {
+				t.Errorf("claim body = %+v", body)
+			}
+			if claimed == 1 {
+				_, _ = w.Write([]byte(`{"success":true,"mailbox":{"email":"alias@icloud.com","api_active":true,"icloud_active":true}}`))
+			} else {
+				_, _ = w.Write([]byte(`{"success":false,"code":"no_available_mailbox"}`))
+			}
+		case "/api/v1/mailboxes/alias@icloud.com/release":
+			released++
+			_, _ = w.Write([]byte(`{"success":true,"mailbox":{"email":"alias@icloud.com"}}`))
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer mailAPI.Close()
+	session, err := newRegisterSession("", 2, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := &iCloudAPIRegisterProvider{registerProviderBase: registerProviderBase{sess: session}, entry: map[string]any{"api_base": mailAPI.URL, "api_key": "test-key"}}
+	defer provider.Close()
+	mailbox, err := provider.CreateMailbox("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.ReleaseMailbox(t.Context(), mailbox); err != nil {
+		t.Fatal(err)
+	}
+	if released != 1 {
+		t.Fatalf("released = %d", released)
+	}
+	if _, err := provider.CreateMailbox(""); err == nil {
+		t.Fatal("expected exhausted pool")
+	}
+}
+
+func TestRegisterTaskReleasesClaimWithOldTokenlessCheckpoint(t *testing.T) {
+	claims, releases := 0, 0
+	mailAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/mailboxes/claim":
+			claims++
+			_, _ = w.Write([]byte(`{"success":true,"mailbox":{"email":"pending@icloud.com","api_active":true,"icloud_active":true}}`))
+		case "/api/v1/mailboxes/pending@icloud.com/release":
+			releases++
+			_, _ = w.Write([]byte(`{"success":true}`))
+		default:
+			t.Errorf("unexpected automatic recovery request: %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer mailAPI.Close()
+	store := NewStore(t.TempDir())
+	defer store.Close()
+	cfg := RegisterConfig{Mail: RegisterMailConfig{RequestTimeout: 2, Providers: []map[string]any{{
+		"type": "icloud_api", "enable": true, "api_base": mailAPI.URL, "api_key": "test-key",
+	}}}}
+	svc := &registerService{store: store, server: &Server{store: store}, cfg: cfg}
+	if err := svc.savePendingPassword("pending@icloud.com", "saved-password", "注册接口已接受"); err != nil {
+		t.Fatal(err)
+	}
+	ok, err := svc.runRegisterTask(context.Background(), cfg, 1)
+	if ok || err == nil || claims != 1 || releases != 1 {
+		t.Fatalf("task result: ok=%t err=%v claims=%d releases=%d", ok, err, claims, releases)
+	}
+	if _, _, exists := svc.registerClaimCheckpoint("pending@icloud.com"); exists {
+		t.Fatal("released mailbox kept its old registration checkpoint")
+	}
+}
 
 func TestICloudAPIRegisterProviderClaimsAndReadsCode(t *testing.T) {
 	codeRequests := 0
@@ -61,6 +154,56 @@ func TestICloudAPIRegisterProviderClaimsAndReadsCode(t *testing.T) {
 	code, err := provider.WaitForCode(context.Background(), mailbox)
 	if err != nil || code != "123456" || codeRequests != 2 {
 		t.Fatalf("code = %q, requests = %d, err = %v", code, codeRequests, err)
+	}
+}
+
+func TestAccountEmailCodeReadsExistingICloudMailboxWithoutClaim(t *testing.T) {
+	requests := 0
+	mailAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/mailboxes/alias@icloud.com/code" {
+			t.Errorf("unexpected mailbox request: %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer test-key" || r.URL.Query().Get("after") == "" {
+			t.Error("missing mailbox authorization or OTP cutoff")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"success":true,"email":"alias@icloud.com","code":"123456"}`))
+	}))
+	defer mailAPI.Close()
+	s := &Server{register: &registerService{cfg: RegisterConfig{Mail: RegisterMailConfig{
+		RequestTimeout: 2,
+		Providers:      []map[string]any{{"type": "icloud_api", "enable": true, "api_base": mailAPI.URL, "api_key": "test-key"}},
+	}}}}
+	session, err := newRegisterSession("", 2, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.close()
+	email := "alias@icloud.com"
+	account := Account{Email: &email}
+	if !s.canReadAccountEmailCode(account) {
+		t.Fatal("configured iCloud API should support an account without mailbox metadata")
+	}
+	code, err := s.waitAccountEmailCode(context.Background(), session, account, email, "", time.Now().UTC())
+	if err != nil || code != "123456" || requests != 1 {
+		t.Fatalf("code = %q, requests = %d, err = %v", code, requests, err)
+	}
+}
+
+func TestAccountEmailCodeRequiresConfiguredProvider(t *testing.T) {
+	email := "alias@icloud.com"
+	account := Account{Email: &email}
+	if (&Server{}).canReadAccountEmailCode(account) {
+		t.Fatal("iCloud address alone must not count as a configured code reader")
+	}
+	s := &Server{register: &registerService{cfg: RegisterConfig{Mail: RegisterMailConfig{
+		Providers: []map[string]any{{"type": "icloud_api", "enable": false}},
+	}}}}
+	if s.canReadAccountEmailCode(account) {
+		t.Fatal("disabled iCloud provider must not enable email login")
 	}
 }
 
@@ -129,5 +272,77 @@ func TestICloudAPIRegisterProviderKeepsRegistrationProxyWhenMailIsDirect(t *test
 	mailTransport := ic.mailSess.client.Transport.(*http.Transport)
 	if registerTransport.Proxy == nil || mailTransport.Proxy != nil {
 		t.Fatal("registration must use the configured proxy while mail API stays direct")
+	}
+}
+
+func TestICloudAPIRegisterProviderUsesSelectedGroupNode(t *testing.T) {
+	store := NewStore(t.TempDir())
+	defer store.Close()
+	group, err := store.SaveProxyGroup(proxyGroupInput{Name: "registration", Strategy: "round_robin", Nodes: []proxyNodeInput{{URL: "http://127.0.0.1:7891"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := &registerService{server: &Server{store: store}, cfg: RegisterConfig{Proxy: "group:" + group.ID}}
+	route, err := svc.resolveRegisterProxy(svc.cfg.Proxy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider, err := svc.createProviderWithProxy(RegisterMailConfig{RequestTimeout: 1, Providers: []map[string]any{{"type": "icloud_api", "enable": true}}}, route.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer provider.Close()
+	ic := provider.(*iCloudAPIRegisterProvider)
+	registerTransport := ic.sess.client.Transport.(*http.Transport)
+	mailTransport := ic.mailSess.client.Transport.(*http.Transport)
+	req, err := http.NewRequest(http.MethodGet, "https://auth.openai.com/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected, err := registerTransport.Proxy(req)
+	if err != nil || selected == nil || selected.String() != route.URL || mailTransport.Proxy != nil {
+		t.Fatalf("registration proxy selected = %v, mail direct = %t, err = %v", selected, mailTransport.Proxy == nil, err)
+	}
+}
+
+func TestICloudCodeWaitBoundsBlockedRequestAndReportsAPIResults(t *testing.T) {
+	for _, blocked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("blocked=%t", blocked), func(t *testing.T) {
+			mailAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("wait_ms") != "1000" {
+					t.Error("mail server poll duration must be explicit")
+				}
+				if blocked {
+					<-r.Context().Done()
+					return
+				}
+				_, _ = w.Write([]byte(`{"success":false,"code":"no_code","retryable":true}`))
+			}))
+			defer mailAPI.Close()
+			session, err := newRegisterSession("", 60, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			provider := &iCloudAPIRegisterProvider{registerProviderBase: registerProviderBase{sess: session}, entry: map[string]any{
+				"api_base": mailAPI.URL, "api_key": "test-key", "wait_timeout": 1,
+			}}
+			defer provider.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			started := time.Now()
+			_, err = provider.WaitForCode(ctx, &registerMailbox{Address: "alias@icloud.com"})
+			if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil || time.Since(started) > 2500*time.Millisecond {
+				t.Fatalf("per-round timeout failed to bound the request: %v", err)
+			}
+			if strings.Contains(err.Error(), "邮件0封") || !strings.Contains(err.Error(), "取码请求1次") {
+				t.Fatalf("API failures were reported as mailbox message counts: %v", err)
+			}
+			if !blocked && !strings.Contains(err.Error(), "no_code") {
+				t.Fatalf("missing provider result: %v", err)
+			}
+			if got := errors.Is(err, errICloudNoCodeAtDeadline); got != !blocked {
+				t.Fatalf("no-code timeout = %t for blocked=%t: %v", got, blocked, err)
+			}
+		})
 	}
 }

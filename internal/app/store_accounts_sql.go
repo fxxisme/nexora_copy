@@ -14,7 +14,6 @@ type collectionRows struct {
 }
 
 var accountRows = collectionRows{"app_accounts", "token_hash", "accounts"}
-var authKeyRows = collectionRows{"app_auth_keys", "key_id", "auth_keys"}
 
 type rowQueryer interface {
 	Query(string, ...any) (*sql.Rows, error)
@@ -54,12 +53,7 @@ func readCollectionRows[T any](queryer rowQueryer, spec collectionRows) ([]T, ma
 }
 
 func loadAccountRows(s *Store) ([]Account, error) {
-	items, _, err := readCollectionRows[Account](s.db, accountRows)
-	return items, err
-}
-
-func loadAuthKeyRows(s *Store) ([]UserKey, error) {
-	items, _, err := readCollectionRows[UserKey](s.db, authKeyRows)
+	items, err := readAccountRecords(s.db, "ORDER BY ordinal,id")
 	return items, err
 }
 
@@ -75,125 +69,8 @@ func lockCollectionRows(s *Store, tx *sql.Tx, name string) error {
 	return nil
 }
 
-func replaceCollectionRows[T any](s *Store, spec collectionRows, mutate func([]T) []T, keyFor func(T) (string, error), validate func([]T, []T, *sql.Tx) error) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err := lockCollectionRows(s, tx, spec.name); err != nil {
-		return err
-	}
-	items, stored, err := readCollectionRows[T](tx, spec)
-	if err != nil {
-		return err
-	}
-	desired := mutate(items)
-	if validate != nil {
-		if err := validate(items, desired, tx); err != nil {
-			return err
-		}
-	}
-	seen := make(map[string]bool, len(desired))
-	changed := false
-	for i, item := range desired {
-		key, err := keyFor(item)
-		if err != nil {
-			return err
-		}
-		if seen[key] {
-			return fmt.Errorf("duplicate %s key %q", spec.name, key)
-		}
-		seen[key] = true
-		encoded, err := json.Marshal(item)
-		if err != nil {
-			return err
-		}
-		payload := string(encoded)
-		previous, exists := stored[key]
-		if exists && previous.ordinal == int64(i) && previous.payload == payload {
-			continue
-		}
-		query := "INSERT INTO " + spec.table + " (" + spec.keyColumn + ", ordinal, payload) VALUES (" + s.bind(1) + ", " + s.bind(2) + ", " + s.bind(3) + ") ON CONFLICT (" + spec.keyColumn + ") DO UPDATE SET ordinal = EXCLUDED.ordinal, payload = EXCLUDED.payload"
-		if _, err := tx.Exec(query, key, i, payload); err != nil {
-			return err
-		}
-		changed = true
-	}
-	for key := range stored {
-		if seen[key] {
-			continue
-		}
-		if _, err := tx.Exec("DELETE FROM "+spec.table+" WHERE "+spec.keyColumn+" = "+s.bind(1), key); err != nil {
-			return err
-		}
-		changed = true
-	}
-	if changed {
-		if _, err := tx.Exec("UPDATE app_collection_locks SET version = version + 1 WHERE name = "+s.bind(1), spec.name); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
-}
-
 func replaceAccountRows(s *Store, mutate func([]Account) []Account) error {
-	return replaceCollectionRows(s, accountRows, func(items []Account) []Account {
-		return mutate(append([]Account(nil), items...))
-	}, func(account Account) (string, error) {
-		if account.AccessToken == "" {
-			return "", errors.New("account access_token is required")
-		}
-		return hashKey(account.AccessToken), nil
-	}, func(original, desired []Account, tx *sql.Tx) error {
-		oldGroups := make(map[string]string, len(original))
-		oldProxies := make(map[string]string, len(original))
-		for _, account := range original {
-			oldGroups[hashKey(account.AccessToken)] = account.GroupID
-			oldProxies[hashKey(account.AccessToken)] = account.Proxy
-		}
-		checked := map[string]bool{}
-		proxyGroups := map[string]bool{}
-		for _, account := range desired {
-			key := hashKey(account.AccessToken)
-			id := strings.TrimSpace(account.GroupID)
-			if id != "" && id != oldGroups[key] && !checked[id] {
-				var exists int
-				if err := tx.QueryRow("SELECT COUNT(*) FROM app_account_groups WHERE id="+s.bind(1), id).Scan(&exists); err != nil {
-					return err
-				}
-				if exists == 0 {
-					return errors.New("账号组不存在")
-				}
-				checked[id] = true
-			}
-			if account.Proxy != oldProxies[key] && strings.HasPrefix(account.Proxy, "group:") {
-				proxyGroups[strings.TrimPrefix(account.Proxy, "group:")] = true
-			}
-		}
-		if len(proxyGroups) > 0 {
-			if err := lockCollectionRows(s, tx, "proxy_references"); err != nil {
-				return err
-			}
-			for id := range proxyGroups {
-				if err := s.ensureProxyGroupExistsTx(tx, id); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	})
-}
-
-func replaceAuthKeyRows(s *Store, mutate func([]UserKey) []UserKey) error {
-	return replaceCollectionRows(s, authKeyRows, func(items []UserKey) []UserKey {
-		return normalizeKeys(mutate(items))
-	}, func(key UserKey) (string, error) {
-		if key.ID == "" {
-			return "", errors.New("user key ID is required")
-		}
-		return key.ID, nil
-	}, nil)
+	return replaceStructuredAccounts(s, mutate, nil)
 }
 
 func (s *Store) migrateAccountRows() error {
@@ -246,7 +123,10 @@ func (s *Store) migrateAccountRows() error {
 			accountCount++
 		}
 	}
-	if keyCount == 0 {
+	if keyCount == 0 && len(keys) > 0 {
+		if _, err := tx.Exec(`DELETE FROM app_migrations WHERE name='auth_key_columns_v1'`); err != nil {
+			return err
+		}
 		for i, key := range normalizeKeys(keys) {
 			encoded, err := json.Marshal(key)
 			if err != nil {

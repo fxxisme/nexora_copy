@@ -10,6 +10,8 @@ wheels/
 bin/
 release/
 web_dist/
+/public/curl-impersonate/
+/public/curl-impersonate-*.tar.gz
 
 # Local runtime data
 .venv/

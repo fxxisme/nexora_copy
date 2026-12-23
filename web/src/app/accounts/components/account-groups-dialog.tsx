@@ -9,14 +9,14 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { deleteAccountGroup, saveAccountGroup, type Account, type AccountGroup, type ProxyGroup } from "@/lib/api";
+import { deleteAccountGroup, saveAccountGroup, type AccountGroup, type ProxyGroup } from "@/lib/api";
 
 type ProxyMode = "inherit" | "direct" | "group" | "custom";
 
-export function AccountGroupsDialog({ groups, proxyGroups, accounts, onChanged }: {
+export function AccountGroupsDialog({ groups, proxyGroups, counts, onChanged }: {
   groups: AccountGroup[];
   proxyGroups: ProxyGroup[];
-  accounts: Account[];
+  counts: Record<string, number>;
   onChanged: () => Promise<void>;
 }) {
   const [open, setOpen] = useState(false);
@@ -83,7 +83,7 @@ export function AccountGroupsDialog({ groups, proxyGroups, accounts, onChanged }
         <div className="divide-y divide-border border-y border-border">
           {groups.length === 0 ? <div className="py-6 text-center text-sm text-muted-foreground">暂无账号组</div> : null}
           {groups.map((group) => {
-            const count = accounts.filter((account) => account.group_id === group.id).length;
+            const count = counts[group.id] ?? 0;
             return <div key={group.id} className="flex items-center gap-3 py-2.5">
               <div className="min-w-0 flex-1">
                 <div className="truncate text-sm font-medium">{group.name}{!group.enabled ? <span className="ml-2 text-xs text-muted-foreground">已停用</span> : null}</div>

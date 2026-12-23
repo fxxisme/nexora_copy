@@ -24,7 +24,7 @@ func TestAccountGroupProxyPrecedenceAndDeletion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SaveAccounts([]Account{{AccessToken: "token", GroupID: group.ID, Status: "正常"}}); err != nil {
+	if err := store.SaveAccounts([]Account{{AccessToken: "token", Email: emailIdentityTestPtr("token@example.com"), GroupID: group.ID, Status: "active"}}); err != nil {
 		t.Fatal(err)
 	}
 	s := &Server{store: store}
@@ -53,7 +53,7 @@ func TestAccountGroupProxyPrecedenceAndDeletion(t *testing.T) {
 	if err != nil || route.URL != "http://127.0.0.1:8212" || route.Bound {
 		t.Fatalf("disabled group should inherit global route: %+v, %v", route, err)
 	}
-	if err := store.SaveAccounts([]Account{{AccessToken: "token", Status: "正常"}}); err != nil {
+	if err := store.SaveAccounts([]Account{{AccessToken: "token", Email: emailIdentityTestPtr("token@example.com"), Status: "active"}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.DeleteAccountGroup(group.ID); err != nil {
@@ -84,14 +84,14 @@ func TestAccountGroupAssignmentAPIAndImport(t *testing.T) {
 	if err != nil || len(groups) != 1 || groups[0].Proxy != "direct" {
 		t.Fatalf("groups = %+v, %v", groups, err)
 	}
-	if err := store.SaveAccounts([]Account{{AccessToken: "token", Status: "正常"}}); err != nil {
+	if err := store.SaveAccounts([]Account{{AccessToken: "token", Email: emailIdentityTestPtr("token@example.com"), Status: "active"}}); err != nil {
 		t.Fatal(err)
 	}
-	response = post("/api/accounts/update", `{"access_token":"token","group_id":"missing"}`, s.handleAccountsUpdate)
+	response = post("/api/accounts/update", `{"email":"token@example.com","group_id":"missing"}`, s.handleAccountsUpdate)
 	if response.Code != http.StatusBadRequest {
 		t.Fatalf("missing group accepted: %d", response.Code)
 	}
-	response = post("/api/accounts/update", `{"access_token":"token","group_id":"`+groups[0].ID+`"}`, s.handleAccountsUpdate)
+	response = post("/api/accounts/update", `{"email":"token@example.com","group_id":"`+groups[0].ID+`"}`, s.handleAccountsUpdate)
 	if response.Code != http.StatusOK || store.LoadAccounts()[0].GroupID != groups[0].ID {
 		t.Fatalf("assign account group: %d %s", response.Code, response.Body.String())
 	}
@@ -100,15 +100,15 @@ func TestAccountGroupAssignmentAPIAndImport(t *testing.T) {
 	if account.GroupID != groups[0].ID {
 		t.Fatalf("token-only import removed account group: %q", account.GroupID)
 	}
-	response = post("/api/accounts/update", `{"access_token":"token","group_id":""}`, s.handleAccountsUpdate)
+	response = post("/api/accounts/update", `{"email":"token@example.com","group_id":""}`, s.handleAccountsUpdate)
 	if response.Code != http.StatusOK || store.LoadAccounts()[0].GroupID != "" {
 		t.Fatalf("clear group: %d %s", response.Code, response.Body.String())
 	}
-	response = post("/api/accounts/update", `{"access_tokens":["token"],"group_id":"`+groups[0].ID+`"}`, s.handleAccountsUpdate)
-	if response.Code != http.StatusOK || store.LoadAccounts()[0].GroupID != groups[0].ID || store.LoadAccounts()[0].Status != "正常" {
+	response = post("/api/accounts/update", `{"emails":["token@example.com"],"group_id":"`+groups[0].ID+`"}`, s.handleAccountsUpdate)
+	if response.Code != http.StatusOK || store.LoadAccounts()[0].GroupID != groups[0].ID || store.LoadAccounts()[0].Status != "active" {
 		t.Fatalf("batch assign group: %d %s", response.Code, response.Body.String())
 	}
-	response = post("/api/accounts/update", `{"access_tokens":["token"],"group_id":""}`, s.handleAccountsUpdate)
+	response = post("/api/accounts/update", `{"emails":["token@example.com"],"group_id":""}`, s.handleAccountsUpdate)
 	if response.Code != http.StatusOK || store.LoadAccounts()[0].GroupID != "" {
 		t.Fatalf("batch clear group: %d %s", response.Code, response.Body.String())
 	}
@@ -117,7 +117,7 @@ func TestAccountGroupAssignmentAPIAndImport(t *testing.T) {
 func TestAccountGroupStorageRejectsMissingAssignment(t *testing.T) {
 	store := NewStore(filepath.Join(t.TempDir(), "data"))
 	defer store.Close()
-	if err := store.SaveAccounts([]Account{{AccessToken: "token", Status: "正常"}}); err != nil {
+	if err := store.SaveAccounts([]Account{{AccessToken: "token", Email: emailIdentityTestPtr("token@example.com"), Status: "active"}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.UpdateAccounts(func(accounts []Account) []Account {
@@ -138,7 +138,7 @@ func TestDeleteAccountGroupPreservesGroupOnAccountReadError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.db.Exec("INSERT INTO app_accounts (token_hash, ordinal, payload) VALUES ("+store.bind(1)+", 0, "+store.bind(2)+")", "corrupt", "{"); err != nil {
+	if _, err := store.db.Exec("INSERT INTO app_account_records (token_hash,ordinal,mailbox) VALUES ("+store.bind(1)+", 0, "+store.bind(2)+")", "corrupt", "{"); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.DeleteAccountGroup(group.ID); err == nil {

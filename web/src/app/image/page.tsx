@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { History, Infinity as InfinityIcon, LoaderCircle, Plus, Trash2 } from "lucide-react";
+import { History, Infinity as InfinityIcon, LoaderCircle, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 
 import { ImageComposer } from "@/app/image/components/image-composer";
@@ -22,15 +22,16 @@ import {
   createImageEditTask,
   createImageGenerationTask,
   cancelImageTasks,
-  fetchImageModels,
   fetchImageTasks,
+  fetchModels,
   fetchMyIdentity,
   publishGalleryItem,
-  type AvailableImageModel,
-  type ImageModel,
   type ImageTask,
+  type ImageModel,
 } from "@/lib/api";
 import { useAuthGuard } from "@/lib/use-auth-guard";
+import { imageFileExtension, imageMimeType } from "@/lib/image-format";
+import { pollImageTasks } from "@/lib/image-task-polling";
 import {
   clearImageConversations,
   deleteImageConversation,
@@ -50,9 +51,15 @@ import {
 const ACTIVE_CONVERSATION_STORAGE_KEY = "chatgpt2api:image_active_conversation_id";
 const IMAGE_SIZE_STORAGE_KEY = "chatgpt2api:image_last_size";
 const IMAGE_RESOLUTION_STORAGE_KEY = "chatgpt2api:image_last_resolution";
+const IMAGE_QUALITY_STORAGE_KEY = "chatgpt2api:image_last_quality";
 const IMAGE_COUNT_STORAGE_KEY = "chatgpt2api:image_last_count";
 const IMAGE_MODEL_STORAGE_KEY = "chatgpt2api:image_last_model";
 const HIGH_RESOLUTION_VALUES = new Set(["2k", "4k"]);
+const DEFAULT_IMAGE_MODELS: ImageModel[] = ["gpt-image-2", "gpt-image-2.5", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gpt-image-2.6-sunburst", "gpt-image-2.6-flare"];
+const WEB_IMAGE_MODELS = new Set<string>(DEFAULT_IMAGE_MODELS);
+function isImageModel(value: string): value is ImageModel {
+  return WEB_IMAGE_MODELS.has(value) || value === "codex-gpt-image-2" || value.endsWith("-codex-gpt-image-2");
+}
 // 每个会话的滚动位置单独存。用 sessionStorage 因为这就是"会话级"的临时位置，
 // 关浏览器后从底部重看更自然；要跨浏览器会话保留改成 localStorage 即可。
 const SCROLL_POSITION_STORAGE_KEY = "chatgpt2api:image_scroll_positions";
@@ -64,8 +71,6 @@ function clampImageCount(value: string) {
 function isHighResolution(value: string | null | undefined) {
   return HIGH_RESOLUTION_VALUES.has(String(value || "").trim().toLowerCase());
 }
-
-const activeConversationQueueIds = new Set<string>();
 
 function buildConversationTitle(prompt: string) {
   const trimmed = prompt.trim();
@@ -126,9 +131,9 @@ function buildReferenceImageFromResult(image: StoredImage, fileName: string): St
   }
 
   return {
-    name: fileName,
-    type: "image/png",
-    dataUrl: `data:image/png;base64,${image.b64_json}`,
+    name: fileName.replace(/\.[^.]+$/, `.${imageFileExtension(imageMimeType(image))}`),
+    type: imageMimeType(image),
+    dataUrl: `data:${imageMimeType(image)};base64,${image.b64_json}`,
   };
 }
 
@@ -181,6 +186,7 @@ function taskDataToStoredImage(image: StoredImage, task: ImageTask): StoredImage
       status: "success",
       b64_json: first.b64_json,
       url: first.url,
+      image_rel: first.image_rel,
       revised_prompt: first.revised_prompt,
       error: undefined,
     };
@@ -210,10 +216,6 @@ function taskDataToStoredImage(image: StoredImage, task: ImageTask): StoredImage
     status: "loading",
     error: undefined,
   };
-}
-
-function sleep(ms: number) {
-  return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
 function pickFallbackConversationId(conversations: ImageConversation[]) {
@@ -272,74 +274,6 @@ function deriveTurnStatus(turn: ImageTurn): Pick<ImageTurn, "status" | "error"> 
   return { status: "queued", error: undefined };
 }
 
-async function syncConversationImageTasks(items: ImageConversation[]) {
-  const taskIds = Array.from(
-    new Set(
-      items.flatMap((conversation) =>
-        conversation.turns.flatMap((turn) =>
-          turn.resultsDeleted
-            ? []
-            : turn.images.flatMap((image) => (image.status === "loading" && image.taskId ? [image.taskId] : [])),
-        ),
-      ),
-    ),
-  );
-  if (taskIds.length === 0) {
-    return items;
-  }
-
-  let taskList: Awaited<ReturnType<typeof fetchImageTasks>>;
-  try {
-    taskList = await fetchImageTasks(taskIds);
-  } catch {
-    return items;
-  }
-  const taskMap = new Map(taskList.items.map((task) => [task.id, task]));
-  let changed = false;
-  const normalized = items.map((conversation) => {
-    const turns = conversation.turns.map((turn) => {
-      let turnChanged = false;
-      const images = turn.images.map((image) => {
-        if (image.status !== "loading" || !image.taskId) {
-          return image;
-        }
-        const task = taskMap.get(image.taskId);
-        if (!task) {
-          return image;
-        }
-        const nextImage = taskDataToStoredImage(image, task);
-        if (nextImage !== image) {
-          turnChanged = true;
-        }
-        return nextImage;
-      });
-      if (!turnChanged) {
-        return turn;
-      }
-      changed = true;
-      const derived = deriveTurnStatus({ ...turn, images });
-      return {
-        ...turn,
-        ...derived,
-        images,
-      };
-    });
-    if (turns === conversation.turns || !turns.some((turn, index) => turn !== conversation.turns[index])) {
-      return conversation;
-    }
-    return {
-      ...conversation,
-      turns,
-      updatedAt: new Date().toISOString(),
-    };
-  });
-
-  if (changed) {
-    await saveImageConversations(normalized);
-  }
-  return normalized;
-}
-
 async function recoverConversationHistory(items: ImageConversation[]) {
   let changed = false;
   const normalized = items.map((conversation) => {
@@ -387,14 +321,17 @@ async function recoverConversationHistory(items: ImageConversation[]) {
     await saveImageConversations(normalized);
   }
 
-  return syncConversationImageTasks(normalized);
+  return normalized;
 }
 
 
 function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
-  const didLoadQuotaRef = useRef(false);
   const initialLoadCompleteRef = useRef(false);
   const conversationsRef = useRef<ImageConversation[]>([]);
+  const queues = useRef(new Map<string, { turnId: string; controller: AbortController }>());
+  const paused = useRef(new Set<string>());
+  const [pausedCount, setPausedCount] = useState(0);
+  const mounted = useRef(false);
   const resultsViewportRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -409,8 +346,9 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
   const [imageCount, setImageCount] = useState("1");
   const [imageSize, setImageSize] = useState("");
   const [imageResolution, setImageResolution] = useState("");
-  const [availableModels, setAvailableModels] = useState<AvailableImageModel[]>([]);
-  const [selectedModel, setSelectedModel] = useState<string>("gpt-image-2");
+  const [imageQuality, setImageQuality] = useState("auto");
+  const [imageModel, setImageModel] = useState<ImageModel>("gpt-image-2");
+  const [imageModels, setImageModels] = useState<ImageModel[]>(DEFAULT_IMAGE_MODELS);
   const [promptLibraryOpen, setPromptLibraryOpen] = useState(false);
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [referenceImageFiles, setReferenceImageFiles] = useState<File[]>([]);
@@ -498,8 +436,33 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
             : "";
 
   useEffect(() => {
-    conversationsRef.current = conversations;
-  }, [conversations]);
+    mounted.current = true;
+    const active = queues.current;
+    return () => {
+      mounted.current = false;
+      for (const { controller } of active.values()) controller.abort();
+      active.clear();
+      if (scrollSaveTimerRef.current) clearTimeout(scrollSaveTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const storedModel = window.localStorage.getItem(IMAGE_MODEL_STORAGE_KEY);
+    if (storedModel && isImageModel(storedModel)) setImageModel(storedModel);
+    void fetchModels().then(({ data }) => {
+      if (cancelled) return;
+      const models = Array.from(new Set(data.map(({ id }) => id).filter(isImageModel)));
+      const options: ImageModel[] = Array.from(new Set([...DEFAULT_IMAGE_MODELS, ...models]));
+      setImageModels(options);
+      setImageModel((current) => options.includes(current) ? current : options[0]);
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, []);
+
+  useEffect(() => {
+    window.localStorage.setItem(IMAGE_MODEL_STORAGE_KEY, imageModel);
+  }, [imageModel]);
 
   // /works 页"用此图重画"会把 { rel, url, prompt } 写进 sessionStorage 然后跳过来。
   // 这里 mount 时读一次：拉图 → 转 File + dataUrl → 塞参考图区，prompt 直接灌输入框。
@@ -567,13 +530,11 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
         const storedResolution =
           typeof window !== "undefined" ? window.localStorage.getItem(IMAGE_RESOLUTION_STORAGE_KEY) : null;
         const storedCount = typeof window !== "undefined" ? window.localStorage.getItem(IMAGE_COUNT_STORAGE_KEY) : null;
+        const storedQuality = typeof window !== "undefined" ? window.localStorage.getItem(IMAGE_QUALITY_STORAGE_KEY) : null;
         setImageSize(storedSize || "");
         setImageResolution(storedResolution || "");
         setImageCount(storedCount ? clampImageCount(storedCount) : "1");
-        const storedModel = typeof window !== "undefined" ? window.localStorage.getItem(IMAGE_MODEL_STORAGE_KEY) : null;
-        if (storedModel) {
-          setSelectedModel(storedModel);
-        }
+        setImageQuality(storedQuality || "auto");
 
         // 滚动位置表只在浏览器侧、首次进入时加载一次
         if (typeof window !== "undefined") {
@@ -595,6 +556,7 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
         }
 
         const items = await listImageConversations();
+        if (cancelled) return;
         const normalizedItems = await recoverConversationHistory(items);
         if (cancelled) {
           return;
@@ -619,6 +581,7 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
         setSelectedConversationId(nextSelectedConversationId);
         initialLoadCompleteRef.current = true;
       } catch (error) {
+        if (cancelled) return;
         const message = error instanceof Error ? error.message : "读取会话记录失败";
         toast.error(message);
       } finally {
@@ -634,7 +597,8 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
     };
   }, []);
 
-  const loadQuota = useCallback(async () => {
+  const loadQuota = useCallback(async (signal?: AbortSignal) => {
+    if (signal?.aborted) return;
     if (isAdmin) {
       // 管理员密钥层面是全档不限额，画图能力的真实瓶颈在号池而非密钥额度。
       // 顶部展示的是"我自己这把密钥的画图额度"，所以直接显示 ∞——
@@ -646,7 +610,8 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
     // 普通用户：显示自己密钥的剩余画图额度。三档（日/月/总）任一不限即视作 ∞，
     // 否则取最小剩余作为可用画图张数——这样按钮禁用与上游 402 分支保持一致。
     try {
-      const { identity } = await fetchMyIdentity();
+      const { identity } = await fetchMyIdentity(signal);
+      if (signal?.aborted) return;
       const canHighResolution = Boolean(
         identity.role === "admin" ||
           identity.can_use_high_resolution ||
@@ -682,23 +647,21 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
         setAvailableQuota(String(Math.min(...candidates)));
       }
     } catch {
+      if (signal?.aborted) return;
       setAvailableQuota((prev) => (prev === "加载中..." ? "--" : prev));
     }
   }, [isAdmin]);
 
   useEffect(() => {
-    if (didLoadQuotaRef.current) {
-      return;
-    }
-    didLoadQuotaRef.current = true;
-
+    const controller = new AbortController();
     const handleFocus = () => {
-      void loadQuota();
+      void loadQuota(controller.signal);
     };
 
-    void loadQuota();
+    handleFocus();
     window.addEventListener("focus", handleFocus);
     return () => {
+      controller.abort();
       window.removeEventListener("focus", handleFocus);
     };
   }, [isAdmin, loadQuota]);
@@ -830,6 +793,11 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
   }, [canUseHighResolution, imageResolution]);
 
   useEffect(() => {
+    if (typeof window === "undefined") return;
+    window.localStorage.setItem(IMAGE_QUALITY_STORAGE_KEY, imageQuality || "auto");
+  }, [imageQuality]);
+
+  useEffect(() => {
     if (!canUseHighResolution && isHighResolution(imageResolution)) {
       setImageResolution("");
     }
@@ -840,34 +808,6 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
       window.localStorage.setItem(IMAGE_COUNT_STORAGE_KEY, String(parsedCount));
     }
   }, [parsedCount]);
-
-  useEffect(() => {
-    let cancelled = false;
-    void fetchImageModels()
-      .then((models) => {
-        if (cancelled || !models || models.length === 0) return;
-        setAvailableModels(models);
-        setSelectedModel((current) => {
-          const exists = models.some((m) => m.id === current);
-          if (!exists && models.length > 0) {
-            return models[0].id;
-          }
-          return current;
-        });
-      })
-      .catch(() => {
-        // 请求失败时静默，保留默认
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  useEffect(() => {
-    if (typeof window !== "undefined" && selectedModel) {
-      window.localStorage.setItem(IMAGE_MODEL_STORAGE_KEY, selectedModel);
-    }
-  }, [selectedModel]);
 
   useEffect(() => {
     if (selectedConversationId && !conversations.some((conversation) => conversation.id === selectedConversationId)) {
@@ -888,8 +828,7 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
   const updateConversation = useCallback(
     async (
       conversationId: string,
-      updater: (current: ImageConversation | null) => ImageConversation,
-      options: { persist?: boolean } = {},
+      updater: (current: ImageConversation) => ImageConversation,
     ) => {
       const current = conversationsRef.current.find((item) => item.id === conversationId) ?? null;
       if (!current) {
@@ -897,15 +836,14 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
         return;
       }
       const nextConversation = updater(current);
+      if (nextConversation === current) return;
       const nextConversations = sortImageConversations([
         nextConversation,
         ...conversationsRef.current.filter((item) => item.id !== conversationId),
       ]);
       conversationsRef.current = nextConversations;
       setConversations(nextConversations);
-      if (options.persist !== false) {
-        await saveImageConversation(nextConversation);
-      }
+      await saveImageConversation(nextConversation);
     },
     [],
   );
@@ -931,11 +869,20 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
     textareaRef.current?.focus();
   };
 
+  const stopQueue = (id: string, turnId?: string) => {
+    const queue = queues.current.get(id);
+    if (turnId && queue && queue.turnId !== turnId) return;
+    queue?.controller.abort();
+    queues.current.delete(id);
+    if (paused.current.delete(id)) setPausedCount(paused.current.size);
+  };
+
   const handleDeleteConversation = async (id: string) => {
+    stopQueue(id);
     const target = conversationsRef.current.find((item) => item.id === id);
     const taskIdsToCancel = target ? collectLoadingTaskIds(target) : [];
 
-    const nextConversations = conversations.filter((item) => item.id !== id);
+    const nextConversations = conversationsRef.current.filter((item) => item.id !== id);
     conversationsRef.current = nextConversations;
     setConversations(nextConversations);
     if (selectedConversationId === id) {
@@ -967,6 +914,7 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
         ? collectTurnLoadingTaskIds(conversation.turns.find((turn) => turn.id === turnId) ?? ({ images: [] } as unknown as ImageTurn))
         : [];
 
+    if (part === "results" && taskIdsToCancel.length > 0) stopQueue(conversationId, turnId);
     const turns = conversation.turns
       .map((turn) => {
         if (turn.id !== turnId) {
@@ -1004,16 +952,19 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
 
   const handleClearHistory = async () => {
     const taskIdsToCancel = conversationsRef.current.flatMap(collectLoadingTaskIds);
-
+    const previous = conversationsRef.current;
+    for (const { id } of previous) stopQueue(id);
+    conversationsRef.current = [];
+    setConversations([]);
     try {
       await clearImageConversations();
-      conversationsRef.current = [];
-      setConversations([]);
       setSelectedConversationId(null);
       resetComposer();
       void cancelTaskIdsSilently(taskIdsToCancel);
       toast.success("已清空历史记录");
     } catch (error) {
+      conversationsRef.current = previous;
+      setConversations(previous);
       const message = error instanceof Error ? error.message : "清空历史记录失败";
       toast.error(message);
     }
@@ -1154,12 +1105,10 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
 
   const publishStateOf = useCallback(
     (image: StoredImage): ImagePublishState => {
-      // 优先读已记录的状态；没有就按图本身能不能发判断：
-      //   - 有 url（http(s)）：可发，初始 idle
-      //   - 仅 b64_json：本地编辑产物 / 远端不可寻址，不能用 image_rel 主键 → unsupported
+      // 有图片引用或可解析的图片地址时可以发布。
       const recorded = publishStates.get(image.id);
       if (recorded) return recorded;
-      if (image.url && /^https?:\/\//i.test(image.url)) return "idle";
+      if (image.image_rel || image.url?.includes("/images/")) return "idle";
       return "unsupported";
     },
     [publishStates],
@@ -1168,7 +1117,7 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
   /**
    * 从生成结果 url 抠出 image_rel：
    *   http://host:8000/images/2026/05/21/xxx.png?t=123 → 2026/05/21/xxx.png
-   * 跟后端 image_owners.json / gallery_service 用同一份 rel 主键。
+   * 与图片归属和画廊记录共用 rel。
    */
   const extractImageRel = useCallback((url: string | undefined): string | null => {
     if (!url) return null;
@@ -1187,7 +1136,7 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
       const turn = conversation?.turns.find((t) => t.id === turnId);
       if (!conversation || !turn) return;
 
-      const rel = extractImageRel(image.url);
+      const rel = image.image_rel || extractImageRel(image.url);
       if (!rel) {
         toast.error("当前图片无法发布到画廊");
         setPublishStates((prev) => {
@@ -1282,9 +1231,7 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
     setImageCount(String(Math.max(1, turn.count || turn.images.length || 1)));
     setImageSize(turn.size);
     setImageResolution(!canUseHighResolution && isHighResolution(turn.resolution) ? "" : turn.resolution || "");
-    if (turn.model) {
-      setSelectedModel(turn.model);
-    }
+    setImageQuality(turn.quality || "auto");
     setReferenceImages(turn.referenceImages);
     setReferenceImageFiles(
       turn.referenceImages.map((image) => dataUrlToFile(image.dataUrl, image.name, image.type)),
@@ -1319,97 +1266,69 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
   /* eslint-disable react-hooks/preserve-manual-memoization */
   const runConversationQueue = useCallback(
     async (conversationId: string) => {
-      if (activeConversationQueueIds.has(conversationId)) {
+      if (!mounted.current || queues.current.has(conversationId) || paused.current.has(conversationId)) {
         return;
       }
 
-      const snapshot = conversationsRef.current.find((conversation) => conversation.id === conversationId);
-      const activeTurn = snapshot?.turns.find(
+      const activeTurn = conversationsRef.current.find((item) => item.id === conversationId)?.turns.find(
         (turn) =>
+          !turn.resultsDeleted &&
           (turn.status === "queued" || turn.status === "generating") &&
           turn.images.some((image) => image.status === "loading"),
       );
-      if (!snapshot || !activeTurn) {
-        return;
-      }
-
-      activeConversationQueueIds.add(conversationId);
-      const submittedTaskIds = new Set<string>();
-      const submissionAttempts = new Map<string, number>();
-      const applyTasks = async (tasks: ImageTask[]) => {
-        for (const task of tasks) submittedTaskIds.add(task.id);
-        const taskMap = new Map(tasks.map((task) => [task.id, task]));
+      if (!activeTurn) return;
+      const turnId = activeTurn.id;
+      const isNew = activeTurn.status === "queued";
+      const controller = new AbortController();
+      const { signal } = controller;
+      queues.current.set(conversationId, { turnId, controller });
+      const getTurn = () => conversationsRef.current.find((item) => item.id === conversationId)
+        ?.turns.find((turn) => turn.id === turnId && !turn.resultsDeleted);
+      const pending = () => getTurn()?.images.flatMap((image) =>
+        image.status === "loading" ? [image.taskId || image.id] : [],
+      ) ?? [];
+      const updateImages = async (change: (image: StoredImage) => StoredImage) => {
+        signal.throwIfAborted();
         await updateConversation(conversationId, (current) => {
-          const conversation = current ?? snapshot;
-          const turns = conversation.turns.map((turn) => {
-            if (turn.id !== activeTurn.id) {
-              return turn;
-            }
-            const images = turn.images.map((image) => {
-              const taskId = image.taskId || image.id;
-              const task = taskMap.get(taskId);
-              return task ? taskDataToStoredImage({ ...image, taskId }, task) : image;
-            });
-            const derived = deriveTurnStatus({ ...turn, status: "generating", images });
-            return {
-              ...turn,
-              ...derived,
-              images,
-            };
+          const turns = current.turns.map((turn) => {
+            if (turn.id !== turnId || turn.resultsDeleted) return turn;
+            const images = turn.images.map((image) => image.status === "loading" ? change(image) : image);
+            if (turn.status === "generating" && images.every((image, i) => image === turn.images[i])) return turn;
+            return { ...turn, ...deriveTurnStatus({ ...turn, status: "generating", images }), images };
           });
-          return {
-            ...conversation,
-            updatedAt: new Date().toISOString(),
-            turns,
-          };
+          return turns.every((turn, i) => turn === current.turns[i])
+            ? current
+            : { ...current, updatedAt: new Date().toISOString(), turns };
         });
       };
-      const submitTasks = async (images: StoredImage[], referenceFiles: File[], apiPrompt: string) => {
-        const outcomes = await Promise.allSettled(images.map((image) => {
-          const taskId = image.taskId || image.id;
-          submissionAttempts.set(taskId, (submissionAttempts.get(taskId) || 0) + 1);
-          return activeTurn.mode === "edit"
-            ? createImageEditTask(taskId, referenceFiles, apiPrompt, activeTurn.model, activeTurn.size, activeTurn.resolution)
-            : createImageGenerationTask(taskId, apiPrompt, activeTurn.model, activeTurn.size, activeTurn.resolution);
-        }));
-        const accepted = outcomes.flatMap((outcome) => outcome.status === "fulfilled" ? [outcome.value] : []);
-        if (accepted.length > 0) await applyTasks(accepted);
+      const applyTasks = async (tasks: ImageTask[]) => {
+        const taskMap = new Map(tasks.map((task) => [task.id, task]));
+        await updateImages((image) => {
+          const task = taskMap.get(image.taskId || image.id);
+          if (!task || task.status === "queued" || task.status === "running" || task.status === "pending") return image;
+          return taskDataToStoredImage(image, task);
+        });
       };
 
-      try {
-        await updateConversation(conversationId, (current) => {
-          const conversation = current ?? snapshot;
-          return {
-            ...conversation,
-            updatedAt: new Date().toISOString(),
-            turns: conversation.turns.map((turn) =>
-              turn.id === activeTurn.id
-                ? {
-                    ...turn,
-                    status: "generating",
-                    error: undefined,
-                    images: turn.images.map((image) =>
-                      image.status === "loading" ? { ...image, taskId: image.taskId || image.id } : image,
-                    ),
-                  }
-                : turn,
-            ),
-          };
-        });
-
-        const referenceFiles = activeTurn.referenceImages.map((image, index) =>
-          dataUrlToFile(image.dataUrl, image.name || `${activeTurn.id}-${index + 1}.png`, image.type),
+      const submitTasks = async (ids: string[], signal: AbortSignal) => {
+        const turn = getTurn();
+        if (!turn) return;
+        const referenceFiles = turn.referenceImages.map((image, index) =>
+          dataUrlToFile(image.dataUrl, image.name || `${turnId}-${index + 1}.png`, image.type),
         );
-        if (activeTurn.mode === "edit" && referenceFiles.length === 0) {
-          throw new Error("未找到可用于继续编辑的参考图");
+        if (turn.mode === "edit" && referenceFiles.length === 0) {
+          const missing = new Set(ids);
+          await updateImages((image) => missing.has(image.taskId || image.id)
+            ? { ...image, status: "error", error: "未找到可用于继续编辑的参考图" } : image);
+          return;
         }
 
         // 用户视野里 turn.prompt 永远只有自己说过的话；
         // 但调用模型时要把上一轮 prompt + AI 反问拼回去，让模型有上下文判断如何作画。
         const apiPrompt = (() => {
-          const ctx = activeTurn.replyContext;
+          const ctx = turn.replyContext;
           if (!ctx) {
-            return activeTurn.prompt;
+            return turn.prompt;
           }
           const lines: string[] = [];
           if (ctx.sourcePrompt.trim()) {
@@ -1418,99 +1337,51 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
           if (ctx.aiMessage.trim()) {
             lines.push(`[你上一轮的反问] ${ctx.aiMessage.trim()}`);
           }
-          lines.push(`[我的回答] ${activeTurn.prompt}`);
+          lines.push(`[我的回答] ${turn.prompt}`);
           return lines.join("\n");
         })();
 
-        const pendingImages = activeTurn.images.filter((image) => image.status === "loading");
-        await submitTasks(pendingImages, referenceFiles, apiPrompt);
-
-        let pollFailures = 0;
-        while (true) {
-          const latestConversation = conversationsRef.current.find((conversation) => conversation.id === conversationId);
-          const latestTurn = latestConversation?.turns.find((turn) => turn.id === activeTurn.id);
-          const loadingTaskIds =
-            latestTurn?.images.flatMap((image) =>
-              image.status === "loading" && image.taskId ? [image.taskId] : [],
-            ) || [];
-          if (loadingTaskIds.length === 0) {
-            break;
-          }
-
-          await sleep(2000);
-          let taskList: Awaited<ReturnType<typeof fetchImageTasks>>;
-          try {
-            taskList = await fetchImageTasks(loadingTaskIds);
-            pollFailures = 0;
-          } catch {
-            pollFailures++;
-            await sleep(Math.min(30000, 2000 * 2 ** Math.min(pollFailures, 4)));
-            continue;
-          }
-          if (taskList.items.length > 0) {
-            await applyTasks(taskList.items);
-          }
-          if (taskList.missing_ids.length > 0 && latestTurn) {
-            const missingImages = latestTurn.images.filter(
-              (image) => image.status === "loading" && image.taskId && taskList.missing_ids.includes(image.taskId),
-            );
-            const exhausted = missingImages.filter((image) => (submissionAttempts.get(image.taskId || image.id) || 0) >= 3);
-            if (exhausted.length > 0) {
-              const exhaustedIds = new Set(exhausted.map((image) => image.taskId || image.id));
-              await updateConversation(conversationId, (current) => {
-                const conversation = current ?? snapshot;
-                return {
-                  ...conversation,
-                  updatedAt: new Date().toISOString(),
-                  turns: conversation.turns.map((turn) => {
-                    if (turn.id !== activeTurn.id) return turn;
-                    const images = turn.images.map((image) =>
-                      image.status === "loading" && exhaustedIds.has(image.taskId || image.id)
-                        ? { ...image, status: "error" as const, error: "任务未创建，请重试" }
-                        : image,
-                    );
-                    return { ...turn, ...deriveTurnStatus({ ...turn, images }), images };
-                  }),
-                };
-              });
-            }
-            await submitTasks(missingImages.filter((image) => !exhausted.includes(image)), referenceFiles, apiPrompt);
-          }
+        for (let i = 0; i < ids.length; i += 4) {
+          signal.throwIfAborted();
+          const outcomes = await Promise.allSettled(ids.slice(i, i + 4).map((taskId) =>
+            turn.mode === "edit"
+              ? createImageEditTask(taskId, referenceFiles, apiPrompt, turn.model, turn.size, turn.resolution, turn.quality, signal)
+              : createImageGenerationTask(taskId, apiPrompt, turn.model, turn.size, turn.resolution, turn.quality, signal),
+          ));
+          signal.throwIfAborted();
+          const accepted = outcomes.flatMap((outcome) => outcome.status === "fulfilled" ? [outcome.value] : []);
+          if (accepted.length) await applyTasks(accepted);
         }
+      };
 
-        await loadQuota();
-      } catch (error) {
-        const message = error instanceof Error ? error.message : "生成图片失败";
-        await updateConversation(conversationId, (current) => {
-          const conversation = current ?? snapshot;
-          return {
-            ...conversation,
-            updatedAt: new Date().toISOString(),
-            turns: conversation.turns.map((turn) => {
-              if (turn.id !== activeTurn.id) return turn;
-              const images: StoredImage[] = turn.images.map((image) =>
-                image.status === "loading" && !submittedTaskIds.has(image.taskId || image.id)
-                  ? { ...image, status: "error", error: message }
-                  : image,
-              );
-              return { ...turn, ...deriveTurnStatus({ ...turn, images }), images };
-            }),
-          };
+      const pause = () => {
+        paused.current.add(conversationId);
+        setPausedCount(paused.current.size);
+      };
+      try {
+        await updateImages((image) => image.taskId ? image : { ...image, taskId: image.id });
+        const result = await pollImageTasks({
+          signal, isNew, pending,
+          query: fetchImageTasks,
+          apply: applyTasks,
+          submit: submitTasks,
+          markMissing: (ids) => updateImages((image) => ids.has(image.taskId || image.id)
+            ? { ...image, status: "error", error: "任务未创建，请重试" } : image),
         });
-        toast.error(message);
+        if (signal.aborted) return;
+        if (result === "paused") {
+          pause();
+          return;
+        }
+        await loadQuota(signal);
+      } catch (error) {
+        if (signal.aborted) return;
+        if (pending().length) pause();
+        toast.error(error instanceof Error ? error.message : "更新图片任务失败");
       } finally {
-        activeConversationQueueIds.delete(conversationId);
-        for (const conversation of conversationsRef.current) {
-          if (
-            !activeConversationQueueIds.has(conversation.id) &&
-            conversation.turns.some(
-              (turn) =>
-                (turn.status === "queued" || turn.status === "generating") &&
-                turn.images.some((image) => image.status === "loading"),
-            )
-          ) {
-            void runConversationQueue(conversation.id);
-          }
+        if (queues.current.get(conversationId)?.controller === controller) {
+          queues.current.delete(conversationId);
+          if (!signal.aborted && !paused.current.has(conversationId)) void runConversationQueue(conversationId);
         }
       }
     },
@@ -1613,7 +1484,7 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
   useEffect(() => {
     for (const conversation of conversations) {
       if (
-        !activeConversationQueueIds.has(conversation.id) &&
+        !queues.current.has(conversation.id) && !paused.current.has(conversation.id) &&
         conversation.turns.some(
           (turn) =>
             !turn.resultsDeleted &&
@@ -1625,6 +1496,13 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
       }
     }
   }, [conversations, runConversationQueue]);
+
+  const reconnect = () => {
+    const ids = [...paused.current];
+    paused.current.clear();
+    setPausedCount(0);
+    for (const id of ids) void runConversationQueue(id);
+  };
 
   const handleSubmit = async () => {
     const prompt = imagePrompt.trim();
@@ -1657,12 +1535,13 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
     const draftTurn: ImageTurn = {
       id: turnId,
       prompt,
-      model: (selectedModel || "gpt-image-2") as ImageModel,
+      model: imageModel,
       mode: effectiveImageMode,
       referenceImages: effectiveImageMode === "edit" ? referenceImages : [],
       count: parsedCount,
       size: imageSize,
       resolution: canUseHighResolution || !isHighResolution(imageResolution) ? imageResolution : "",
+      quality: imageQuality,
       images: createLoadingImages(turnId, parsedCount),
       createdAt: now,
       status: "queued",
@@ -1728,6 +1607,14 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
           </Button>
           </div>
           <div className="pointer-events-auto ml-auto flex items-center gap-2">
+            {pausedCount > 0 && (
+              <Button variant="outline" className="h-9 gap-1.5 bg-card/95 px-2 text-xs" onClick={reconnect}
+                title={`${pausedCount} 个对话已暂停查询，重新连接以获取结果`}>
+                <RefreshCw className="size-3.5" />
+                <span className="hidden sm:inline">{pausedCount} 个对话暂停查询 ·</span>
+                重新连接
+              </Button>
+            )}
             <span className="hidden items-center gap-1.5 rounded-md border border-border bg-card/90 px-2 py-1 shadow-[0_4px_16px_-6px_rgba(15,23,42,0.18)] backdrop-blur sm:inline-flex">
               <span className="font-data text-[10px] font-semibold tracking-[0.16em] text-muted-foreground uppercase">额度</span>
               {availableQuota === "∞" ? (
@@ -1840,11 +1727,11 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
             <ImageComposer
               prompt={imagePrompt}
               imageCount={imageCount}
+              imageModel={imageModel}
+              imageModels={imageModels}
               imageSize={imageSize}
               imageResolution={imageResolution}
-              availableModels={availableModels}
-              selectedModel={selectedModel}
-              onModelChange={setSelectedModel}
+              imageQuality={imageQuality}
               canUseHighResolution={canUseHighResolution}
               availableQuota={availableQuota}
               activeTaskCount={activeTaskCount}
@@ -1868,8 +1755,10 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
               }}
               onPromptChange={setImagePrompt}
               onImageCountChange={(value) => setImageCount(value ? clampImageCount(value) : "")}
+              onImageModelChange={(model) => { if (isImageModel(model)) setImageModel(model); }}
               onImageSizeChange={setImageSize}
               onImageResolutionChange={setImageResolution}
+              onImageQualityChange={setImageQuality}
               onSubmit={handleSubmit}
               onPickReferenceImage={() => fileInputRef.current?.click()}
               onOpenPromptLibrary={() => setPromptLibraryOpen(true)}

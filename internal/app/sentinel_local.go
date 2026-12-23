@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -18,6 +19,7 @@ import (
 	"github.com/chromedp/cdproto/emulation"
 	"github.com/chromedp/cdproto/page"
 	"github.com/chromedp/chromedp"
+	"github.com/chromedp/chromedp/remote"
 )
 
 type sentinelIdentity struct {
@@ -47,8 +49,18 @@ type browserSentinelSolver struct {
 	pageContext context.Context
 	cancelPage  context.CancelFunc
 	cancelAlloc context.CancelFunc
+	profileDir  string
 	openedAt    time.Time
+	retired     bool // Guarded by mu; a waiter may outlive the cache entry.
+	// Protected by sentinelSolvers.Mutex, including callers waiting on mu.
+	users    int
+	lastUsed time.Time
 }
+
+const (
+	maxBrowserSolvers = 8
+	browserSolverIdle = 10 * time.Minute
+)
 
 var sentinelSolvers = struct {
 	sync.Mutex
@@ -56,15 +68,67 @@ var sentinelSolvers = struct {
 }{items: make(map[string]*browserSentinelSolver)}
 
 func sharedSentinelSolver(proxy, userAgent string) sentinelLocalSolver {
-	key := proxy + "\x00" + userAgent
+	// Clients can outlive an idle eviction. Resolve the live entry only when
+	// using it, so a stale client cannot reopen a browser outside the cache.
+	return &browserSentinelSolver{proxy: proxy, userAgent: userAgent}
+}
+
+func (s *browserSentinelSolver) acquire() (*browserSentinelSolver, error) {
+	key := s.proxy + "\x00" + s.userAgent
 	sentinelSolvers.Lock()
-	defer sentinelSolvers.Unlock()
-	if solver := sentinelSolvers.items[key]; solver != nil {
-		return solver
+	var evicted *browserSentinelSolver
+	solver := sentinelSolvers.items[key]
+	if solver == nil {
+		if len(sentinelSolvers.items) >= maxBrowserSolvers {
+			var oldest string
+			for k, candidate := range sentinelSolvers.items {
+				if candidate.users == 0 && (evicted == nil || candidate.lastUsed.Before(evicted.lastUsed)) {
+					oldest, evicted = k, candidate
+				}
+			}
+			if evicted == nil {
+				sentinelSolvers.Unlock()
+				return nil, errors.New("browser resource limit reached")
+			}
+			delete(sentinelSolvers.items, oldest)
+		}
+		solver = &browserSentinelSolver{proxy: s.proxy, userAgent: s.userAgent}
+		sentinelSolvers.items[key] = solver
 	}
-	solver := &browserSentinelSolver{proxy: proxy, userAgent: userAgent}
-	sentinelSolvers.items[key] = solver
-	return solver
+	solver.users++
+	sentinelSolvers.Unlock()
+	if evicted != nil {
+		evicted.close()
+	}
+	solver.mu.Lock()
+	if solver.retired {
+		solver.release()
+		return nil, errors.New("browser resource closed")
+	}
+	return solver, nil
+}
+
+func (s *browserSentinelSolver) release() {
+	s.mu.Unlock()
+	sentinelSolvers.Lock()
+	s.users--
+	s.lastUsed = time.Now()
+	sentinelSolvers.Unlock()
+}
+
+func pruneIdleBrowsers(now time.Time) {
+	var idle []*browserSentinelSolver
+	sentinelSolvers.Lock()
+	for key, solver := range sentinelSolvers.items {
+		if solver.users == 0 && now.Sub(solver.lastUsed) >= browserSolverIdle {
+			delete(sentinelSolvers.items, key)
+			idle = append(idle, solver)
+		}
+	}
+	sentinelSolvers.Unlock()
+	for _, solver := range idle {
+		solver.close()
+	}
 }
 
 func CloseSentinelSolvers() {
@@ -74,6 +138,7 @@ func CloseSentinelSolvers() {
 	sentinelSolvers.Unlock()
 	for _, solver := range items {
 		solver.mu.Lock()
+		solver.retired = true
 		solver.close()
 		solver.mu.Unlock()
 	}
@@ -86,9 +151,13 @@ func (s *browserSentinelSolver) close() {
 	if s.cancelAlloc != nil {
 		s.cancelAlloc()
 	}
+	if s.profileDir != "" {
+		_ = os.RemoveAll(s.profileDir)
+	}
 	s.pageContext = nil
 	s.cancelPage = nil
 	s.cancelAlloc = nil
+	s.profileDir = ""
 	s.openedAt = time.Time{}
 }
 
@@ -136,12 +205,24 @@ func (s *browserSentinelSolver) ensurePage(request context.Context) error {
 	if strings.Contains(s.proxy, "@") {
 		return errors.New("authenticated proxy is not supported by local Chrome; use an unauthenticated local proxy")
 	}
+	profileDir, err := os.MkdirTemp("", "nexora-chrome-")
+	if err != nil {
+		return fmt.Errorf("create Chrome profile: %w", err)
+	}
 	opts := append([]chromedp.ExecAllocatorOption{}, chromedp.DefaultExecAllocatorOptions[:]...)
 	opts = append(opts,
 		chromedp.ExecPath(chromePath),
-		chromedp.Flag("headless", "new"),
+		remote.WebSocket,
+		chromedp.Flag("headless", true),
+		chromedp.Flag("remote-debugging-port", "0"),
 		chromedp.Flag("enable-automation", false),
 		chromedp.Flag("disable-blink-features", "AutomationControlled"),
+		chromedp.Flag("disable-gpu", true),
+		chromedp.Flag("disable-software-rasterizer", true),
+		chromedp.Flag("disable-dev-shm-usage", true),
+		chromedp.Flag("no-first-run", true),
+		chromedp.Flag("no-default-browser-check", true),
+		chromedp.Flag("user-data-dir", filepath.Clean(profileDir)),
 		chromedp.WindowSize(1280, 800),
 	)
 	if s.proxy != "" {
@@ -152,7 +233,7 @@ func (s *browserSentinelSolver) ensurePage(request context.Context) error {
 	}
 	allocCtx, cancelAlloc := chromedp.NewExecAllocator(context.Background(), opts...)
 	pageCtx, cancelPage := chromedp.NewContext(allocCtx)
-	s.pageContext, s.cancelPage, s.cancelAlloc = pageCtx, cancelPage, cancelAlloc
+	s.pageContext, s.cancelPage, s.cancelAlloc, s.profileDir = pageCtx, cancelPage, cancelAlloc, profileDir
 	// The first Run owns the browser lifetime, so bound startup by canceling the
 	// page itself and stop that timer once Chrome has launched.
 	startupTimer := time.AfterFunc(60*time.Second, cancelPage)
@@ -162,7 +243,7 @@ func (s *browserSentinelSolver) ensurePage(request context.Context) error {
 	stopRequest()
 	if err != nil {
 		s.close()
-		return fmt.Errorf("start Chrome: %w", err)
+		return fmt.Errorf("start Chrome executable %q: %w (set CHATGPT2API_CHROME_BIN to a runnable Chromium binary or use the direct HTTP recovery path)", chromePath, err)
 	}
 	ctx, cancel := s.runContext(request, 60*time.Second)
 	defer cancel()
@@ -233,8 +314,11 @@ func (s *browserSentinelSolver) ensurePage(request context.Context) error {
 }
 
 func (s *browserSentinelSolver) Identity(ctx context.Context) (sentinelIdentity, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s, err := s.acquire()
+	if err != nil {
+		return sentinelIdentity{}, err
+	}
+	defer s.release()
 	if err := s.ensurePage(ctx); err != nil {
 		return sentinelIdentity{}, err
 	}
@@ -251,8 +335,11 @@ func (s *browserSentinelSolver) Identity(ctx context.Context) (sentinelIdentity,
 }
 
 func (s *browserSentinelSolver) Turnstile(ctx context.Context, requirements map[string]any, p, dx string) (string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s, err := s.acquire()
+	if err != nil {
+		return "", err
+	}
+	defer s.release()
 	if err := s.ensurePage(ctx); err != nil {
 		return "", err
 	}
@@ -279,6 +366,9 @@ func (s *browserSentinelSolver) Turnstile(ctx context.Context, requirements map[
 		} else {
 			last = invalidSentinelToken(token, p)
 		}
+		if !imageRetriesEnabled(ctx) {
+			return "", fmt.Errorf("SDK solve failed: %s", last)
+		}
 	}
 	if dx == "" {
 		return "", fmt.Errorf("SDK solve failed and no VM challenge was supplied: %s", last)
@@ -300,7 +390,7 @@ func (s *browserSentinelSolver) Turnstile(ctx context.Context, requirements map[
 		} else {
 			last = reason
 		}
-		if last != "solver returned a VM step count" {
+		if !imageRetriesEnabled(ctx) || last != "solver returned a VM step count" {
 			break
 		}
 	}

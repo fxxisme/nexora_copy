@@ -63,7 +63,11 @@ request.interceptors.response.use(
             }
         }
 
-        const payload = error.response?.data;
+        // The fetch adapter also returns a stream for a failed streaming request.
+        const data = error.response?.data;
+        const payload: ErrorPayload | undefined = typeof ReadableStream !== "undefined" && data instanceof ReadableStream
+            ? await new Response(data).json().catch(() => undefined)
+            : data;
         const message =
             errorMessageFromValue(payload?.detail) ||
             errorMessageFromValue(payload?.error) ||
@@ -79,6 +83,8 @@ type RequestOptions = {
     body?: unknown;
     headers?: Record<string, string>;
     redirectOnUnauthorized?: boolean;
+    signal?: AbortSignal;
+    timeout?: number;
 };
 
 export async function httpRequest<T>(path: string, options: RequestOptions = {}) {
@@ -89,6 +95,8 @@ export async function httpRequest<T>(path: string, options: RequestOptions = {})
         data: body,
         headers,
         redirectOnUnauthorized,
+        signal: options.signal,
+        timeout: options.timeout,
     };
     const response = await request.request<T>(config);
     return response.data;

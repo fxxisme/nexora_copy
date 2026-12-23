@@ -13,16 +13,21 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
-	_ "github.com/jackc/pgx/v5/stdlib"
 	_ "modernc.org/sqlite"
 )
 
 type Store struct {
-	dir     string
-	db      *sql.DB
-	backend string
-	dsn     string
+	imageQueue   imageFIFO
+	imageCursors sync.Map // imageCursorKey -> last leased upstream identity
+	imageMiss    imageMissCache
+	poolConfig   poolSettings
+	queryStats   queryMonitor
+	dir          string
+	db           *sql.DB
+	backend      string
+	dsn          string
 }
 
 func NewStore(dir string) *Store {
@@ -39,6 +44,16 @@ func OpenStore(dir string) (*Store, error) {
 		return nil, err
 	}
 	return openStore(dir, backend, databaseURL)
+}
+
+// OpenStoreURL initializes a specific migration target independently of the
+// running service's environment.
+func OpenStoreURL(dir, databaseURL string) (*Store, error) {
+	backend, dsn, err := resolveStoreConfig("", databaseURL)
+	if err != nil {
+		return nil, err
+	}
+	return openStore(dir, backend, dsn)
 }
 
 func resolveStoreConfig(configuredBackend, configuredURL string) (string, string, error) {
@@ -95,16 +110,10 @@ func openStore(dir, backend, databaseURL string) (*Store, error) {
 	var err error
 	connectDSN := s.dsn
 	if backend == "sqlite" {
-		connectDSN = (&url.URL{Scheme: "file", Path: s.dsn, RawQuery: "_txlock=immediate&_pragma=busy_timeout(5000)"}).String()
+		connectDSN = (&url.URL{Scheme: "file", Path: s.dsn, RawQuery: "_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"}).String()
 	}
-	s.db, err = sql.Open(driver, connectDSN)
-	if err != nil {
+	if err = s.openPool(driver, connectDSN); err != nil {
 		return nil, err
-	}
-	if backend == "sqlite" {
-		s.db.SetMaxOpenConns(1)
-	} else {
-		s.db.SetMaxOpenConns(10)
 	}
 	if err = s.db.Ping(); err == nil && backend == "sqlite" {
 		_, err = s.db.Exec("PRAGMA busy_timeout = 5000")
@@ -125,7 +134,25 @@ func openStore(dir, backend, databaseURL string) (*Store, error) {
 		err = s.migrateAccountRows()
 	}
 	if err == nil {
+		err = s.migrateStructuredAccounts()
+	}
+	if err == nil {
 		err = s.migrateLogColumns()
+	}
+	if err == nil {
+		err = s.mergeLegacyCallLogs()
+	}
+	if err == nil {
+		err = s.migrateImageTaskBase64()
+	}
+	if err == nil {
+		err = s.migrateImageTaskRows()
+	}
+	if err == nil {
+		err = s.migrateImageIndex()
+	}
+	if err == nil {
+		err = s.runMigrations()
 	}
 	if err != nil {
 		s.db.Close()
@@ -145,6 +172,8 @@ func (s *Store) bind(n int) string {
 
 func (s *Store) initSchema() error {
 	statements := []string{
+		`CREATE TABLE IF NOT EXISTS app_import_progress (id TEXT PRIMARY KEY,updated BIGINT NOT NULL,done BOOLEAN NOT NULL,payload TEXT NOT NULL)`,
+		`CREATE INDEX IF NOT EXISTS app_import_progress_expiry ON app_import_progress(done,updated)`,
 		"CREATE TABLE IF NOT EXISTS app_documents (name TEXT PRIMARY KEY, payload TEXT NOT NULL)",
 		"CREATE TABLE IF NOT EXISTS app_migrations (name TEXT PRIMARY KEY)",
 		"CREATE TABLE IF NOT EXISTS app_accounts (token_hash TEXT PRIMARY KEY, ordinal BIGINT NOT NULL, payload TEXT NOT NULL)",
@@ -175,7 +204,7 @@ func (s *Store) initSchema() error {
 	return nil
 }
 
-var legacyDocuments = []string{"accounts.json", "auth_keys.json", "gallery.json", "image_tasks.json", "image_owners.json", "image_prompts.json", "image_tags.json", "chat_conversations.json", "cpa_pools.json", "sub2api_servers.json", "register.json", "ddg_aliases.json", "outlook_token_used.json"}
+var legacyDocuments = []string{"accounts.json", "auth_keys.json", "gallery.json", "image_tasks.json", "image_tags.json", "chat_conversations.json", "cpa_pools.json", "sub2api_servers.json", "register.json", "ddg_aliases.json", "outlook_token_used.json"}
 
 func (s *Store) importLegacy() error {
 	tx, err := s.db.Begin()
@@ -353,14 +382,9 @@ func writeJSONFile(path string, value any) error {
 	b = append(b, '\n')
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, b, 0644); err != nil {
-		return os.WriteFile(path, b, 0644)
+		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		// 单文件挂载 (bind mount) 或跨设备时 rename 会报 EBUSY/EXDEV，回退为直接覆盖写入
-		_ = os.Remove(tmp)
-		return os.WriteFile(path, b, 0644)
-	}
-	return nil
+	return os.Rename(tmp, path)
 }
 
 func (s *Store) LoadAccounts() []Account {
@@ -371,23 +395,10 @@ func (s *Store) LoadAccounts() []Account {
 	}
 	out := make([]Account, 0, len(items))
 	for _, a := range items {
-		if a.AccessToken == "" {
+		if a.AccessToken == "" && !(a.Status == AccountBanned && validAccountEmail(ptrString(a.Email))) {
 			continue
 		}
-		a.IsSignupToken = isSignupAccessToken(a.AccessToken)
-		if a.Type == "" {
-			a.Type = "free"
-		}
-		if a.Status == "" {
-			a.Status = "正常"
-		}
-		if a.SourceType == "" {
-			a.SourceType = "web"
-		}
-		if a.InitialQuota < a.Quota {
-			a.InitialQuota = a.Quota
-		}
-		out = append(out, a)
+		out = append(out, normalizeStoredAccount(a))
 	}
 	return out
 }
@@ -413,7 +424,7 @@ func (s *Store) LoadAuthKeys() []UserKey {
 }
 
 func (s *Store) LoadAuthKeysWithError() ([]UserKey, error) {
-	items, err := loadAuthKeyRows(s)
+	items, err := readAuthKeyRows(s.db, "")
 	if err != nil {
 		return nil, err
 	}
@@ -428,56 +439,19 @@ func (s *Store) UpdateAuthKeys(fn func([]UserKey) []UserKey) error {
 	return replaceAuthKeyRows(s, func(items []UserKey) []UserKey { return fn(normalizeKeys(items)) })
 }
 
-func (s *Store) LoadGallery() []GalleryItem {
-	return loadDocument(s, "gallery.json", []GalleryItem{})
-}
-func (s *Store) SaveGallery(items []GalleryItem) error {
-	return s.SaveDocument("gallery.json", items)
-}
-func (s *Store) UpdateGallery(fn func([]GalleryItem) []GalleryItem) error {
-	return updateDocument(s, "gallery.json", []GalleryItem{}, fn)
-}
 func (s *Store) LoadTasks() []ImageTask {
-	return loadDocument(s, "image_tasks.json", []ImageTask{})
+	tasks, err := s.readImageTaskRows(s.db, "ORDER BY ordinal,owner_id,id")
+	if err != nil {
+		log.Printf("storage read image tasks: %v", err)
+		return []ImageTask{}
+	}
+	return tasks
 }
 func (s *Store) SaveTasks(items []ImageTask) error {
-	return s.SaveDocument("image_tasks.json", items)
+	return s.replaceImageTaskRows(func([]ImageTask) []ImageTask { return items })
 }
 func (s *Store) UpdateTasks(fn func([]ImageTask) []ImageTask) error {
-	return updateDocument(s, "image_tasks.json", []ImageTask{}, fn)
-}
-func (s *Store) LoadOwners() map[string]string {
-	return loadDocument(s, "image_owners.json", map[string]string{})
-}
-func (s *Store) SaveOwners(items map[string]string) error {
-	return s.SaveDocument("image_owners.json", items)
-}
-func (s *Store) UpdateOwners(fn func(map[string]string) map[string]string) error {
-	return updateDocument(s, "image_owners.json", map[string]string{}, fn)
-}
-func (s *Store) LoadPrompts() map[string]map[string]any {
-	return loadDocument(s, "image_prompts.json", map[string]map[string]any{})
-}
-func (s *Store) SavePrompts(items map[string]map[string]any) error {
-	return s.SaveDocument("image_prompts.json", items)
-}
-func (s *Store) UpdatePrompts(fn func(map[string]map[string]any) map[string]map[string]any) error {
-	return updateDocument(s, "image_prompts.json", map[string]map[string]any{}, fn)
-}
-func (s *Store) LoadImageMeta() map[string]ImageMeta {
-	return loadDocument(s, "image_metadata.json", map[string]ImageMeta{})
-}
-func (s *Store) SaveImageMeta(items map[string]ImageMeta) error {
-	return s.SaveDocument("image_metadata.json", items)
-}
-func (s *Store) UpdateImageMeta(fn func(map[string]ImageMeta) map[string]ImageMeta) error {
-	return updateDocument(s, "image_metadata.json", map[string]ImageMeta{}, fn)
-}
-func (s *Store) LoadTags() map[string][]string {
-	return loadDocument(s, "image_tags.json", map[string][]string{})
-}
-func (s *Store) SaveTags(items map[string][]string) error {
-	return s.SaveDocument("image_tags.json", items)
+	return s.replaceImageTaskRows(fn)
 }
 func (s *Store) LoadList(name string) []map[string]any {
 	return loadDocument(s, name, []map[string]any{})
@@ -504,4 +478,3 @@ func ensureNotDir(path string) error {
 }
 
 func hashKey(key string) string { h := sha256.Sum256([]byte(key)); return hex.EncodeToString(h[:]) }
-

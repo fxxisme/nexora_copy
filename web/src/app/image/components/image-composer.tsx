@@ -1,5 +1,5 @@
 "use client";
-import { ArrowUp, BookOpen, Check, ChevronDown, CornerDownRight, ImagePlus, Infinity as InfinityIcon, Sparkles, X } from "lucide-react";
+import { ArrowUp, BookOpen, Check, ChevronDown, CornerDownRight, ImagePlus, Infinity as InfinityIcon, X } from "lucide-react";
 import {
   useEffect,
   useLayoutEffect,
@@ -14,7 +14,6 @@ import {
 import { ImageLightbox } from "@/components/image-lightbox";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
-import type { AvailableImageModel } from "@/lib/api";
 
 const COUNT_OPTIONS = [1, 2, 3, 4, 5, 6, 7, 8];
 
@@ -35,6 +34,12 @@ const RESOLUTION_OPTIONS: ResolutionOption[] = [
   { value: "2k", label: "2K", desc: "约 2048px" },
   { value: "4k", label: "4K", desc: "尽量超清" },
 ];
+const QUALITY_OPTIONS = [
+  { value: "auto", label: "自动", desc: "由上游决定" },
+  { value: "low", label: "低", desc: "速度优先" },
+  { value: "medium", label: "中", desc: "速度与细节平衡" },
+  { value: "high", label: "高", desc: "细节优先" },
+] as const;
 
 const TEXTAREA_MIN_HEIGHT = 96;
 const TEXTAREA_MAX_HEIGHT = 360;
@@ -47,11 +52,11 @@ type ReplyTarget = {
 type ImageComposerProps = {
   prompt: string;
   imageCount: string;
+  imageModel: string;
+  imageModels: string[];
   imageSize: string;
   imageResolution: string;
-  availableModels?: AvailableImageModel[];
-  selectedModel?: string;
-  onModelChange?: (value: string) => void;
+  imageQuality: string;
   canUseHighResolution: boolean;
   availableQuota: string;
   activeTaskCount: number;
@@ -62,8 +67,10 @@ type ImageComposerProps = {
   onCancelReply?: () => void;
   onPromptChange: (value: string) => void;
   onImageCountChange: (value: string) => void;
+  onImageModelChange: (value: string) => void;
   onImageSizeChange: (value: string) => void;
   onImageResolutionChange: (value: string) => void;
+  onImageQualityChange: (value: string) => void;
   onSubmit: () => void | Promise<void>;
   onPickReferenceImage: () => void;
   onOpenPromptLibrary: () => void;
@@ -74,11 +81,11 @@ type ImageComposerProps = {
 export function ImageComposer({
   prompt,
   imageCount,
+  imageModel,
+  imageModels,
   imageSize,
   imageResolution,
-  availableModels,
-  selectedModel = "gpt-image-2",
-  onModelChange,
+  imageQuality,
   canUseHighResolution,
   availableQuota,
   activeTaskCount,
@@ -89,8 +96,10 @@ export function ImageComposer({
   onCancelReply,
   onPromptChange,
   onImageCountChange,
+  onImageModelChange,
   onImageSizeChange,
   onImageResolutionChange,
+  onImageQualityChange,
   onSubmit,
   onPickReferenceImage,
   onOpenPromptLibrary,
@@ -102,33 +111,27 @@ export function ImageComposer({
   const [isSizeMenuOpen, setIsSizeMenuOpen] = useState(false);
   const [sizeMenuPos, setSizeMenuPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
   const [isResolutionMenuOpen, setIsResolutionMenuOpen] = useState(false);
+  const [isQualityMenuOpen, setIsQualityMenuOpen] = useState(false);
+  const [qualityMenuPos, setQualityMenuPos] = useState({ top: 0, left: 0 });
   const [resolutionMenuPos, setResolutionMenuPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
   const [isCountMenuOpen, setIsCountMenuOpen] = useState(false);
   const [countMenuPos, setCountMenuPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
-  const [isModelMenuOpen, setIsModelMenuOpen] = useState(false);
-  const [modelMenuPos, setModelMenuPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
-  const modelMenuRef = useRef<HTMLDivElement>(null);
-  const modelMenuBtnRef = useRef<HTMLButtonElement>(null);
   const [isDraggingOver, setIsDraggingOver] = useState(false);
   const dragCounterRef = useRef(0);
   const sizeMenuRef = useRef<HTMLDivElement>(null);
   const sizeMenuBtnRef = useRef<HTMLButtonElement>(null);
   const resolutionMenuRef = useRef<HTMLDivElement>(null);
   const resolutionMenuBtnRef = useRef<HTMLButtonElement>(null);
+  const qualityMenuBtnRef = useRef<HTMLButtonElement>(null);
   const countMenuRef = useRef<HTMLDivElement>(null);
   const countMenuBtnRef = useRef<HTMLButtonElement>(null);
   const lightboxImages = useMemo(
     () => referenceImages.map((image, index) => ({ id: `${image.name}-${index}`, src: image.dataUrl })),
     [referenceImages],
   );
-  const currentModel = availableModels?.find((m) => m.id === selectedModel) ?? {
-    id: selectedModel,
-    name: selectedModel,
-    desc: "",
-    sourceType: "",
-  };
-    const selectedSize = SIZE_OPTIONS.find((option) => option.value === imageSize) ?? SIZE_OPTIONS[0];
+  const selectedSize = SIZE_OPTIONS.find((option) => option.value === imageSize) ?? SIZE_OPTIONS[0];
   const selectedResolution = RESOLUTION_OPTIONS.find((option) => option.value === imageResolution) ?? RESOLUTION_OPTIONS[0];
+  const selectedQuality = QUALITY_OPTIONS.find((option) => option.value === imageQuality) ?? QUALITY_OPTIONS[0];
   const parsedCount = Math.max(1, Math.min(8, Number(imageCount) || 1));
   const isResolutionDisabled = (value: string) => !canUseHighResolution && (value === "2k" || value === "4k");
 
@@ -189,21 +192,6 @@ export function ImageComposer({
       window.removeEventListener("mousedown", handlePointerDown);
     };
   }, [isCountMenuOpen]);
-
-  useEffect(() => {
-    if (!isModelMenuOpen) {
-      return;
-    }
-    const handlePointerDown = (event: MouseEvent) => {
-      if (!modelMenuRef.current?.contains(event.target as Node)) {
-        setIsModelMenuOpen(false);
-      }
-    };
-    window.addEventListener("mousedown", handlePointerDown);
-    return () => {
-      window.removeEventListener("mousedown", handlePointerDown);
-    };
-  }, [isModelMenuOpen]);
 
   const handleTextareaPaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
     const imageFiles = Array.from(event.clipboardData.files).filter((file) => file.type.startsWith("image/"));
@@ -409,6 +397,15 @@ export function ImageComposer({
             <div className="rounded-b-[24px] border-t border-stone-100 bg-white px-3 pb-3 pt-2 sm:border-t-0 sm:px-6 sm:pb-5 sm:pt-3" onClick={(event) => event.stopPropagation()}>
               <div className="flex items-end justify-between gap-2 sm:gap-3">
                 <div className="hide-scrollbar flex min-w-0 flex-1 flex-nowrap items-center gap-1.5 overflow-x-auto pb-0.5 sm:flex-wrap sm:gap-3 sm:overflow-visible sm:pb-0">
+                  <select
+                    aria-label="图片模型"
+                    title="图片模型"
+                    value={imageModel}
+                    onChange={(event) => onImageModelChange(event.target.value)}
+                    className="h-9 max-w-[180px] shrink-0 cursor-pointer rounded-full border-0 bg-stone-100 px-3 text-[12px] font-medium text-stone-700 outline-none sm:h-10 sm:text-[13px]"
+                  >
+                    {imageModels.map((model) => <option key={model} value={model}>{model}</option>)}
+                  </select>
                   <button
                     type="button"
                     className="inline-flex h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-full bg-stone-100 px-3 text-[12px] font-medium text-stone-700 transition hover:bg-stone-200 sm:h-10 sm:gap-2 sm:px-4 sm:text-[13px]"
@@ -436,103 +433,41 @@ export function ImageComposer({
                   </span>
                   <div className="relative shrink-0">
                     <button
-                      ref={modelMenuBtnRef}
+                      ref={qualityMenuBtnRef}
                       type="button"
                       className={cn(
                         "inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-full px-3 text-[12px] font-medium transition sm:h-10 sm:gap-2 sm:px-4 sm:text-[13px]",
-                        isModelMenuOpen
-                          ? "bg-stone-900 text-white"
-                          : "bg-stone-100 text-stone-700 hover:bg-stone-200",
+                        isQualityMenuOpen ? "bg-stone-900 text-white" : "bg-stone-100 text-stone-700 hover:bg-stone-200",
                       )}
                       onClick={() => {
-                        if (!isModelMenuOpen && modelMenuBtnRef.current) {
-                          const rect = modelMenuBtnRef.current.getBoundingClientRect();
-                          const menuWidth = Math.min(260, window.innerWidth - 32);
-                          setModelMenuPos({
-                            top: rect.top - 8,
-                            left: Math.max(16, Math.min(rect.left, window.innerWidth - menuWidth - 16)),
-                          });
+                        if (!isQualityMenuOpen && qualityMenuBtnRef.current) {
+                          const rect = qualityMenuBtnRef.current.getBoundingClientRect();
+                          setQualityMenuPos({ top: rect.top - 8, left: Math.max(16, Math.min(rect.left, window.innerWidth - 236)) });
                         }
-                        setIsModelMenuOpen((open) => !open);
+                        setIsQualityMenuOpen((open) => !open);
                       }}
                     >
-                      <Sparkles className="size-3.5 opacity-60 sm:size-4" />
-                      <span className={cn("hidden sm:inline", isModelMenuOpen ? "text-white/70" : "text-stone-500")}>模型</span>
-                      <span className="max-w-[100px] truncate sm:max-w-[130px] font-medium">{currentModel.name || currentModel.id}</span>
-                      <ChevronDown
-                        className={cn(
-                          "size-3.5 shrink-0 opacity-60 transition",
-                          isModelMenuOpen && "rotate-180",
-                        )}
-                      />
+                      <span className={cn("hidden sm:inline", isQualityMenuOpen ? "text-white/70" : "text-stone-500")}>质量</span>
+                      <span className="font-data tabular-nums">{selectedQuality.label}</span>
+                      <ChevronDown className={cn("size-3.5 shrink-0 opacity-60 transition", isQualityMenuOpen && "rotate-180")} />
                     </button>
-                    {isModelMenuOpen ? (
-                      <div
-                        ref={modelMenuRef}
-                        className="fixed z-[80] max-h-[55dvh] overflow-y-auto rounded-2xl border border-border/80 bg-popover text-popover-foreground p-1.5 shadow-[0_2px_4px_rgba(15,23,42,0.04),0_24px_48px_-16px_rgba(15,23,42,0.18)]"
-                        style={{
-                          top: modelMenuPos.top,
-                          left: modelMenuPos.left,
-                          transform: "translateY(-100%)",
-                          width: "min(260px, calc(100vw - 2rem))",
-                        }}
-                      >
-                        <div className="mb-1 px-2 pt-1 text-[11px] font-medium text-stone-400">选择生图模型</div>
-                        {(availableModels && availableModels.length > 0 ? availableModels : [
-                          { id: "gpt-image-2", name: "GPT Image 2", desc: "标准高质量生图模型", sourceType: "web" },
-                          { id: "gpt-image-2.5", name: "GPT Image 2.5", desc: "2.5 代绘图模型", sourceType: "web" },
-                          { id: "gpt-image-2.5-flare", name: "GPT Image 2.5 Flare", desc: "2.5 细节构图增强版", sourceType: "web" },
-                          { id: "gpt-image-2.5-sunburst", name: "GPT Image 2.5 Sunburst", desc: "2.5 色彩光影增强版", sourceType: "web" },
-                          { id: "gpt-image-2.6", name: "GPT Image 2.6", desc: "最新 2.6 代绘图模型", sourceType: "web" },
-                          { id: "gpt-image-2.6-flare", name: "GPT Image 2.6 Flare", desc: "2.6 细节构图增强版", sourceType: "web" },
-                          { id: "gpt-image-2.6-sunburst", name: "GPT Image 2.6 Sunburst", desc: "2.6 色彩光影增强版", sourceType: "web" },
-                        ]).map((option) => {
-                          const active = option.id === selectedModel;
+                    {isQualityMenuOpen ? (
+                      <div className="fixed z-[80] w-[220px] -translate-y-full rounded-2xl border border-stone-200/70 bg-white p-1.5 shadow-[0_2px_4px_rgba(15,23,42,0.04),0_24px_48px_-16px_rgba(15,23,42,0.18)]" style={{ top: qualityMenuPos.top, left: qualityMenuPos.left }}>
+                        <div className="mb-1 px-2 pt-1 text-[11px] font-medium text-stone-400">图片质量</div>
+                        {QUALITY_OPTIONS.map((option) => {
+                          const active = option.value === imageQuality;
                           return (
-                            <button
-                              key={option.id}
-                              type="button"
-                              className={cn(
-                                "flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition",
-                                active ? "bg-stone-900 text-white" : "text-foreground hover:bg-secondary",
-                              )}
-                              onClick={() => {
-                                onModelChange?.(option.id);
-                                setIsModelMenuOpen(false);
-                              }}
-                            >
-                              <div className="flex min-w-0 flex-1 flex-col">
-                                <div className="flex items-center gap-1.5">
-                                  <span className="text-[13px] font-medium">{option.name}</span>
-                                  {option.sourceType ? (
-                                    <span
-                                      className={cn(
-                                        "rounded px-1 py-0.5 text-[9px] uppercase font-mono tracking-tight",
-                                        active ? "bg-white/20 text-white" : "bg-stone-100 text-stone-500",
-                                      )}
-                                    >
-                                      {option.sourceType}
-                                    </span>
-                                  ) : null}
-                                </div>
-                                {option.desc ? (
-                                  <span
-                                    className={cn(
-                                      "truncate text-[11px] mt-0.5",
-                                      active ? "text-white/70" : "text-stone-400",
-                                    )}
-                                  >
-                                    {option.desc}
-                                  </span>
-                                ) : null}
-                              </div>
-                              {active ? <Check className="size-3.5 shrink-0 ml-1.5" /> : null}
+                            <button key={option.value} type="button" className={cn("flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left transition", active ? "bg-stone-900 text-white" : "text-stone-700 hover:bg-stone-100")} onClick={() => { onImageQualityChange(option.value); setIsQualityMenuOpen(false); }}>
+                              <span className={cn("flex h-8 w-10 shrink-0 items-center justify-center rounded-md text-[12px] font-semibold", active ? "bg-white/10 text-white" : "bg-stone-100 text-stone-700")}>{option.label}</span>
+                              <span className="flex min-w-0 flex-1 flex-col"><span className="text-[13px] font-semibold">{option.label}</span><span className={cn("truncate text-[11px]", active ? "text-white/70" : "text-stone-400")}>{option.desc}</span></span>
+                              {active ? <Check className="size-3.5 shrink-0" /> : null}
                             </button>
                           );
                         })}
                       </div>
                     ) : null}
                   </div>
+
                   <div className="relative shrink-0">
                     <button
                       ref={countMenuBtnRef}
@@ -567,7 +502,7 @@ export function ImageComposer({
                     {isCountMenuOpen ? (
                       <div
                         ref={countMenuRef}
-                        className="fixed z-[80] rounded-2xl border border-border/80 bg-popover text-popover-foreground p-2 shadow-[0_2px_4px_rgba(15,23,42,0.04),0_24px_48px_-16px_rgba(15,23,42,0.18)]"
+                        className="fixed z-[80] rounded-2xl border border-stone-200/70 bg-white p-2 shadow-[0_2px_4px_rgba(15,23,42,0.04),0_24px_48px_-16px_rgba(15,23,42,0.18)]"
                         style={{
                           top: countMenuPos.top,
                           left: countMenuPos.left,
@@ -586,8 +521,8 @@ export function ImageComposer({
                                 className={cn(
                                   "flex h-9 cursor-pointer items-center justify-center rounded-lg font-data text-[13px] tabular-nums transition",
                                   active
-                                    ? "bg-primary font-semibold text-primary-foreground"
-                                    : "bg-secondary text-secondary-foreground hover:bg-secondary/80",
+                                    ? "bg-stone-900 font-semibold text-white"
+                                    : "bg-stone-50 text-stone-700 hover:bg-stone-100",
                                 )}
                                 onClick={() => {
                                   onImageCountChange(String(value));
@@ -649,7 +584,7 @@ export function ImageComposer({
                     {isSizeMenuOpen ? (
                       <div
                         ref={sizeMenuRef}
-                        className="fixed z-[80] max-h-[55dvh] overflow-y-auto rounded-2xl border border-border/80 bg-popover text-popover-foreground p-1.5 shadow-[0_2px_4px_rgba(15,23,42,0.04),0_24px_48px_-16px_rgba(15,23,42,0.18)]"
+                        className="fixed z-[80] max-h-[55dvh] overflow-y-auto rounded-2xl border border-stone-200/70 bg-white p-1.5 shadow-[0_2px_4px_rgba(15,23,42,0.04),0_24px_48px_-16px_rgba(15,23,42,0.18)]"
                         style={{
                           top: sizeMenuPos.top,
                           left: sizeMenuPos.left,
@@ -666,7 +601,7 @@ export function ImageComposer({
                               type="button"
                               className={cn(
                                 "flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2 py-1.5 text-left transition",
-                                active ? "bg-stone-900 text-white" : "text-foreground hover:bg-secondary",
+                                active ? "bg-stone-900 text-white" : "text-stone-700 hover:bg-stone-100",
                               )}
                               onClick={() => {
                                 onImageSizeChange(option.value);
@@ -752,7 +687,7 @@ export function ImageComposer({
                     {isResolutionMenuOpen ? (
                       <div
                         ref={resolutionMenuRef}
-                        className="fixed z-[80] max-h-[55dvh] overflow-y-auto rounded-2xl border border-border/80 bg-popover text-popover-foreground p-1.5 shadow-[0_2px_4px_rgba(15,23,42,0.04),0_24px_48px_-16px_rgba(15,23,42,0.18)]"
+                        className="fixed z-[80] max-h-[55dvh] overflow-y-auto rounded-2xl border border-stone-200/70 bg-white p-1.5 shadow-[0_2px_4px_rgba(15,23,42,0.04),0_24px_48px_-16px_rgba(15,23,42,0.18)]"
                         style={{
                           top: resolutionMenuPos.top,
                           left: resolutionMenuPos.left,

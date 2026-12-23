@@ -29,21 +29,21 @@ func TestAutoConversationModelNotFound(t *testing.T) {
 
 func TestAutoConversation404QuarantinesAccount(t *testing.T) {
 	store := NewStore(t.TempDir())
-	if err := store.SaveAccounts([]Account{{AccessToken: "bad", Status: "正常", Quota: 5}, {AccessToken: "good", Status: "正常", Quota: 5}}); err != nil {
+	if err := store.SaveAccounts([]Account{{AccessToken: "bad", Status: "active", Quota: 5}, {AccessToken: "good", Status: "active", Quota: 5}}); err != nil {
 		t.Fatal(err)
 	}
 	s := &Server{store: store, cfg: Config{AutoRemoveInvalidAccounts: true}}
 	err := errors.New(`POST /backend-api/conversation failed: status=404 body={"detail":"Model not found"}`)
-	s.markAccountFailure("bad", err, false, "auto")
+	s.markAccountFailureFor(s.store.LoadAccounts()[0], err, false, "auto")
 	accounts := store.LoadAccounts()
-	if len(accounts) != 2 || accounts[0].Status != "异常" || accounts[0].Quota != 5 || accounts[0].Fail != 1 {
+	if len(accounts) != 2 || accounts[0].Status != "abnormal" || accounts[0].Quota != 5 || accounts[0].Fail != 1 {
 		t.Fatalf("unexpected account state after auto 404: %+v", accounts)
 	}
 	if token, err := newAccountPool(&s.cfg).pickTextToken(accounts, ""); err != nil || token != "good" {
 		t.Fatalf("text pool selected %q after auto 404: %v", token, err)
 	}
-	mergeRefreshedAccount(&accounts[0], Account{Status: "正常", Type: "free", Quota: 5})
-	if accounts[0].Status != "异常" {
+	mergeRefreshedAccount(&accounts[0], Account{Status: "active", Type: "free", Quota: 5})
+	if accounts[0].Status != "abnormal" {
 		t.Fatal("metadata refresh revived an account with a confirmed conversation failure")
 	}
 }
@@ -54,7 +54,7 @@ func TestTextPoolPrefersLoginTokenWithoutDroppingSignupFallback(t *testing.T) {
 	if !isSignupAccessToken(signup) || isSignupAccessToken(login) || isSignupAccessToken("invalid") {
 		t.Fatal("signup claim detection failed")
 	}
-	accounts := []Account{{AccessToken: signup, Type: "free", Status: "正常"}, {AccessToken: login, Type: "free", Status: "正常"}}
+	accounts := []Account{{AccessToken: signup, Type: "free", Status: "active"}, {AccessToken: login, Type: "free", Status: "active"}}
 	pool := newAccountPool(&Config{})
 	if token, err := pool.pickTextToken(accounts, "free"); err != nil || token != login {
 		t.Fatalf("expected login token first, got %q: %v", token, err)
@@ -67,15 +67,22 @@ func TestTextPoolPrefersLoginTokenWithoutDroppingSignupFallback(t *testing.T) {
 func TestImagePoolPrefersLoginTokenWithoutDroppingSignupFallback(t *testing.T) {
 	signup := "e30." + base64.RawURLEncoding.EncodeToString([]byte(`{"https://api.openai.com/auth":{"is_signup":true}}`)) + ".sig"
 	login := "e30." + base64.RawURLEncoding.EncodeToString([]byte(`{"https://api.openai.com/auth":{}}`)) + ".sig"
-	accounts := []Account{{AccessToken: signup, Type: "free", Status: "正常", Quota: 5}, {AccessToken: login, Type: "free", Status: "正常", Quota: 5}}
-	pool := newAccountPool(&Config{})
-	if token, err := pool.pickToken(accounts, false); err != nil || token != login {
-		t.Fatalf("expected login token first, got %q: %v", token, err)
+	accounts := []Account{{AccessToken: signup, Type: "free", Status: "active", Quota: 5}, {AccessToken: login, Type: "free", Status: "active", Quota: 5}}
+	store := NewStore(t.TempDir())
+	defer store.Close()
+	if err := store.SaveAccounts(accounts); err != nil {
+		t.Fatal(err)
 	}
-	pool.releaseToken(login)
-	if token, err := pool.pickTokenExcluding(accounts, false, "", map[string]bool{login: true}); err != nil || token != signup {
-		t.Fatalf("expected signup token as fallback, got %q: %v", token, err)
+	a, err := store.acquireImageAccount(context.Background(), false, "", nil, 1, time.Minute)
+	if err != nil || a.AccessToken != login {
+		t.Fatalf("expected login first: %v", err)
 	}
+	store.releaseImageAccount(a)
+	a, err = store.acquireImageAccount(context.Background(), false, "", map[string]bool{accountImageKey(a): true}, 1, time.Minute)
+	if err != nil || a.AccessToken != signup {
+		t.Fatalf("expected signup fallback: %v", err)
+	}
+	store.releaseImageAccount(a)
 }
 
 func TestLiveAutoConversationPrefersLoginToken(t *testing.T) {

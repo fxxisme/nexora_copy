@@ -5,7 +5,6 @@ import {
   ChevronDown,
   FileArchive,
   FileText,
-  KeyRound,
   ListChecks,
   type LucideIcon,
 } from "lucide-react";
@@ -104,10 +103,10 @@ const docs: ApiDoc[] = [
     icon: FileArchive,
     input: [
       ["prompt", "string", "图片生成提示词。"],
-      ["model", "string", "可选，默认 gpt-image-2。"],
+      ["model", "string", "可选，默认 gpt-image-2，支持 gpt-image-2.6-sunburst / gpt-image-2.6-flare。"],
       ["n", "number", "可选，生成数量，当前限制 1-4。"],
       ["size", "string", "可选，支持 1024x1024、9:16、16:9 等。"],
-      ["resolution", "string", "可选，1k / 2k / 4k；2k/4k 走 Codex 图像链路。"],
+      ["resolution", "string", "可选，1k / 2k / 4k；gpt-image-2 的 2k/4k 走 Codex；指定 Web 版本模型时作为尺寸提示，实际尺寸由上游决定。"],
       ["response_format", "string", "可选，url 或 b64_json，默认 b64_json。"],
       ["stream", "boolean", "可选，是否流式返回。"],
     ],
@@ -129,6 +128,8 @@ const docs: ApiDoc[] = [
     icon: FileArchive,
     input: [
       ["image / images / image_url", "file | JSON", "参考图；支持 multipart 文件，也支持 JSON 中的 base64、data URL 或公网图片链接，最多 16 张。"],
+      ["markup", "PNG file | JSON", "可选；与首张参考图同尺寸的透明 PNG。JSON 支持 image_url、data URL 或 base64，不支持 file_id。Web 号池会将标注叠加到首张参考图供模型参考；不等同于上游原生 markup。不能与 mask 同时提交。"],
+      ["mask", "file | JSON", "当前 Web 号池不支持；提交时返回错误。"],
       ["prompt", "string", "编辑提示词。"],
       ["model", "string", "可选，默认 gpt-image-2。"],
       ["n", "number", "可选，生成数量，当前限制 1-4。"],
@@ -140,12 +141,15 @@ const docs: ApiDoc[] = [
       ["data", "array", "编辑后的图片结果列表。"],
       ["data[].b64_json", "string", "base64 图片内容。"],
       ["data[].url", "string", "本地图片访问 URL。"],
+      ["error.message", "string", "下载失败时固定返回「参考图下载失败」（HTTP 400），不扣额度。可用 X-Request-Id 在调用日志中查看具体原因。"],
+      ["error.code", "string", "下载失败为 image_url_fetch_failed，链接校验失败为 invalid_image_url，其他输入解析错误为 invalid_image_input。"],
     ],
     example: (baseUrl, _serviceBaseUrl, key) => `curl ${baseUrl}/images/edits \\
   -H "Authorization: Bearer ${key}" \\
   -F "model=gpt-image-2" \\
   -F "prompt=改成赛博朋克夜景" \\
   -F "image=@./input.png" \\
+  -F "markup=@./markup.png" \\
   -F "response_format=url"`,
   },
   {
@@ -223,11 +227,9 @@ const usableModels = [
   "gpt-image-2.5",
   "gpt-image-2.5-flare",
   "gpt-image-2.5-sunburst",
-  "gpt-image-2.6",
-  "gpt-image-2.6-flare",
   "gpt-image-2.6-sunburst",
+  "gpt-image-2.6-flare",
   "codex-gpt-image-2",
-  "codex-gpt-image-2.6",
   "auto",
   "gpt-5-3",
   "gpt-5-3-mini",
@@ -278,17 +280,7 @@ export function ApiDocsSection() {
   }, []);
 
   return (
-    <div className="space-y-5 rounded-2xl border border-stone-200 bg-white p-6 shadow-sm">
-      <div>
-        <div className="flex items-center gap-2 text-base font-semibold text-stone-900">
-          <KeyRound className="size-5 text-stone-500" />
-          接口接入说明
-        </div>
-        <p className="mt-1 text-xs leading-6 text-stone-500">
-          第三方应用按 OpenAI 兼容接口接入；图片任务接口也使用同一套鉴权方式。
-        </p>
-      </div>
-
+    <div className="space-y-5">
       <div className="grid gap-3 md:grid-cols-2">
         <div className="space-y-1 rounded-xl border border-stone-200 bg-white px-3 py-2">
           <div className="text-xs text-stone-500">服务地址</div>
@@ -317,6 +309,15 @@ export function ApiDocsSection() {
             </span>
           ))}
         </div>
+      </div>
+
+      <div className="space-y-1 text-xs leading-5 text-stone-600">
+        <h3 className="font-medium text-stone-900">/v1 错误响应</h3>
+        <p>
+          请求失败时，<code>message</code> 与 <code>error.message</code> 内容一致，可直接展示。
+          请根据 HTTP 状态和 <code>error.code</code> 判断错误，使用响应头 <code>X-Request-Id</code> 排查问题。
+          流式请求开始后，请读取错误事件。
+        </p>
       </div>
 
       <div className="space-y-3">

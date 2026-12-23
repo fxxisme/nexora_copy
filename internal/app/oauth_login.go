@@ -444,7 +444,19 @@ func (s *Server) handleOAuthLoginFinish(w stdhttp.ResponseWriter, r *stdhttp.Req
 		return
 	}
 
-	refreshed, errs := s.refreshAccountInfos(r.Context(), []string{tokens.AccessToken})
+	refreshed := 0
+	var errs []accountRefreshFailure
+	for _, imported := range s.store.LoadAccounts() {
+		if imported.AccessToken != tokens.AccessToken {
+			continue
+		}
+		if err := s.refreshAccountInfo(r.Context(), imported); err != nil {
+			errs = append(errs, accountRefreshFailure{Account: "OAuth 账号", Error: redactAccountManagementError(err, imported, s.cfg.Proxy)})
+		} else {
+			refreshed = 1
+		}
+		break
+	}
 	accounts := s.store.LoadAccounts()
 	if s.logSvc != nil {
 		s.logSvc.add("account", "OAuth 导入账号", map[string]any{

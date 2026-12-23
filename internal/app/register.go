@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -25,9 +26,13 @@ type RegisterStats struct {
 	JobID            string  `json:"job_id,omitempty"`
 	JobKind          string  `json:"job_kind,omitempty"`
 	Success          int     `json:"success"`
+	Partial          int     `json:"partial"`
+	RepairTotal      int     `json:"repair_total,omitempty"`
 	Fail             int     `json:"fail"`
 	Done             int     `json:"done"`
 	Running          int     `json:"running"`
+	Queued           int     `json:"queued"`
+	PendingRepair    int     `json:"pending_repair_count"`
 	Threads          int     `json:"threads"`
 	ElapsedSeconds   float64 `json:"elapsed_seconds,omitempty"`
 	AvgSeconds       float64 `json:"avg_seconds,omitempty"`
@@ -45,21 +50,41 @@ type RegisterStats struct {
 }
 
 type RegisterConfig struct {
-	Enabled          bool               `json:"enabled"`
-	Mail             RegisterMailConfig `json:"mail"`
-	Proxy            string             `json:"proxy"`
-	Total            int                `json:"total"`
-	Threads          int                `json:"threads"`
-	Mode             string             `json:"mode"`
-	TargetQuota      int                `json:"target_quota"`
-	TargetAvailable  int                `json:"target_available"`
-	CheckInterval    int                `json:"check_interval"`
-	FixedPassword    string             `json:"fixed_password"`
-	ProfileName      string             `json:"profile_name,omitempty"`
-	ProfileBirthdate string             `json:"profile_birthdate,omitempty"`
-	Stats            RegisterStats      `json:"stats"`
-	Logs             []registerLogItem  `json:"logs,omitempty"`
-	Failures         []registerFailure  `json:"failures,omitempty"`
+	Enabled          bool                      `json:"enabled"`
+	Mail             RegisterMailConfig        `json:"mail"`
+	Proxy            string                    `json:"proxy"`
+	ProxyAPI         RegisterProxyAPIConfig    `json:"proxy_api"`
+	Total            int                       `json:"total"`
+	Threads          int                       `json:"threads"`
+	Mode             string                    `json:"mode"`
+	TargetQuota      int                       `json:"target_quota"`
+	TargetAvailable  int                       `json:"target_available"`
+	CheckInterval    int                       `json:"check_interval"`
+	FixedPassword    string                    `json:"fixed_password"`
+	ProfileName      string                    `json:"profile_name,omitempty"`
+	ProfileBirthdate string                    `json:"profile_birthdate,omitempty"`
+	Stats            RegisterStats             `json:"stats"`
+	Logs             []registerLogItem         `json:"logs,omitempty"`
+	Failures         []registerFailure         `json:"failures,omitempty"`
+	PendingPasswords []registerPendingPassword `json:"pending_passwords,omitempty"`
+	RecoveryEmails   []registerRecoveryEmail   `json:"recovery_emails,omitempty"`
+}
+
+type registerRecoveryEmail struct {
+	Email     string `json:"email"`
+	Step      string `json:"step"`
+	UpdatedAt string `json:"updated_at"`
+}
+
+type registerPendingPassword struct {
+	Email          string           `json:"email"`
+	Password       string           `json:"password"`
+	PasswordStatus string           `json:"password_status,omitempty"`
+	MFASecret      string           `json:"mfa_secret,omitempty"`
+	MFAStatus      string           `json:"mfa_status,omitempty"`
+	State          string           `json:"state"`
+	UpdatedAt      string           `json:"updated_at"`
+	Mailbox        *registerMailbox `json:"mailbox,omitempty"`
 }
 
 type registerLogItem struct {
@@ -76,17 +101,27 @@ type registerFailure struct {
 }
 
 type registerService struct {
-	mu                sync.RWMutex
-	path              string
-	store             *Store
-	initErr           error
-	cfg               RegisterConfig
-	logs              []registerLogItem
-	providerIndex     int
-	server            *Server
-	cancel            context.CancelFunc
-	runFunc           func(context.Context)
-	passwordStepProbe func(context.Context, RegisterConfig) error
+	mu                          sync.RWMutex
+	outlookPoolMu               sync.Mutex
+	path                        string
+	store                       *Store
+	initErr                     error
+	cfg                         RegisterConfig
+	logs                        []registerLogItem
+	providerIndex               int
+	server                      *Server
+	cancel                      context.CancelFunc
+	runFunc                     func(context.Context)
+	passwordStepProbe           func(context.Context, RegisterConfig) error
+	registerTaskRunner          func(context.Context, RegisterConfig, int) (bool, error)
+	mfaSessionFactory           func(string) (*registerSession, error)
+	recoverySessionFactory      func(string) (*registerSession, error)
+	passwordBrowserFactory      func(context.Context, *registerSession, Account, bool, func(context.Context, time.Time) (string, error)) (map[string]any, error)
+	signupBrowserFactory        func(context.Context, *registerSession, string, string, registerProfileConfig, func(context.Context, time.Time) (string, error)) (map[string]any, error)
+	passwordResetBrowserFactory func(context.Context, registerProvider, *registerMailbox, string, string) (map[string]any, error)
+	activeRegistrations         map[string]struct{}
+	proxyLeases                 *registerProxyLeasePool
+	proxyExitProbe              func(context.Context, string) (string, error)
 }
 
 func defaultRegisterConfig() RegisterConfig {
@@ -100,6 +135,7 @@ func defaultRegisterConfig() RegisterConfig {
 			Providers:           []map[string]any{},
 		},
 		Proxy:           "",
+		ProxyAPI:        RegisterProxyAPIConfig{Mode: "api", Protocol: "http"},
 		Total:           10,
 		Threads:         3,
 		Mode:            "total",
@@ -126,6 +162,7 @@ func normalizeRegisterConfig(raw RegisterConfig) RegisterConfig {
 func normalizeRegisterConfigWithOptions(raw RegisterConfig, hasAPIUseRegisterProxy bool) RegisterConfig {
 	cfg := defaultRegisterConfig()
 	cfg.Enabled = raw.Enabled
+	cfg.ProxyAPI = normalizeRegisterProxyAPI(raw.ProxyAPI)
 	if raw.Proxy != "" {
 		cfg.Proxy = strings.TrimSpace(raw.Proxy)
 	}
@@ -167,6 +204,8 @@ func normalizeRegisterConfigWithOptions(raw RegisterConfig, hasAPIUseRegisterPro
 	}
 	cfg.Stats = raw.Stats
 	cfg.Failures = raw.Failures
+	cfg.PendingPasswords = raw.PendingPasswords
+	cfg.RecoveryEmails = raw.RecoveryEmails
 	cfg.Stats.Threads = cfg.Threads
 	if cfg.Stats.Threads <= 0 {
 		cfg.Stats.Threads = cfg.Threads
@@ -213,6 +252,13 @@ func (s *registerService) load() error {
 			}
 		}
 		s.cfg = normalizeRegisterConfigWithOptions(cfg, registerJSONHasNestedKey(raw, "mail", "api_use_register_proxy"))
+		// Runtime counters are not durable. A process restart cannot have
+		// workers from the previous process still running, so discard a stale
+		// running count when the persisted job is stopped. Keep the completed
+		// counters and pending/recovery records for the next repair run.
+		if !s.cfg.Enabled {
+			s.cfg.Stats.Running = 0
+		}
 		return nil
 	}
 	if err := ensureNotDir(s.path); err != nil {
@@ -225,6 +271,9 @@ func (s *registerService) load() error {
 		_ = json.Unmarshal(b, &raw)
 	}
 	s.cfg = normalizeRegisterConfigWithOptions(raw, hasAPIUseRegisterProxy)
+	if !s.cfg.Enabled {
+		s.cfg.Stats.Running = 0
+	}
 	return nil
 }
 
@@ -239,6 +288,8 @@ func (s *registerService) saveLocked() error {
 
 func (s *registerService) snapshotLocked() RegisterConfig {
 	cfg := s.cfg
+	cfg.PendingPasswords = append([]registerPendingPassword(nil), s.cfg.PendingPasswords...)
+	cfg.RecoveryEmails = append([]registerRecoveryEmail(nil), s.cfg.RecoveryEmails...)
 	cfg.Stats = enrichRegisterRuntimeStats(cfg.Stats)
 	cfg.Logs = append([]registerLogItem(nil), s.logs...)
 	if len(cfg.Logs) > 300 {
@@ -251,6 +302,14 @@ func (s *registerService) snapshot() RegisterConfig {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.snapshotLocked()
+}
+
+func (s *registerService) snapshotForAPI() RegisterConfig {
+	cfg := s.snapshot()
+	if s.server != nil {
+		cfg.Stats.PendingRepair = s.server.pendingRepairCount()
+	}
+	return cfg
 }
 
 func (s *registerService) appendLog(text, level string) {
@@ -269,6 +328,10 @@ func (s *registerService) recordFailure(jobID string, task int, err error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// A worker finishing after reset must not repopulate the cleared history.
+	if jobID != s.cfg.Stats.JobID {
+		return
+	}
 	s.cfg.Failures = append(s.cfg.Failures, registerFailure{
 		Time: nowISO(), JobID: jobID, Task: task, Reason: truncateText(err.Error(), 500),
 	})
@@ -276,6 +339,151 @@ func (s *registerService) recordFailure(jobID string, task int, err error) {
 		s.cfg.Failures = s.cfg.Failures[len(s.cfg.Failures)-300:]
 	}
 	_ = s.saveLocked()
+}
+
+func (s *registerService) savePendingPassword(email, password, state string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.cfg.PendingPasswords {
+		if strings.EqualFold(s.cfg.PendingPasswords[i].Email, email) {
+			if s.cfg.PendingPasswords[i].Password != password {
+				s.cfg.PendingPasswords[i].PasswordStatus = "unverified"
+			}
+			s.cfg.PendingPasswords[i].Password = password
+			s.cfg.PendingPasswords[i].State = state
+			s.cfg.PendingPasswords[i].UpdatedAt = nowISO()
+			return s.saveLocked()
+		}
+	}
+	s.cfg.PendingPasswords = append(s.cfg.PendingPasswords, registerPendingPassword{Email: email, Password: password, PasswordStatus: "unverified", State: state, UpdatedAt: nowISO()})
+	return s.saveLocked()
+}
+
+func (s *registerService) confirmPendingPassword(email, password string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.cfg.PendingPasswords {
+		item := &s.cfg.PendingPasswords[i]
+		if !strings.EqualFold(item.Email, email) {
+			continue
+		}
+		if item.Password != password {
+			return errors.New("候选密码已变化，保留原记录")
+		}
+		item.PasswordStatus = "confirmed"
+		item.State = "密码接口已接受，等待登录令牌及 2FA"
+		item.UpdatedAt = nowISO()
+		return s.saveLocked()
+	}
+	return errors.New("待接续密码记录不存在")
+}
+
+// Keep an enrollment checkpoint until the complete credentials are in the
+// pool. Password/state updates must not discard a key accepted upstream.
+func (s *registerService) savePendingMFA(email, status, secret string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.cfg.PendingPasswords {
+		item := &s.cfg.PendingPasswords[i]
+		if normalizeAccountEmail(item.Email) != normalizeAccountEmail(email) {
+			continue
+		}
+		item.MFAStatus = status
+		item.MFASecret = secret
+		item.UpdatedAt = nowISO()
+		return s.saveLocked()
+	}
+	// Standalone MFA setup already persists its key on the pooled account.
+	return nil
+}
+
+func (s *registerService) pendingMFAForEmail(email string) (string, string) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, item := range s.cfg.PendingPasswords {
+		if normalizeAccountEmail(item.Email) == normalizeAccountEmail(email) {
+			return strings.TrimSpace(item.MFASecret), item.MFAStatus
+		}
+	}
+	return "", ""
+}
+
+func (s *registerService) clearPendingPassword(email string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, pending := range s.cfg.PendingPasswords {
+		if strings.EqualFold(pending.Email, email) {
+			s.cfg.PendingPasswords = append(s.cfg.PendingPasswords[:i], s.cfg.PendingPasswords[i+1:]...)
+			return s.saveLocked()
+		}
+	}
+	return nil
+}
+
+func (s *registerService) pendingPasswordForEmail(email string) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, pending := range s.cfg.PendingPasswords {
+		if strings.EqualFold(pending.Email, email) {
+			return pending.Password
+		}
+	}
+	return ""
+}
+
+func (s *registerService) hasRecoveryEmail(email string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, item := range s.cfg.RecoveryEmails {
+		if strings.EqualFold(item.Email, email) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *registerService) recordRecoveryEmail(email, step string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.cfg.RecoveryEmails {
+		if strings.EqualFold(s.cfg.RecoveryEmails[i].Email, email) {
+			s.cfg.RecoveryEmails[i] = registerRecoveryEmail{Email: email, Step: step, UpdatedAt: nowISO()}
+			return s.saveLocked()
+		}
+	}
+	s.cfg.RecoveryEmails = append(s.cfg.RecoveryEmails, registerRecoveryEmail{Email: email, Step: step, UpdatedAt: nowISO()})
+	return s.saveLocked()
+}
+
+func (s *registerService) clearRecoveryEmail(email string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, item := range s.cfg.RecoveryEmails {
+		if strings.EqualFold(item.Email, email) {
+			s.cfg.RecoveryEmails = append(s.cfg.RecoveryEmails[:i], s.cfg.RecoveryEmails[i+1:]...)
+			return s.saveLocked()
+		}
+	}
+	return nil
+}
+
+func (s *Server) clearCompletedRegisterRecovery(accounts []Account) {
+	if s == nil || s.register == nil {
+		return
+	}
+	for _, account := range accounts {
+		email := strings.TrimSpace(ptrString(account.Email))
+		if email == "" || ptrString(account.Password) == "" || account.PasswordStatus != "confirmed" {
+			continue
+		}
+		_ = s.register.clearPendingPassword(email)
+		// Enrollment saves its secret before activation. Keeping that secret is
+		// not evidence that MFA completed; unrelated imports/edits must not
+		// discard the remaining recovery work.
+		if account.MFAStatus == "enabled" && ptrString(account.MFASecret) != "" {
+			_ = s.register.clearRecoveryEmail(email)
+		}
+	}
 }
 
 func (s *registerService) clearLogsLocked() {
@@ -291,6 +499,23 @@ func (s *registerService) update(body map[string]any) RegisterConfig {
 	}
 	if v, ok := body["proxy"]; ok {
 		cfg.Proxy = strings.TrimSpace(strAny(v, cfg.Proxy))
+	}
+	if v, ok := body["proxy_api"].(map[string]any); ok {
+		if enabled, ok := v["enabled"]; ok {
+			cfg.ProxyAPI.Enabled = boolAny(enabled, cfg.ProxyAPI.Enabled)
+		}
+		if endpoint, ok := v["url"]; ok {
+			cfg.ProxyAPI.URL = strings.TrimSpace(strAny(endpoint, cfg.ProxyAPI.URL))
+		}
+		if protocol, ok := v["protocol"]; ok {
+			cfg.ProxyAPI.Protocol = strings.TrimSpace(strAny(protocol, cfg.ProxyAPI.Protocol))
+		}
+		if mode, ok := v["mode"]; ok {
+			cfg.ProxyAPI.Mode = strings.TrimSpace(strAny(mode, cfg.ProxyAPI.Mode))
+		}
+		if template, ok := v["template"]; ok {
+			cfg.ProxyAPI.Template = strings.TrimSpace(strAny(template, cfg.ProxyAPI.Template))
+		}
 	}
 	if v, ok := body["total"]; ok {
 		cfg.Total = maxInt(intAny(v, cfg.Total), 1)
@@ -387,31 +612,40 @@ func (s *registerService) stop() RegisterConfig {
 	defer s.mu.Unlock()
 	s.cfg.Enabled = false
 	s.cfg.Stats.UpdatedAt = nowISO()
-	s.logs = append(s.logs, registerLogItem{Time: nowISO(), Text: "已请求停止注册任务，不再提交新任务，正在等待当前运行任务结束", Level: "yellow"})
+	message := "已请求停止注册任务，不再提交新任务，正在等待当前运行任务结束"
+	if s.cfg.Stats.JobKind == "repair_abnormal" {
+		message = "已请求停止异常账号修复，不再提交新任务，正在等待当前运行任务结束"
+	}
+	s.logs = append(s.logs, registerLogItem{Time: nowISO(), Text: message, Level: "yellow"})
 	_ = s.saveLocked()
 	return s.snapshotLocked()
 }
 
-func (s *registerService) reset() RegisterConfig {
+func (s *registerService) reset() (RegisterConfig, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.logs = nil
+	previous := s.cfg
 	s.cfg.Enabled = false
+	s.cfg.Failures = nil
 	s.cfg.Stats = RegisterStats{Threads: maxInt(s.cfg.Threads, 1), UpdatedAt: nowISO()}
+	if err := s.saveLocked(); err != nil {
+		s.cfg = previous
+		return RegisterConfig{}, err
+	}
+	s.clearLogsLocked()
 	if s.cancel != nil {
 		s.cancel()
 		s.cancel = nil
 	}
-	_ = s.saveLocked()
-	return s.snapshotLocked()
+	return s.snapshotLocked(), nil
 }
 
 func (s *registerService) repairAbnormal() RegisterConfig {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.cancel != nil {
-		s.cancel()
-		s.cancel = nil
+		s.logs = append(s.logs, registerLogItem{Time: nowISO(), Text: "当前任务尚未结束，请等待运行中的账号处理完成", Level: "yellow"})
+		return s.snapshotLocked()
 	}
 	cfg := s.cfg
 	cfg.Enabled = true
@@ -462,13 +696,15 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodGet:
-		writeJSON(w, 200, map[string]any{"register": s.register.snapshot()})
+		writeJSON(w, 200, map[string]any{"register": s.register.snapshotForAPI()})
 	case http.MethodPost:
 		var body map[string]any
 		if !readBody(w, r, &body) {
 			return
 		}
-		writeJSON(w, 200, map[string]any{"register": s.register.update(body)})
+		updated := s.register.update(body)
+		updated.Stats.PendingRepair = s.pendingRepairCount()
+		writeJSON(w, 200, map[string]any{"register": updated})
 	default:
 		writeErr(w, 405, "method not allowed")
 	}
@@ -482,7 +718,18 @@ func (s *Server) handleRegisterStart(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 405, "method not allowed")
 		return
 	}
-	writeJSON(w, 200, map[string]any{"register": s.register.start("register")})
+	if cfg := s.register.snapshot(); cfg.Enabled || cfg.Stats.Running > 0 {
+		cfg.Stats.PendingRepair = s.pendingRepairCount()
+		writeJSON(w, 200, map[string]any{"register": cfg})
+		return
+	}
+	if err := validateRegisterProxyAPI(s.register.snapshot().ProxyAPI); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	cfg := s.register.start("register")
+	cfg.Stats.PendingRepair = s.pendingRepairCount()
+	writeJSON(w, 200, map[string]any{"register": cfg})
 }
 
 func (s *Server) handleRegisterStop(w http.ResponseWriter, r *http.Request) {
@@ -493,7 +740,9 @@ func (s *Server) handleRegisterStop(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 405, "method not allowed")
 		return
 	}
-	writeJSON(w, 200, map[string]any{"register": s.register.stop()})
+	cfg := s.register.stop()
+	cfg.Stats.PendingRepair = s.pendingRepairCount()
+	writeJSON(w, 200, map[string]any{"register": cfg})
 }
 
 func (s *Server) handleRegisterReset(w http.ResponseWriter, r *http.Request) {
@@ -504,7 +753,13 @@ func (s *Server) handleRegisterReset(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 405, "method not allowed")
 		return
 	}
-	writeJSON(w, 200, map[string]any{"register": s.register.reset()})
+	cfg, err := s.register.reset()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "重置注册统计、日志和失败记录失败")
+		return
+	}
+	cfg.Stats.PendingRepair = s.pendingRepairCount()
+	writeJSON(w, 200, map[string]any{"register": cfg})
 }
 
 func (s *Server) handleRegisterOutlookPoolReset(w http.ResponseWriter, r *http.Request) {
@@ -534,7 +789,13 @@ func (s *Server) handleRegisterRepairAbnormal(w http.ResponseWriter, r *http.Req
 		writeErr(w, 405, "method not allowed")
 		return
 	}
-	writeJSON(w, 200, map[string]any{"register": s.register.repairAbnormal()})
+	if err := validateRegisterProxyAPI(s.register.snapshot().ProxyAPI); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	cfg := s.register.repairAbnormal()
+	cfg.Stats.PendingRepair = s.pendingRepairCount()
+	writeJSON(w, 200, map[string]any{"register": cfg})
 }
 
 func (s *Server) handleRegisterEvents(w http.ResponseWriter, r *http.Request) {
@@ -550,7 +811,7 @@ func (s *Server) handleRegisterEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	last := ""
-	if payload, err := json.Marshal(s.register.snapshot()); err == nil {
+	if payload, err := json.Marshal(s.register.snapshotForAPI()); err == nil {
 		last = string(payload)
 		_, _ = fmt.Fprintf(w, "data: %s\n\n", payload)
 		flusher.Flush()
@@ -563,7 +824,7 @@ func (s *Server) handleRegisterEvents(w http.ResponseWriter, r *http.Request) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			payload, _ := json.Marshal(s.register.snapshot())
+			payload, _ := json.Marshal(s.register.snapshotForAPI())
 			if string(payload) == last {
 				continue
 			}
@@ -591,14 +852,8 @@ func (s *Server) requireRegisterEventsAdmin(w http.ResponseWriter, r *http.Reque
 	if subtle.ConstantTimeCompare([]byte(token), []byte(s.cfg.AuthKey)) == 1 {
 		return true
 	}
-	h := hashKey(token)
-	for _, k := range s.store.LoadAuthKeys() {
-		if !k.Enabled || k.Role != "admin" || k.KeyHash == "" {
-			continue
-		}
-		if subtle.ConstantTimeCompare([]byte(k.KeyHash), []byte(h)) == 1 {
-			return true
-		}
+	if k, err := s.store.authenticateKey(r.Context(), hashKey(token)); err == nil && k.Role == "admin" {
+		return true
 	}
 	writeErr(w, 403, "需要管理员权限才能执行这个操作")
 	return false

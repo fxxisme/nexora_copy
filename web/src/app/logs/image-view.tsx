@@ -13,8 +13,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { deleteImageTag, deleteManagedImages, downloadImages, downloadSingleImage, fetchImageOwners, fetchImageTags, fetchManagedImages, getMyPublishedBatch, publishGalleryItem, setImageTags, type ImageOwner, type ManagedImage } from "@/lib/api";
-import { useAuthGuard } from "@/lib/use-auth-guard";
+import { deleteImageTag, deleteManagedImages, downloadImages, downloadSingleImage, fetchImageOwners, fetchImageTags, fetchManagedImages, fetchMatchingImagePaths, imageRequestIdFromSearch, getMyPublishedBatch, publishGalleryItem, setImageTags, type ImageOwner, type ManagedImage } from "@/lib/api";
 
 const LONG_PRESS_MS = 800;
 
@@ -77,37 +76,37 @@ function OwnerFilter({
         <Button
           type="button"
           variant="outline"
-          className="h-10 cursor-pointer rounded-xl border-border bg-card text-foreground hover:bg-accent px-3 text-foreground hover:bg-stone-50"
+          className="h-10 cursor-pointer rounded-xl border-stone-200 bg-white px-3 text-stone-700 hover:bg-stone-50"
         >
-          <User className="size-4 text-muted-foreground" />
+          <User className="size-4 text-stone-500" />
           <span className="max-w-[160px] truncate text-[13px]">{buttonLabel}</span>
           {selected ? (
-            <span className="font-data tabular-nums rounded-md bg-stone-100 px-1.5 text-[10px] text-muted-foreground">
+            <span className="font-data tabular-nums rounded-md bg-stone-100 px-1.5 text-[10px] text-stone-500">
               {selected.count}
             </span>
           ) : null}
-          <ChevronDown className="size-3.5 text-muted-foreground" />
+          <ChevronDown className="size-3.5 text-stone-400" />
         </Button>
       </PopoverTrigger>
       <PopoverContent
         align="end"
-        className="w-64 overflow-hidden rounded-xl border-border bg-card text-foreground hover:bg-accent p-0 shadow-[0_4px_20px_-4px_rgba(15,23,42,0.18)]"
+        className="w-64 overflow-hidden rounded-xl border-stone-200 bg-white p-0 shadow-[0_4px_20px_-4px_rgba(15,23,42,0.18)]"
       >
-        <div className="border-b border-border p-2">
+        <div className="border-b border-stone-100 p-2">
           <div className="relative">
-            <Search className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+            <Search className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-stone-400" />
             <input
               autoFocus
               value={query}
               onChange={(event) => setQuery(event.target.value)}
               placeholder="搜索用户"
-              className="h-8 w-full rounded-lg border border-border bg-card text-foreground hover:bg-accent pr-7 pl-7 text-[12.5px] text-foreground placeholder:text-muted-foreground focus:border-stone-400 focus:outline-none"
+              className="h-8 w-full rounded-lg border border-stone-200 bg-white pr-7 pl-7 text-[12.5px] text-stone-700 placeholder:text-stone-400 focus:border-stone-400 focus:outline-none"
             />
             {query ? (
               <button
                 type="button"
                 onClick={() => setQuery("")}
-                className="absolute top-1/2 right-1.5 inline-flex size-5 -translate-y-1/2 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-stone-100 hover:text-muted-foreground"
+                className="absolute top-1/2 right-1.5 inline-flex size-5 -translate-y-1/2 cursor-pointer items-center justify-center rounded-md text-stone-400 hover:bg-stone-100 hover:text-stone-600"
                 title="清除搜索"
               >
                 <X className="size-3" />
@@ -144,9 +143,9 @@ function OwnerFilter({
           ) : null}
           <div className="my-1 h-px bg-stone-100" />
           {realOwners.length === 0 ? (
-            <div className="px-3 py-6 text-center text-xs text-muted-foreground">还没有用户密钥</div>
+            <div className="px-3 py-6 text-center text-xs text-stone-400">还没有用户密钥</div>
           ) : filteredOwners.length === 0 ? (
-            <div className="px-3 py-6 text-center text-xs text-muted-foreground">没有匹配的用户</div>
+            <div className="px-3 py-6 text-center text-xs text-stone-400">没有匹配的用户</div>
           ) : (
             filteredOwners.map((item) => (
               <OwnerOption
@@ -185,7 +184,7 @@ function OwnerOption({
       type="button"
       onClick={onClick}
       className={`flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left text-sm transition ${
-        selected ? "bg-stone-100 text-stone-900" : "text-foreground hover:bg-stone-50"
+        selected ? "bg-stone-100 text-stone-900" : "text-stone-700 hover:bg-stone-50"
       }`}
     >
       <span className="flex min-w-0 items-center gap-2">
@@ -196,7 +195,7 @@ function OwnerOption({
         >
           <Check className="size-3" />
         </span>
-        <span className={`truncate ${special ? "text-muted-foreground" : ""}`}>{label}</span>
+        <span className={`truncate ${special ? "text-stone-500" : ""}`}>{label}</span>
         {deleted ? (
           <Badge variant="secondary" className="rounded-md bg-rose-50 px-1.5 py-0 text-[10px] text-rose-600">
             已删
@@ -204,24 +203,11 @@ function OwnerOption({
         ) : null}
       </span>
       {hint ? (
-        <span className="font-data tabular-nums shrink-0 text-[11px] text-muted-foreground">{hint}</span>
+        <span className="font-data tabular-nums shrink-0 text-[11px] text-stone-400">{hint}</span>
       ) : null}
     </button>
   );
 }
-
-// 模块级缓存。组件每次切回 image-manager 都会重新挂载，
-// 不缓存的话 items 从 [] 起跳、isLoading=true 让网格高度从 0 撑到 N 行，
-// 视觉上是设置页之外最严重的"跳动"页面。
-type ImageManagerCache = {
-  items: ManagedImage[];
-  allTags: string[];
-  owners: ImageOwner[];
-  startDate: string;
-  endDate: string;
-  owner: string;
-};
-let cachedImageManager: ImageManagerCache | null = null;
 
 function useLongPress(onLongPress: () => void, ms = LONG_PRESS_MS) {
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -253,21 +239,27 @@ function useLongPress(onLongPress: () => void, ms = LONG_PRESS_MS) {
   };
 }
 
-function ImageManagerContent() {
-  // 命中缓存时直接拿来当初始 state，避免切回时网格塌缩成空再撑回。
-  const [items, setItemsState] = useState<ManagedImage[]>(() => cachedImageManager?.items ?? []);
-  const [startDate, setStartDate] = useState(() => cachedImageManager?.startDate ?? "");
-  const [endDate, setEndDate] = useState(() => cachedImageManager?.endDate ?? "");
-  const [owner, setOwner] = useState(() => cachedImageManager?.owner ?? "");
-  const [owners, setOwnersState] = useState<ImageOwner[]>(() => cachedImageManager?.owners ?? []);
+export default function ImageView({ initialRequestId, onOpenLog }: { initialRequestId: string; onOpenLog: (id: string) => void }) {
+  const [items, setItems] = useState<ManagedImage[]>([]);
+  const [startDate, setStartDate] = useState("");
+  const [endDate, setEndDate] = useState("");
+  const [owner, setOwner] = useState("");
+  const [owners, setOwners] = useState<ImageOwner[]>([]);
+  const [search, setSearch] = useState(initialRequestId);
+  const [requestFilter, setRequestFilter] = useState(initialRequestId);
   const [ownerPickerOpen, setOwnerPickerOpen] = useState(false);
   const [lightboxIndex, setLightboxIndex] = useState(0);
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const [page, setPage] = useState(1);
-  const [isLoading, setIsLoading] = useState(() => cachedImageManager === null);
+  const [total, setTotal] = useState(0);
+  const [matchingPaths, setMatchingPaths] = useState<string[]>([]);
+  const [loadingPaths, setLoadingPaths] = useState(false);
+  const requestId = useRef(0);
+  const pathsRequest = useRef(0);
+  const [isLoading, setIsLoading] = useState(true);
   const [deleteTarget, setDeleteTarget] = useState<ManagedImage | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
-  const [allTags, setAllTagsState] = useState<string[]>(() => cachedImageManager?.allTags ?? []);
+  const [allTags, setAllTags] = useState<string[]>([]);
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
   const [tagEditTarget, setTagEditTarget] = useState<ManagedImage | null>(null);
   const [tagInput, setTagInput] = useState("");
@@ -291,63 +283,9 @@ function ImageManagerContent() {
   const [promptDraft, setPromptDraft] = useState("");
   const [publishingDialog, setPublishingDialog] = useState(false);
 
-  // 写 items / allTags 同步刷新缓存，下次切回拿到最新值。
-  // 同时支持值与 functional updater 两种形式（旧代码大量用 setItems(prev => ...)）。
-  const setItems = useCallback(
-    (next: ManagedImage[] | ((prev: ManagedImage[]) => ManagedImage[])) => {
-      setItemsState((prev) => {
-        const value = typeof next === "function" ? (next as (p: ManagedImage[]) => ManagedImage[])(prev) : next;
-        cachedImageManager = {
-          items: value,
-          allTags: cachedImageManager?.allTags ?? [],
-          owners: cachedImageManager?.owners ?? [],
-          startDate,
-          endDate,
-          owner,
-        };
-        return value;
-      });
-    },
-    [startDate, endDate, owner],
-  );
-  const setAllTags = useCallback(
-    (next: string[] | ((prev: string[]) => string[])) => {
-      setAllTagsState((prev) => {
-        const value = typeof next === "function" ? (next as (p: string[]) => string[])(prev) : next;
-        cachedImageManager = {
-          items: cachedImageManager?.items ?? [],
-          allTags: value,
-          owners: cachedImageManager?.owners ?? [],
-          startDate,
-          endDate,
-          owner,
-        };
-        return value;
-      });
-    },
-    [startDate, endDate, owner],
-  );
-  const setOwners = useCallback(
-    (next: ImageOwner[]) => {
-      // 兜底：永远只把数组写进 state 与缓存。dev 下 Fast Refresh 偶尔会把旧
-      // state slot 串过来，给后续 `for..of`/`.find` 等操作炸场，集中拦在写入处。
-      const safe = Array.isArray(next) ? next : [];
-      setOwnersState(safe);
-      cachedImageManager = {
-        items: cachedImageManager?.items ?? [],
-        allTags: cachedImageManager?.allTags ?? [],
-        owners: safe,
-        startDate,
-        endDate,
-        owner,
-      };
-    },
-    [startDate, endDate, owner],
-  );
-
-  const filteredItems = selectedTags.length > 0
-    ? items.filter((item) => selectedTags.every((t) => (item.tags ?? []).includes(t)))
-    : items;
+  const filters = { start_date: startDate, end_date: endDate, owner, tags: selectedTags, request_id: requestFilter };
+  const searchId = imageRequestIdFromSearch(search.trim()) ?? search.trim();
+  const filteredItems = items;
 
   const lightboxImages = filteredItems.map((item) => ({
     id: item.name,
@@ -356,9 +294,9 @@ function ImageManagerContent() {
     dimensions: item.width && item.height ? `${item.width} x ${item.height}` : undefined,
   }));
   const pageSize = 12;
-  const pageCount = Math.max(1, Math.ceil(filteredItems.length / pageSize));
+  const pageCount = Math.max(1, Math.ceil(total / pageSize));
   const safePage = Math.min(page, pageCount);
-  const currentRows = filteredItems.slice((safePage - 1) * pageSize, safePage * pageSize);
+  const currentRows = items;
   const selectedSet = useMemo(() => new Set(selectedPaths), [selectedPaths]);
   const ownerNameById = useMemo(() => {
     const map = new Map<string, string>();
@@ -370,29 +308,52 @@ function ImageManagerContent() {
     }
     return map;
   }, [owners]);
-  const selectedCount = deleteMode === "filtered" ? items.length : selectedPaths.length;
+  const selectedCount = deleteMode === "filtered" ? matchingPaths.length : selectedPaths.length;
   const currentPageSelected = currentRows.length > 0 && currentRows.every((item) => selectedSet.has(imageKey(item)));
-  const allSelected = filteredItems.length > 0 && filteredItems.every((item) => selectedSet.has(imageKey(item)));
+  const allSelected = total > 0 && selectedSet.size === total && currentPageSelected;
+
+  const selectMatching = async (deleting: boolean) => {
+    const request = ++pathsRequest.current;
+    setLoadingPaths(true);
+    try {
+      const { paths } = await fetchMatchingImagePaths(filters);
+      if (request !== pathsRequest.current) return;
+      if (deleting) {
+        setMatchingPaths(paths);
+        setDeleteMode("filtered");
+      } else {
+        setSelectedPaths(paths);
+      }
+    } catch (error) {
+      if (request === pathsRequest.current) toast.error(error instanceof Error ? error.message : "读取图片路径失败");
+    } finally {
+      if (request === pathsRequest.current) setLoadingPaths(false);
+    }
+  };
 
   const loadImages = async (silent = false) => {
-    if (!silent) setIsLoading(true);
+    const request = ++requestId.current;
+    setIsLoading(!silent);
     try {
       const [data, tagsData, ownersData] = await Promise.all([
-        fetchManagedImages({ start_date: startDate, end_date: endDate, owner }),
+        fetchManagedImages({ ...filters, page, page_size: pageSize }),
         fetchImageTags(),
         fetchImageOwners(),
       ]);
+      if (request !== requestId.current) return;
       setItems(data.items);
+      setTotal(data.total);
+      setPage(data.page);
       setAllTags(tagsData.tags);
       setOwners(ownersData.items);
-      setSelectedPaths((current) => current.filter((path) => data.items.some((item) => imageKey(item) === path)));
-      setPage(1);
+
       // 播种发布状态：admin 视角下后端会跨用户返回所有已发布的 rel。
       // 不阻塞主流程；失败静默，下次 reload 再试。
       const rels = data.items.map((it) => it.rel).filter(Boolean);
       if (rels.length > 0) {
         try {
           const { items: published } = await getMyPublishedBatch(rels);
+          if (request !== requestId.current) return;
           setPublishStates((prev) => {
             const next = new Map(prev);
             // 先清掉这一批 rel 的旧状态再写新状态——避免别人撤回了角标还残留
@@ -415,9 +376,9 @@ function ImageManagerContent() {
         }
       }
     } catch (error) {
-      if (!silent) toast.error(error instanceof Error ? error.message : "加载图片失败");
+      if (request === requestId.current && !silent) toast.error(error instanceof Error ? error.message : "加载图片失败");
     } finally {
-      if (!silent) setIsLoading(false);
+      if (request === requestId.current) setIsLoading(false);
     }
   };
 
@@ -502,6 +463,7 @@ function ImageManagerContent() {
       await deleteManagedImages({ paths: [deleteTarget.rel] });
       setItems((prev) => prev.filter((item) => item.rel !== deleteTarget.rel));
       setSelectedPaths((prev) => prev.filter((p) => p !== imageKey(deleteTarget)));
+      await loadImages(true);
       toast.success("图片已删除");
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "删除失败");
@@ -515,6 +477,7 @@ function ImageManagerContent() {
     try {
       const result = await setImageTags(item.rel, tags);
       setItems((prev) => prev.map((i) => i.rel === item.rel ? { ...i, tags: result.tags } : i));
+      if (selectedTags.length) await loadImages(true);
       const tagsData = await fetchImageTags();
       setAllTags(tagsData.tags);
     } catch (error) {
@@ -578,7 +541,17 @@ function ImageManagerContent() {
     }
   }, []);
 
+  const searchImages = () => {
+    if (searchId === requestFilter) void loadImages();
+    else {
+      setPage(1);
+      setRequestFilter(searchId);
+    }
+  };
+
   const clearFilters = () => {
+    setSearch("");
+    setRequestFilter("");
     setStartDate("");
     setEndDate("");
     setOwner("");
@@ -595,7 +568,7 @@ function ImageManagerContent() {
     try {
       const data = await deleteManagedImages(
         deleteMode === "filtered"
-          ? { start_date: startDate, end_date: endDate, owner, all_matching: true }
+          ? { paths: matchingPaths }
           : { paths: selectedPaths },
       );
       toast.success(`已删除 ${data.removed} 张图片`);
@@ -610,7 +583,7 @@ function ImageManagerContent() {
   };
 
   const handleBatchDownload = async () => {
-    const paths = deleteMode === "filtered" ? items.map((item) => item.rel) : selectedPaths;
+    const paths = deleteMode === "filtered" ? matchingPaths : selectedPaths;
     if (paths.length === 0) return;
     setIsDownloading(true);
     try {
@@ -627,56 +600,63 @@ function ImageManagerContent() {
     await downloadSingleImage(item.rel);
   };
 
-  // 首次挂载且缓存命中（filter 与缓存一致）→ 静默刷新；
-  // 之后改 filter 触发的 effect 都正常 spinner。
-  const isFirstRunRef = useRef(true);
   useEffect(() => {
-    const isFirst = isFirstRunRef.current;
-    isFirstRunRef.current = false;
-    const cacheMatches =
-      !!cachedImageManager &&
-      cachedImageManager.startDate === startDate &&
-      cachedImageManager.endDate === endDate &&
-      cachedImageManager.owner === owner;
-    void loadImages(isFirst && cacheMatches);
-  }, [startDate, endDate, owner]);
+    pathsRequest.current++;
+    setLoadingPaths(false);
+    setSelectedPaths([]);
+    setMatchingPaths([]);
+    setDeleteMode(null);
+    setItems([]);
+    setTotal(0);
+    setPage(1);
+    return () => { pathsRequest.current++; };
+  }, [startDate, endDate, owner, selectedTags, requestFilter]);
+  useEffect(() => {
+    void loadImages();
+    return () => { requestId.current++; };
+  }, [startDate, endDate, owner, selectedTags, requestFilter, page]);
 
   return (
-    <section className="mt-4 space-y-5 sm:mt-6">
-      <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
-        <div className="space-y-1">
-          <div className="text-xs font-semibold tracking-[0.18em] text-muted-foreground uppercase">Images</div>
-          <h1 className="text-2xl font-semibold tracking-tight">图片管理</h1>
-        </div>
-        <div className="flex flex-wrap gap-2">
-          <DateRangeFilter startDate={startDate} endDate={endDate} onChange={(start, end) => { setStartDate(start); setEndDate(end); }} />
-          <OwnerFilter
-            value={owner}
-            owners={owners}
-            open={ownerPickerOpen}
-            onOpenChange={setOwnerPickerOpen}
-            onChange={(next) => {
-              setOwner(next);
-              setOwnerPickerOpen(false);
-            }}
-          />
-          <Button variant="outline" onClick={clearFilters} className="h-10 rounded-xl border-border bg-card text-foreground hover:bg-accent px-4 text-foreground">
-            清除筛选条件
-          </Button>
-          <Button onClick={() => void loadImages()} disabled={isLoading} className="h-10 rounded-xl bg-stone-950 px-4 text-white hover:bg-stone-800">
-            {isLoading ? <LoaderCircle className="size-4 animate-spin" /> : <Search className="size-4" />}
-            查询
-          </Button>
-          <Button variant="outline" onClick={() => setDeleteMode("filtered")} disabled={isDeleting || items.length === 0 || (!startDate && !endDate && !owner)} className="h-10 rounded-xl border border-destructive/30 bg-destructive/5 text-destructive hover:bg-destructive/15 dark:border-destructive/40 dark:bg-destructive/15 dark:hover:bg-destructive/25 px-4">
-            <Trash2 className="size-4" />
-            删除匹配结果
-          </Button>
-        </div>
+    <section className="space-y-5">
+      <div className="flex flex-wrap gap-2">
+        <DateRangeFilter startDate={startDate} endDate={endDate} onChange={(start, end) => { setStartDate(start); setEndDate(end); }} />
+        <OwnerFilter
+          value={owner}
+          owners={owners}
+          open={ownerPickerOpen}
+          onOpenChange={setOwnerPickerOpen}
+          onChange={(next) => {
+            setOwner(next);
+            setOwnerPickerOpen(false);
+          }}
+        />
+        <Input
+          type="search"
+          aria-label="图片请求 ID"
+          placeholder="搜索请求 ID 或图片文件名"
+          className="h-10 w-full rounded-xl border-stone-200 bg-white sm:w-64"
+          value={search}
+          onChange={(event) => setSearch(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && !event.nativeEvent.isComposing && !isLoading && !isDeleting) searchImages();
+          }}
+        />
+        <Button variant="outline" onClick={clearFilters} className="h-10 rounded-xl border-stone-200 bg-white px-4 text-stone-700">
+          清除筛选条件
+        </Button>
+        <Button onClick={searchImages} disabled={isLoading || isDeleting} className="h-10 rounded-xl bg-stone-950 px-4 text-white hover:bg-stone-800">
+          {isLoading ? <LoaderCircle className="size-4 animate-spin" /> : <Search className="size-4" />}
+          查询
+        </Button>
+        <Button variant="outline" onClick={() => void selectMatching(true)} disabled={loadingPaths || isLoading || isDeleting || total === 0 || searchId !== requestFilter || (!startDate && !endDate && !owner && !selectedTags.length && !requestFilter)} className="h-10 rounded-xl border-rose-200 bg-white px-4 text-rose-600 hover:bg-rose-50">
+          <Trash2 className="size-4" />
+          删除匹配结果
+        </Button>
       </div>
 
       {allTags.length > 0 ? (
         <div className="flex flex-wrap items-center gap-2">
-          <span className="text-xs font-medium text-muted-foreground">
+          <span className="text-xs font-medium text-stone-500">
             <Tag className="mr-1 inline size-3.5" />
             标签筛选：
           </span>
@@ -722,36 +702,35 @@ function ImageManagerContent() {
         </div>
       ) : null}
 
-      <Card className="rounded-2xl border-border/80 bg-card shadow-sm">
+      <Card className="rounded-2xl border-white/80 bg-white/90 shadow-sm">
         <CardContent className="p-0">
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-5 py-4">
-            <div className="flex flex-wrap items-center gap-3 text-sm text-muted-foreground">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-stone-100 px-5 py-4">
+            <div className="flex flex-wrap items-center gap-3 text-sm text-stone-600">
               <ImageIcon className="size-4" />
-              共 {filteredItems.length} 张
-              {selectedTags.length > 0 ? <span className="text-muted-foreground">（筛选自 {items.length} 张）</span> : null}
+              共 {total} 张
               <label className="flex items-center gap-2">
                 <Checkbox checked={currentPageSelected} onCheckedChange={(checked) => togglePaths(currentRows.map(imageKey), Boolean(checked))} />
                 本页全选
               </label>
               <label className="flex items-center gap-2">
-                <Checkbox checked={allSelected} onCheckedChange={(checked) => togglePaths(filteredItems.map(imageKey), Boolean(checked))} />
+                <Checkbox checked={allSelected} disabled={loadingPaths || isLoading} onCheckedChange={(checked) => checked ? void selectMatching(false) : setSelectedPaths([])} />
                 全选结果
               </label>
               {selectedPaths.length > 0 ? <span>已选 {selectedPaths.length} 张</span> : null}
             </div>
             <div className="flex items-center gap-2">
-              <Button variant="ghost" className="h-8 rounded-lg px-3 text-muted-foreground" onClick={() => void loadImages()} disabled={isLoading}>
+              <Button variant="ghost" className="h-8 rounded-lg px-3 text-stone-500" onClick={() => void loadImages()} disabled={isLoading}>
                 <RefreshCw className={`size-4 ${isLoading ? "animate-spin" : ""}`} />
                 刷新
               </Button>
-              <button type="button" className="text-sm text-muted-foreground hover:text-stone-900 disabled:text-stone-300" onClick={() => setSelectedPaths([])} disabled={selectedPaths.length === 0 || isDeleting}>
+              <button type="button" className="text-sm text-stone-500 hover:text-stone-900 disabled:text-stone-300" onClick={() => setSelectedPaths([])} disabled={selectedPaths.length === 0 || isDeleting}>
                 取消选择
               </button>
-              <Button variant="outline" className="h-8 rounded-lg border-border bg-card text-foreground hover:bg-accent px-3 text-muted-foreground hover:bg-stone-50" onClick={() => void handleBatchDownload()} disabled={selectedPaths.length === 0 || isDownloading || isDeleting}>
+              <Button variant="outline" className="h-8 rounded-lg border-stone-200 bg-white px-3 text-stone-600 hover:bg-stone-50" onClick={() => void handleBatchDownload()} disabled={selectedPaths.length === 0 || isDownloading || isDeleting}>
                 {isDownloading ? <LoaderCircle className="size-4 animate-spin" /> : <Download className="size-4" />}
                 下载所选
               </Button>
-              <Button variant="outline" className="h-8 rounded-lg border border-destructive/30 bg-destructive/5 text-destructive hover:bg-destructive/15 dark:border-destructive/40 dark:bg-destructive/15 dark:hover:bg-destructive/25 px-3" onClick={() => setDeleteMode("selected")} disabled={selectedPaths.length === 0 || isDeleting}>
+              <Button variant="outline" className="h-8 rounded-lg border-rose-200 bg-white px-3 text-rose-600 hover:bg-rose-50" onClick={() => setDeleteMode("selected")} disabled={selectedPaths.length === 0 || isDeleting}>
                 <Trash2 className="size-4" />
                 删除所选
               </Button>
@@ -763,7 +742,7 @@ function ImageManagerContent() {
               const publishState = publishStates.get(item.rel);
               const publishedBy = publisherNames.get(item.rel);
               return (
-              <div key={item.rel} className="group border-r border-b border-border p-4 transition hover:bg-stone-50">
+              <div key={item.rel} className="group border-r border-b border-stone-100 p-4 transition hover:bg-stone-50">
                 <div className="relative">
                   <button
                     type="button"
@@ -810,10 +789,10 @@ function ImageManagerContent() {
                     <Trash2 className="size-3.5" />
                   </button>
                 </div>
-                <div className="mt-3 space-y-2 text-xs text-muted-foreground">
+                <div className="mt-3 space-y-2 text-xs text-stone-500">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex min-w-0 items-center gap-2">
-                      <span className="flex items-center gap-1 font-medium text-foreground">
+                      <span className="flex items-center gap-1 font-medium text-stone-700">
                         <CalendarDays className="size-3.5" />
                         {item.created_at}
                       </span>
@@ -827,7 +806,7 @@ function ImageManagerContent() {
                         className={`size-8 rounded-lg ${
                           publishState === "published"
                             ? "text-emerald-600 hover:bg-emerald-50 hover:text-emerald-700"
-                            : "text-muted-foreground hover:bg-stone-100 hover:text-foreground"
+                            : "text-stone-400 hover:bg-stone-100 hover:text-stone-700"
                         }`}
                         onClick={(e) => {
                           e.stopPropagation();
@@ -851,7 +830,7 @@ function ImageManagerContent() {
                       <Button
                         variant="ghost"
                         size="icon"
-                        className="size-8 rounded-lg text-muted-foreground hover:bg-stone-100 hover:text-foreground"
+                        className="size-8 rounded-lg text-stone-400 hover:bg-stone-100 hover:text-stone-700"
                         onClick={() => void handleSingleDownload(item)}
                         title="下载图片"
                       >
@@ -860,7 +839,7 @@ function ImageManagerContent() {
                       <Button
                         variant="ghost"
                         size="icon"
-                        className="size-8 rounded-lg text-muted-foreground hover:bg-stone-100 hover:text-foreground"
+                        className="size-8 rounded-lg text-stone-400 hover:bg-stone-100 hover:text-stone-700"
                         onClick={() => {
                           void navigator.clipboard.writeText(item.url);
                           toast.success("图片地址已复制");
@@ -873,7 +852,12 @@ function ImageManagerContent() {
                   </div>
                   <div className="flex items-center justify-between gap-2">
                     <span>{formatSize(item.size)}</span>
-                    <span>{item.width && item.height ? `${item.width} x ${item.height}` : "-"}</span>
+                    {item.width && item.height ? <span>{item.width} x {item.height}</span> : null}
+                    {item.request_id && item.has_log ? (
+                      <button type="button" className="font-medium text-stone-700 hover:underline" title={item.request_id} onClick={() => onOpenLog(item.request_id!)}>
+                        查看日志
+                      </button>
+                    ) : null}
                   </div>
                   <div className="flex flex-wrap items-center gap-1">
                     {item.owner_id ? (() => {
@@ -886,10 +870,10 @@ function ImageManagerContent() {
                       return (
                         <Badge
                           variant="outline"
-                          className="gap-0.5 rounded-md border-border bg-muted px-1.5 py-0 text-[10px] font-medium text-muted-foreground"
+                          className="gap-0.5 rounded-md border-stone-200 bg-stone-50 px-1.5 py-0 text-[10px] font-medium text-stone-600"
                           title={`生成者：${display}`}
                         >
-                          <User className="size-2.5 text-muted-foreground" />
+                          <User className="size-2.5 text-stone-400" />
                           <span className="max-w-[88px] truncate">{display}</span>
                         </Badge>
                       );
@@ -910,7 +894,7 @@ function ImageManagerContent() {
                       <PopoverTrigger asChild>
                         <button
                           type="button"
-                          className="inline-flex size-5 items-center justify-center rounded-full border border-dashed border-stone-300 text-muted-foreground hover:border-stone-500 hover:text-muted-foreground"
+                          className="inline-flex size-5 items-center justify-center rounded-full border border-dashed border-stone-300 text-stone-400 hover:border-stone-500 hover:text-stone-600"
                           title="添加标签"
                         >
                           <Plus className="size-3" />
@@ -918,7 +902,7 @@ function ImageManagerContent() {
                       </PopoverTrigger>
                       <PopoverContent align="start" className="w-56 p-2">
                         <div className="space-y-2">
-                          <div className="text-xs font-medium text-muted-foreground">添加标签</div>
+                          <div className="text-xs font-medium text-stone-500">添加标签</div>
                           <div className="flex gap-1">
                             <Input
                               value={tagInput}
@@ -942,7 +926,7 @@ function ImageManagerContent() {
                             </Button>
                           </div>
                           {allTags.filter((t) => !(item.tags ?? []).includes(t)).length > 0 ? (
-                            <div className="flex flex-wrap gap-1 border-t border-border pt-2">
+                            <div className="flex flex-wrap gap-1 border-t border-stone-100 pt-2">
                               {allTags.filter((t) => !(item.tags ?? []).includes(t)).map((tag) => (
                                 <button
                                   key={tag}
@@ -967,16 +951,16 @@ function ImageManagerContent() {
               </div>
             )})}
           </div>
-          <div className="flex items-center justify-end gap-2 border-t border-border px-4 py-3 text-sm text-muted-foreground">
-            <span>第 {safePage} / {pageCount} 页，共 {filteredItems.length} 张</span>
-            <Button variant="outline" size="icon" className="size-9 rounded-lg border-border bg-card text-foreground hover:bg-accent" disabled={safePage <= 1} onClick={() => setPage((value) => Math.max(1, value - 1))}>
+          <div className="flex items-center justify-end gap-2 border-t border-stone-100 px-4 py-3 text-sm text-stone-500">
+            <span>第 {safePage} / {pageCount} 页，共 {total} 张</span>
+            <Button variant="outline" size="icon" className="size-9 rounded-lg border-stone-200 bg-white" disabled={isLoading || safePage <= 1} onClick={() => setPage((value) => Math.max(1, value - 1))}>
               <ChevronLeft className="size-4" />
             </Button>
-            <Button variant="outline" size="icon" className="size-9 rounded-lg border-border bg-card text-foreground hover:bg-accent" disabled={safePage >= pageCount} onClick={() => setPage((value) => Math.min(pageCount, value + 1))}>
+            <Button variant="outline" size="icon" className="size-9 rounded-lg border-stone-200 bg-white" disabled={isLoading || safePage >= pageCount} onClick={() => setPage((value) => Math.min(pageCount, value + 1))}>
               <ChevronRight className="size-4" />
             </Button>
           </div>
-          {!isLoading && filteredItems.length === 0 ? <div className="px-6 py-14 text-center text-sm text-muted-foreground">没有找到图片</div> : null}
+          {!isLoading && filteredItems.length === 0 ? <div className="px-6 py-14 text-center text-sm text-stone-500">没有找到图片</div> : null}
         </CardContent>
       </Card>
 
@@ -985,19 +969,19 @@ function ImageManagerContent() {
           <DialogHeader>
             <DialogTitle className="pr-8">确认删除</DialogTitle>
           </DialogHeader>
-          <p className="text-sm text-muted-foreground">
-            确定要删除这张图片吗？此操作不可恢复。
+          <p className="text-sm text-stone-600">
+            将删除这张图片及其远端副本，保留调用日志。此操作不可恢复。
           </p>
           {deleteTarget ? (
-            <div className="flex items-center gap-3 overflow-hidden rounded-xl border border-border bg-muted p-3">
+            <div className="flex items-center gap-3 overflow-hidden rounded-xl border border-stone-200 bg-stone-50 p-3">
               <img
                 src={deleteTarget.thumbnail_url || deleteTarget.url}
                 alt=""
                 className="size-16 shrink-0 rounded-lg object-cover"
                 onError={(e) => { if (e.currentTarget.src !== deleteTarget.url) e.currentTarget.src = deleteTarget.url; }}
               />
-              <div className="min-w-0 overflow-hidden text-xs text-muted-foreground">
-                <div className="truncate font-medium text-foreground">{deleteTarget.name}</div>
+              <div className="min-w-0 overflow-hidden text-xs text-stone-500">
+                <div className="truncate font-medium text-stone-700">{deleteTarget.name}</div>
                 <div className="truncate">{deleteTarget.created_at}</div>
                 <div>{formatSize(deleteTarget.size)}</div>
               </div>
@@ -1027,8 +1011,8 @@ function ImageManagerContent() {
           <DialogHeader className="gap-2">
             <DialogTitle>{deleteMode === "filtered" ? "删除匹配结果" : "删除所选图片"}</DialogTitle>
           </DialogHeader>
-          <p className="text-sm text-muted-foreground">
-            确认删除 {selectedCount} 张图片吗？删除后无法恢复。
+          <p className="text-sm text-stone-600">
+            将删除 {selectedCount} 张图片及其远端副本，保留调用日志。此操作不可恢复。
           </p>
           <DialogFooter>
             <Button variant="outline" className="rounded-xl" onClick={() => setDeleteMode(null)} disabled={isDeleting}>
@@ -1046,7 +1030,7 @@ function ImageManagerContent() {
           <DialogHeader>
             <DialogTitle>删除标签</DialogTitle>
           </DialogHeader>
-          <p className="text-sm text-muted-foreground">
+          <p className="text-sm text-stone-600">
             确定要删除标签 <span className="font-semibold">"{tagDeleteTarget}"</span> 吗？将从所有图片中移除该标签。
           </p>
           <DialogFooter>
@@ -1081,20 +1065,20 @@ function ImageManagerContent() {
         <DialogContent className="max-w-md rounded-2xl">
           <DialogHeader>
             <DialogTitle>发布到画廊</DialogTitle>
-            <DialogDescription className="text-muted-foreground">
+            <DialogDescription className="text-stone-500">
               此图未保留生成时的 prompt，可以补一段描述，或直接留空发布。
             </DialogDescription>
           </DialogHeader>
           {pendingPublish ? (
-            <div className="flex items-center gap-3 overflow-hidden rounded-xl border border-border bg-muted p-3">
+            <div className="flex items-center gap-3 overflow-hidden rounded-xl border border-stone-200 bg-stone-50 p-3">
               <img
                 src={pendingPublish.thumbnail_url || pendingPublish.url}
                 alt=""
                 className="size-16 shrink-0 rounded-lg object-cover"
                 onError={(e) => { if (e.currentTarget.src !== pendingPublish.url) e.currentTarget.src = pendingPublish.url; }}
               />
-              <div className="min-w-0 overflow-hidden text-xs text-muted-foreground">
-                <div className="truncate font-medium text-foreground">{pendingPublish.name}</div>
+              <div className="min-w-0 overflow-hidden text-xs text-stone-500">
+                <div className="truncate font-medium text-stone-700">{pendingPublish.name}</div>
                 <div className="truncate">{pendingPublish.created_at}</div>
               </div>
             </div>
@@ -1137,12 +1121,3 @@ function ImageManagerContent() {
     </section>
   );
 }
-
-export default function ImageManagerPage() {
-  const { isCheckingAuth, session } = useAuthGuard(["admin"]);
-  if (isCheckingAuth || !session || session.role !== "admin") {
-    return <div className="flex min-h-[40vh] items-center justify-center"><LoaderCircle className="size-5 animate-spin text-muted-foreground" /></div>;
-  }
-  return <ImageManagerContent />;
-}
-

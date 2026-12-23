@@ -1,8 +1,9 @@
 package app
 
 import (
-	"crypto/subtle"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"strings"
@@ -68,39 +69,23 @@ func (s *Server) bearer(r *http.Request) string {
 func (s *Server) requireIdentity(w http.ResponseWriter, r *http.Request) (*Identity, bool) {
 	token := s.bearer(r)
 	if token == "" {
-		writeErr(w, 401, "密钥无效或已失效，请重新登录")
+		writeSharedRequestError(w, r, v1InvalidKey, "密钥无效或已失效，请重新登录")
 		return nil, false
 	}
 	if token == s.cfg.AuthKey {
 		return &Identity{ID: "admin", Name: "管理员", Role: "admin", AccountTier: "premium", CanUsePaidImageAccounts: true, CanUseHighResolution: true}, true
 	}
-	keys, err := s.store.LoadAuthKeysWithError()
-	if err != nil {
-		writeErr(w, http.StatusServiceUnavailable, "读取用户密钥失败")
+	k, err := s.store.authenticateKey(r.Context(), hashKey(token))
+	if errors.Is(err, sql.ErrNoRows) {
+		writeSharedRequestError(w, r, v1InvalidKey, "密钥无效或已失效，请重新登录")
 		return nil, false
 	}
-	h := hashKey(token)
-	for _, k := range keys {
-		if !k.Enabled {
-			continue
-		}
-		if k.KeyHash != "" && subtle.ConstantTimeCompare([]byte(k.KeyHash), []byte(h)) == 1 {
-			now := nowISO()
-			_ = s.store.UpdateAuthKeys(func(current []UserKey) []UserKey {
-				for j := range current {
-					if current[j].ID == k.ID {
-						current[j].LastUsedAt = &now
-						break
-					}
-				}
-				return current
-			})
-			prem := k.AccountTier == "premium"
-			return &Identity{ID: k.ID, Name: k.Name, Role: k.Role, AccountTier: k.AccountTier, CanUsePaidImageAccounts: prem || k.Role == "admin", CanUseHighResolution: prem || k.Role == "admin"}, true
-		}
+	if err != nil {
+		writeSharedRequestError(w, r, v1Unavailable, "读取用户密钥失败")
+		return nil, false
 	}
-	writeErr(w, 401, "密钥无效或已失效，请重新登录")
-	return nil, false
+	prem := k.AccountTier == "premium" || k.Role == "admin"
+	return &Identity{ID: k.ID, Name: k.Name, Role: k.Role, AccountTier: k.AccountTier, CanUsePaidImageAccounts: prem, CanUseHighResolution: prem}, true
 }
 
 func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) (*Identity, bool) {
@@ -170,13 +155,17 @@ func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"identity": payload})
 		return
 	}
-	for _, k := range s.store.LoadAuthKeys() {
-		if k.ID == id.ID {
-			writeJSON(w, 200, map[string]any{"identity": publicKey(k)})
-			return
-		}
+	k, err := s.store.authKey(r.Context(), id.ID)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeErr(w, 404, "用户不存在")
+		return
 	}
-	writeErr(w, 404, "用户不存在")
+	if err != nil {
+		writeErr(w, 503, "读取用户密钥失败")
+		return
+	}
+	resetPeriods(&k)
+	writeJSON(w, 200, map[string]any{"identity": publicKey(k)})
 }
 
 func (s *Server) handleAuthUsers(w http.ResponseWriter, r *http.Request) {
@@ -208,10 +197,9 @@ func (s *Server) handleAuthUsers(w http.ResponseWriter, r *http.Request) {
 			tier = "free"
 		}
 		k := UserKey{ID: randID(6), Name: strings.TrimSpace(strAny(body["name"], "普通用户")), Role: role, KeyHash: hashKey(raw), Key: raw, AccountTier: tier, Enabled: true, CreatedAt: nowISO(), ImageDailyQuota: intAny(body["image_daily_quota"], 0), ImageDailyUnlimited: boolAny(body["image_daily_unlimited"], true), ImageMonthlyQuota: intAny(body["image_monthly_quota"], 0), ImageMonthlyUnlimited: boolAny(body["image_monthly_unlimited"], true), ImageTotalQuota: intAny(body["image_total_quota"], 0), ImageTotalUnlimited: boolAny(body["image_total_unlimited"], false), ChatDailyQuota: intAny(body["chat_daily_quota"], 0), ChatDailyUnlimited: boolAny(body["chat_daily_unlimited"], true), ChatMonthlyQuota: intAny(body["chat_monthly_quota"], 0), ChatMonthlyUnlimited: boolAny(body["chat_monthly_unlimited"], true), ChatTotalQuota: intAny(body["chat_total_quota"], 0), ChatTotalUnlimited: boolAny(body["chat_total_unlimited"], true), ImageDailyResetAt: todayKey(), ImageMonthlyResetAt: monthKey(), ChatDailyResetAt: todayKey(), ChatMonthlyResetAt: monthKey()}
-		if err := s.store.UpdateAuthKeys(func(keys []UserKey) []UserKey {
-			return append(keys, k)
-		}); err != nil {
-			writeErr(w, http.StatusInternalServerError, "保存用户密钥失败: "+err.Error())
+		k = normalizeKeys([]UserKey{k})[0]
+		if err := s.store.createAuthKey(k); err != nil {
+			writeKeyError(w, err)
 			return
 		}
 		keys := s.store.LoadAuthKeys()
@@ -238,114 +226,89 @@ func (s *Server) handleAuthUserID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := parts[0]
-	keys := s.store.LoadAuthKeys()
-	idx := -1
-	for i, k := range keys {
-		if k.ID == id && k.Role == "user" {
-			idx = i
-			break
-		}
+	key, err := s.store.authKey(r.Context(), id)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		writeErr(w, 503, "读取用户密钥失败")
+		return
 	}
-	if idx < 0 {
+	if key.Role != "user" {
 		writeErr(w, 404, "这条用户密钥不存在，可能已经被删除")
 		return
 	}
 	if len(parts) > 1 && parts[1] == "key" {
-		writeJSON(w, 200, map[string]any{"key": keys[idx].Key, "key_visible": keys[idx].Key != ""})
+		writeJSON(w, 200, map[string]any{"key": key.Key, "key_visible": key.Key != ""})
 		return
 	}
-	if len(parts) > 1 && parts[1] == "regenerate" {
-		raw := "sk-" + randID(24)
-		if r.Method == http.MethodPost {
-			var b map[string]any
-			_ = json.NewDecoder(r.Body).Decode(&b)
-			if v := strings.TrimSpace(strAny(b["key"], "")); v != "" {
-				raw = v
-			}
-		}
-		var updated UserKey
-		if err := s.store.UpdateAuthKeys(func(current []UserKey) []UserKey {
-			for i := range current {
-				if current[i].ID == id && current[i].Role == "user" {
-					current[i].Key = raw
-					current[i].KeyHash = hashKey(raw)
-					updated = current[i]
-					break
-				}
-			}
-			return current
-		}); err != nil {
-			writeErr(w, http.StatusInternalServerError, "重置用户密钥失败: "+err.Error())
-			return
-		}
-		if updated.ID == "" {
-			writeErr(w, http.StatusNotFound, "这条用户密钥不存在，可能已经被删除")
-			return
-		}
-		writeJSON(w, 200, map[string]any{"item": publicKey(updated), "key": raw, "items": s.publicUserKeys()})
-		return
-	}
-	switch r.Method {
-	case http.MethodDelete:
-		if err := s.store.UpdateAuthKeys(func(current []UserKey) []UserKey {
-			for i := range current {
-				if current[i].ID == id && current[i].Role == "user" {
-					return append(current[:i], current[i+1:]...)
-				}
-			}
-			return current
-		}); err != nil {
-			writeErr(w, http.StatusInternalServerError, "删除用户密钥失败: "+err.Error())
+	regenerate := len(parts) > 1 && parts[1] == "regenerate"
+	if r.Method == http.MethodDelete && !regenerate {
+		if _, err := s.store.db.ExecContext(r.Context(), "DELETE FROM app_auth_keys WHERE role='user' AND key_id="+s.store.bind(1), id); err != nil {
+			writeKeyError(w, err)
 			return
 		}
 		writeJSON(w, 200, map[string]any{"items": s.publicUserKeys()})
-	case http.MethodPost:
-		var b map[string]any
-		if !readBody(w, r, &b) {
-			return
-		}
-		var updated UserKey
-		if err := s.store.UpdateAuthKeys(func(current []UserKey) []UserKey {
-			for i := range current {
-				if current[i].ID != id || current[i].Role != "user" {
-					continue
-				}
-				k := current[i]
-				if v, ok := b["name"]; ok {
-					k.Name = strAny(v, k.Name)
-				}
-				if v, ok := b["enabled"]; ok {
-					k.Enabled = boolAny(v, k.Enabled)
-				}
-				if v := strings.TrimSpace(strAny(b["key"], "")); v != "" {
-					k.Key = v
-					k.KeyHash = hashKey(v)
-				}
-				if v, ok := b["account_tier"]; ok {
-					t := strings.ToLower(strAny(v, "free"))
-					if t != "premium" {
-						t = "free"
-					}
-					k.AccountTier = t
-				}
-				applyQuotaUpdate(&k, b)
-				current[i] = k
-				updated = k
-				break
-			}
-			return current
-		}); err != nil {
-			writeErr(w, http.StatusInternalServerError, "更新用户密钥失败: "+err.Error())
-			return
-		}
-		if updated.ID == "" {
-			writeErr(w, http.StatusNotFound, "这条用户密钥不存在，可能已经被删除")
-			return
-		}
-		writeJSON(w, 200, map[string]any{"item": publicKey(updated), "items": s.publicUserKeys()})
-	default:
-		writeErr(w, 405, "method not allowed")
+		return
 	}
+	if r.Method != http.MethodPost {
+		writeErr(w, 405, "method not allowed")
+		return
+	}
+	var b map[string]any
+	if regenerate {
+		_ = json.NewDecoder(r.Body).Decode(&b)
+	} else if !readBody(w, r, &b) {
+		return
+	}
+	raw := strings.TrimSpace(strAny(b["key"], ""))
+	if regenerate && raw == "" {
+		raw = "sk-" + randID(24)
+	}
+	updated, ok, err := s.store.mutateAuthKey(id, func(k *UserKey) bool {
+		if k.Role != "user" {
+			return false
+		}
+		if raw != "" {
+			k.Key = raw
+			k.KeyHash = hashKey(raw)
+		}
+		if !regenerate {
+			if v, ok := b["name"]; ok {
+				k.Name = strAny(v, k.Name)
+			}
+			if v, ok := b["enabled"]; ok {
+				k.Enabled = boolAny(v, k.Enabled)
+			}
+			if v, ok := b["account_tier"]; ok {
+				tier := strings.ToLower(strAny(v, "free"))
+				if tier != "premium" {
+					tier = "free"
+				}
+				k.AccountTier = tier
+			}
+			applyQuotaUpdate(k, b)
+		}
+		return true
+	})
+	if err != nil {
+		writeKeyError(w, err)
+		return
+	}
+	if !ok {
+		writeErr(w, 404, "这条用户密钥不存在，可能已经被删除")
+		return
+	}
+	result := map[string]any{"item": publicKey(updated), "items": s.publicUserKeys()}
+	if regenerate {
+		result["key"] = raw
+	}
+	writeJSON(w, 200, result)
+}
+
+func writeKeyError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errDuplicateKey) {
+		writeErr(w, 409, errDuplicateKey.Error())
+		return
+	}
+	writeErr(w, 500, "保存用户密钥失败")
 }
 
 func (s *Server) publicUserKeys() []map[string]any {
@@ -434,33 +397,25 @@ func (s *Server) consumeQuota(id string, n int, image bool) bool {
 	if n < 1 {
 		n = 1
 	}
-	consumed := false
-	err := s.store.UpdateAuthKeys(func(keys []UserKey) []UserKey {
-		for i, k := range keys {
-			if k.ID != id {
-				continue
-			}
-			resetPeriods(&k)
-			if image {
-				if !enough(k.ImageDailyQuota, k.ImageDailyUsed, k.ImageDailyUnlimited, n) || !enough(k.ImageMonthlyQuota, k.ImageMonthlyUsed, k.ImageMonthlyUnlimited, n) || !enough(k.ImageTotalQuota, k.ImageTotalUsed, k.ImageTotalUnlimited, n) {
-					return keys
-				}
-				k.ImageDailyUsed += n
-				k.ImageMonthlyUsed += n
-				k.ImageTotalUsed += n
-			} else {
-				if !enough(k.ChatDailyQuota, k.ChatDailyUsed, k.ChatDailyUnlimited, n) || !enough(k.ChatMonthlyQuota, k.ChatMonthlyUsed, k.ChatMonthlyUnlimited, n) || !enough(k.ChatTotalQuota, k.ChatTotalUsed, k.ChatTotalUnlimited, n) {
-					return keys
-				}
-				k.ChatDailyUsed += n
-				k.ChatMonthlyUsed += n
-				k.ChatTotalUsed += n
-			}
-			keys[i] = k
-			consumed = true
-			return keys
+	consumed, err := s.store.mutateQuota(id, func(k *UserKey) bool {
+		if !k.Enabled {
+			return false
 		}
-		return keys
+		if image {
+			if !imageTaskQuotaAvailable(k, n) {
+				return false
+			}
+			updateImageTaskQuota(k, n, false)
+		} else {
+			resetPeriods(k)
+			if !enough(k.ChatDailyQuota, k.ChatDailyUsed, k.ChatDailyUnlimited, n) || !enough(k.ChatMonthlyQuota, k.ChatMonthlyUsed, k.ChatMonthlyUnlimited, n) || !enough(k.ChatTotalQuota, k.ChatTotalUsed, k.ChatTotalUnlimited, n) {
+				return false
+			}
+			k.ChatDailyUsed += n
+			k.ChatMonthlyUsed += n
+			k.ChatTotalUsed += n
+		}
+		return true
 	})
 	if err != nil {
 		log.Printf("storage consume quota: %v", err)
@@ -481,24 +436,15 @@ func (s *Server) refundChat(id *Identity, n int) {
 	s.refundQuota(id.ID, n, false)
 }
 func (s *Server) refundQuota(id string, n int, image bool) {
-	if err := s.store.UpdateAuthKeys(func(keys []UserKey) []UserKey {
-		for i, k := range keys {
-			if k.ID != id {
-				continue
-			}
-			if image {
-				k.ImageDailyUsed = maxInt(0, k.ImageDailyUsed-n)
-				k.ImageMonthlyUsed = maxInt(0, k.ImageMonthlyUsed-n)
-				k.ImageTotalUsed = maxInt(0, k.ImageTotalUsed-n)
-			} else {
-				k.ChatDailyUsed = maxInt(0, k.ChatDailyUsed-n)
-				k.ChatMonthlyUsed = maxInt(0, k.ChatMonthlyUsed-n)
-				k.ChatTotalUsed = maxInt(0, k.ChatTotalUsed-n)
-			}
-			keys[i] = k
-			return keys
+	if _, err := s.store.mutateQuota(id, func(k *UserKey) bool {
+		if image {
+			updateImageTaskQuota(k, n, true)
+		} else {
+			k.ChatDailyUsed = max(0, k.ChatDailyUsed-n)
+			k.ChatMonthlyUsed = max(0, k.ChatMonthlyUsed-n)
+			k.ChatTotalUsed = max(0, k.ChatTotalUsed-n)
 		}
-		return keys
+		return true
 	}); err != nil {
 		log.Printf("storage refund quota: %v", err)
 	}

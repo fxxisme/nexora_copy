@@ -23,13 +23,13 @@ func testAccessToken(t *testing.T, exp int64) string {
 
 func TestAccessTokenNeedsRefresh(t *testing.T) {
 	now := time.Now()
-	if !accessTokenNeedsRefresh(testAccessToken(t, now.Add(time.Hour).Unix())) {
+	if !accountTokenTimes(Account{AccessToken: testAccessToken(t, now.Add(time.Hour).Unix())}).needsRefresh(now) {
 		t.Fatal("token expiring within 24 hours should refresh")
 	}
-	if accessTokenNeedsRefresh(testAccessToken(t, now.Add(48*time.Hour).Unix())) {
+	if accountTokenTimes(Account{AccessToken: testAccessToken(t, now.Add(48*time.Hour).Unix())}).needsRefresh(now) {
 		t.Fatal("token with more than 24 hours left should not refresh")
 	}
-	if accessTokenNeedsRefresh("not-a-jwt") {
+	if accountTokenTimes(Account{AccessToken: "not-a-jwt"}).needsRefresh(now) {
 		t.Fatal("non-JWT token should not trigger preflight refresh")
 	}
 }
@@ -64,15 +64,16 @@ func TestOAuthRefreshPreservesImportedAccountSource(t *testing.T) {
 
 			store := NewStore(t.TempDir())
 			refresh := "old-refresh"
-			items := []Account{{AccessToken: "old-access", RefreshToken: &refresh, SourceType: tc.source, Status: "正常"}}
+			items := []Account{{AccessToken: "old-access", RefreshToken: &refresh, SourceType: tc.source, Status: "active"}}
 			if tc.collision {
-				items = append(items, Account{AccessToken: "new-access", Type: "plus", SourceType: "web", Status: "正常", Quota: 7, Success: 4})
+				items[0].Email = emailIdentityTestPtr("first@example.com")
+				items = append(items, Account{Email: emailIdentityTestPtr("other@example.com"), AccessToken: "new-access", Type: "plus", SourceType: "web", Status: "active", Quota: 7, Success: 4})
 			}
 			if err := store.SaveAccounts(items); err != nil {
 				t.Fatal(err)
 			}
 			s := &Server{store: store}
-			account, err := s.refreshOAuthAccountAt(context.Background(), "old-access", endpoint.URL)
+			account, err := s.refreshObservedOAuth(context.Background(), store.LoadAccounts()[0], endpoint.URL)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -80,10 +81,14 @@ func TestOAuthRefreshPreservesImportedAccountSource(t *testing.T) {
 				t.Fatalf("refreshed account = %+v", account)
 			}
 			stored := store.LoadAccounts()
-			if len(stored) != 1 || stored[0].AccessToken != "new-access" || stored[0].SourceType != tc.source {
+			want := 1
+			if tc.collision {
+				want = 2
+			}
+			if len(stored) != want || stored[0].AccessToken != "new-access" || stored[0].SourceType != tc.source {
 				t.Fatalf("stored accounts = %+v", stored)
 			}
-			if tc.collision && (stored[0].Type != "plus" || stored[0].Quota != 7 || stored[0].Success != 4) {
+			if tc.collision && (stored[0].ID == stored[1].ID || stored[0].Success != 0 || stored[1].Type != "plus" || stored[1].Quota != 7 || stored[1].Success != 4) {
 				t.Fatalf("existing account data lost during token rotation: %+v", stored[0])
 			}
 		})
@@ -111,17 +116,22 @@ func TestOAuthRefreshClassifiesTerminalAndTransientFailures(t *testing.T) {
 			defer endpoint.Close()
 			store := NewStore(t.TempDir())
 			refresh := "refresh-token"
-			if err := store.SaveAccounts([]Account{{AccessToken: "access-token", RefreshToken: &refresh, Status: "正常"}}); err != nil {
+			if err := store.SaveAccounts([]Account{{AccessToken: "access-token", RefreshToken: &refresh, Status: "active"}}); err != nil {
 				t.Fatal(err)
 			}
 			s := &Server{store: store}
-			_, err := s.refreshOAuthAccountAt(context.Background(), "access-token", endpoint.URL)
+			_, err := s.refreshObservedOAuth(context.Background(), store.LoadAccounts()[0], endpoint.URL)
 			var refreshErr *oauthRefreshError
 			if !errors.As(err, &refreshErr) || terminalOAuthRefreshError(err) != tc.terminal {
 				t.Fatalf("oauth failure = %v, terminal want %t", err, tc.terminal)
 			}
-			if account := store.LoadAccounts()[0]; account.Status != "正常" || account.AccessToken != "access-token" {
-				t.Fatalf("oauth failure changed account: %+v", account)
+			issue := rtIssueRetry
+			if tc.terminal {
+				issue = rtIssueInvalid
+			}
+			if account := store.LoadAccounts()[0]; account.Status != "active" || account.AccessToken != "access-token" ||
+				account.RefreshTokenIssue != issue || ptrString(account.RefreshToken) != refresh {
+				t.Fatalf("unexpected account status or RT issue after renewal: %s, %q", account.Status, account.RefreshTokenIssue)
 			}
 		})
 	}
@@ -138,13 +148,13 @@ func TestOAuthRefreshDoesNotOverwriteChangedRefreshToken(t *testing.T) {
 	defer endpoint.Close()
 	store := NewStore(t.TempDir())
 	refresh := "old-refresh"
-	if err := store.SaveAccounts([]Account{{AccessToken: "old-access", RefreshToken: &refresh, Status: "正常"}}); err != nil {
+	if err := store.SaveAccounts([]Account{{AccessToken: "old-access", RefreshToken: &refresh, Status: "active"}}); err != nil {
 		t.Fatal(err)
 	}
 	s := &Server{store: store}
 	result := make(chan error, 1)
 	go func() {
-		_, err := s.refreshOAuthAccountAt(context.Background(), "old-access", endpoint.URL)
+		_, err := s.refreshObservedOAuth(context.Background(), store.LoadAccounts()[0], endpoint.URL)
 		result <- err
 	}()
 	<-started

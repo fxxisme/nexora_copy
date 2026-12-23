@@ -54,3 +54,19 @@ func TestImageTaskSettlementConfirmedOnlyForPersistedResult(t *testing.T) {
 		t.Fatal("persisted result confirmation did not match status and delivered count")
 	}
 }
+
+func TestSettleAdminImageTaskWithoutUserKey(t *testing.T) {
+	store := NewStore(filepath.Join(t.TempDir(), "data"))
+	defer store.Close()
+	if err := store.SaveTasks([]ImageTask{{ID: "task", OwnerID: "admin", Status: "running", ChargedCount: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := store.settleImageTaskWithQuota("admin", "task", "error", "failed", nil, 1)
+	if err != nil || !updated {
+		t.Fatalf("settle admin task: updated=%t err=%v", updated, err)
+	}
+	tasks := store.LoadTasks()
+	if len(tasks) != 1 || tasks[0].Status != "error" || tasks[0].ChargedCount != 0 || !tasks[0].QuotaSettled {
+		t.Fatalf("admin task was not settled: %+v", tasks)
+	}
+}

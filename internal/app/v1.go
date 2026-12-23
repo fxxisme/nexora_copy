@@ -33,14 +33,16 @@ func (s *Server) handleV1Models(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]any{"object": "list", "data": data})
 }
-func (s *Server) imageResult(w http.ResponseWriter, r *http.Request, id *Identity, prompt, model, size, resolution, responseFormat string, n int, isEdit bool, inputs [][]byte) {
+func (s *Server) imageResult(w http.ResponseWriter, r *http.Request, id *Identity, prompt, model, size, resolution, quality, responseFormat string, n int, isEdit bool, inputs [][]byte) {
 	action := "文生图"
 	endpoint := "/v1/images/generations"
 	if isEdit {
 		action = "图生图"
 		endpoint = "/v1/images/edits"
 	}
-	callID := s.logCallStart(id, endpoint, model, action, prompt)
+	r = timedImageRequest(r)
+	requestID := s.logCallStart(r.Context(), id, endpoint, model, action, prompt)
+	defer s.finishPendingCall(requestID)
 	if n < 1 {
 		n = 1
 	}
@@ -48,60 +50,50 @@ func (s *Server) imageResult(w http.ResponseWriter, r *http.Request, id *Identit
 		n = 4
 	}
 	if err := s.checkContent(prompt); err != nil {
-		s.logCallFailure(callID, endpoint, model, action, err, nil)
-		writeImageErr(w, 400, err.Error())
+		s.logCallFailure(requestID, endpoint, model, action, err, nil)
+		writeV1RequestError(w, r, v1ContentRejected)
 		return
 	}
 	if !s.consumeImage(id, n) {
 		err := fmt.Errorf("画图额度不足")
-		s.logCallFailure(callID, endpoint, model, action, err, nil)
-		writeImageErr(w, 402, err.Error())
+		s.logCallFailure(requestID, endpoint, model, action, err, nil)
+		writeV1RequestError(w, r, v1ImageQuota)
 		return
 	}
 	refs := inputs
-	ctx, cancel := context.WithTimeout(r.Context(), s.imageRequestTimeout())
-	defer cancel()
-	proxyTracker := &imageProxyTracker{}
-	ctx = withImageProxyTracker(ctx, proxyTracker)
+	ctx := r.Context()
+	prompt = appendImageQualityPrompt(prompt, quality)
 	items, err := s.generateImagesWithPool(ctx, prompt, model, size, resolution, refs, n)
 	if err != nil {
 		s.refundImage(id, n)
-		failFields := map[string]any{"n": n}
-		if p := proxyTracker.String(); p != "" {
-			failFields["proxy"] = p
-		}
-		s.logCallFailure(callID, endpoint, model, action, err, failFields)
-		writeImageErr(w, 502, err.Error())
+		s.logCallFailure(requestID, endpoint, model, action, err, map[string]any{"n": n})
+		writeImageGenerationError(w, err)
 		return
 	}
+	imageUsages := make([]map[string]any, 0, n)
 	data, saveErr := collectSavedImageResults(items, n, func(result upstreamImageResult) (map[string]any, error) {
-		rel, url, err := s.saveImage(r, result.Bytes)
+		stored, err := s.storeOwnedImageResult(r.Context(), s.baseURL(r), result, id, isEdit)
 		if err != nil {
 			return nil, err
 		}
-		s.recordOwner(id, rel)
-		s.recordPrompt(rel, prompt, isEdit)
-		item := map[string]any{"url": url, "revised_prompt": firstNonEmpty(result.RevisedPrompt, prompt)}
+		defer imageStage(r.Context(), "result_ms")()
+		item := map[string]any{"url": stored.URL, "revised_prompt": firstNonEmpty(result.RevisedPrompt, prompt)}
 		if responseFormat == "b64_json" || responseFormat == "" {
-			item["b64_json"] = base64.StdEncoding.EncodeToString(result.Bytes)
+			item["b64_json"] = base64.StdEncoding.EncodeToString(stored.Data)
 		}
+		imageUsages = append(imageUsages, imageUsageOrEstimate(result.Usage, prompt, model, size, resolution, refs, result.Bytes))
 		return item, nil
 	})
 	s.refundImage(id, n-len(data))
 	if len(data) == 0 {
-		status := http.StatusInternalServerError
 		if saveErr == nil {
 			saveErr = errNoImageGenerated
-			status = http.StatusBadGateway
 		}
-		s.logCallFailure(callID, endpoint, model, action, saveErr, map[string]any{"n": n})
-		writeImageErr(w, status, saveErr.Error())
+		s.logCallFailure(requestID, endpoint, model, action, saveErr, map[string]any{"n": n})
+		writeImageGenerationError(w, saveErr)
 		return
 	}
 	logFields := map[string]any{"n": n, "image_count": len(data)}
-	if p := proxyTracker.String(); p != "" {
-		logFields["proxy"] = p
-	}
 	if len(data) < n {
 		logFields["status"] = "partial_success"
 		logFields["failed_count"] = n - len(data)
@@ -109,15 +101,91 @@ func (s *Server) imageResult(w http.ResponseWriter, r *http.Request, id *Identit
 			logFields["error"] = saveErr.Error()
 		}
 	}
-	s.logCallSuccess(callID, endpoint, model, action, logFields)
-	writeJSON(w, 200, map[string]any{"created": time.Now().Unix(), "data": data})
+	s.logCallSuccess(requestID, endpoint, model, action, logFields)
+	response := map[string]any{"created": time.Now().Unix(), "data": data}
+	if usage := aggregateImageUsage(imageUsages); usage != nil {
+		for _, item := range imageUsages {
+			if boolAny(item["estimated"], false) {
+				response["usage_estimated"] = true
+				response["usage_estimation_method"] = imageUsageEstimateMethod
+				response["usage_text_tokenizer"] = strAny(item["text_tokenizer"], "")
+				break
+			}
+		}
+		if official := officialImageUsage(usage); official != nil {
+			response["usage"] = official
+		}
+	}
+	writeJSON(w, 200, response)
+}
+
+func aggregateImageUsage(usages []map[string]any) map[string]any {
+	if len(usages) == 0 {
+		return nil
+	}
+	for _, usage := range usages {
+		if len(usage) == 0 {
+			return nil
+		}
+	}
+	if len(usages) == 1 {
+		return usages[0]
+	}
+	result := map[string]any{}
+	for _, key := range []string{"input_tokens", "output_tokens", "total_tokens", "prompt_tokens", "completion_tokens"} {
+		if sum, ok := sumImageUsageField(usages, key); ok {
+			result[key] = sum
+		}
+	}
+	for _, detailKey := range []string{"input_tokens_details", "output_tokens_details", "prompt_tokens_details", "completion_tokens_details"} {
+		details := map[string]any{}
+		for _, field := range []string{"cached_tokens", "reasoning_tokens", "text_tokens", "image_tokens"} {
+			all := make([]map[string]any, 0, len(usages))
+			for _, usage := range usages {
+				detail, _ := usage[detailKey].(map[string]any)
+				all = append(all, detail)
+			}
+			if sum, ok := sumImageUsageField(all, field); ok {
+				details[field] = sum
+			}
+		}
+		if len(details) > 0 {
+			result[detailKey] = details
+		}
+	}
+	if len(result) == 0 {
+		return nil
+	}
+	return result
+}
+
+func sumImageUsageField(usages []map[string]any, field string) (int, bool) {
+	sum := 0
+	for _, usage := range usages {
+		if usage == nil {
+			return 0, false
+		}
+		value, ok := usage[field]
+		if !ok {
+			return 0, false
+		}
+		count := intAny(value, -1)
+		if count < 0 {
+			return 0, false
+		}
+		sum += count
+	}
+	return sum, true
 }
 
 func collectSavedImageResults(items []upstreamImageResult, limit int, save func(upstreamImageResult) (map[string]any, error)) ([]map[string]any, error) {
 	data := make([]map[string]any, 0, min(len(items), limit))
-	for _, result := range items {
+	for i, result := range items {
 		if len(data) >= limit {
 			break
+		}
+		if result.outputNumber == 0 {
+			result.outputNumber = i + 1
 		}
 		item, err := save(result)
 		if err != nil {
@@ -138,6 +206,7 @@ func (s *Server) handleV1ImagesGenerations(w http.ResponseWriter, r *http.Reques
 		N              int    `json:"n"`
 		Size           string `json:"size"`
 		Resolution     string `json:"resolution"`
+		Quality        string `json:"quality"`
 		ResponseFormat string `json:"response_format"`
 		Stream         bool   `json:"stream"`
 	}
@@ -145,29 +214,58 @@ func (s *Server) handleV1ImagesGenerations(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if strings.TrimSpace(b.Prompt) == "" {
-		writeImageErr(w, 400, "prompt is required")
+		writeV1RequestError(w, r, v1MissingPrompt)
 		return
 	}
 	if b.Model == "" {
 		b.Model = "gpt-image-2"
 	}
 	if b.Stream {
-		s.imageResultStream(w, r, id, b.Prompt, b.Model, b.Size, b.Resolution, b.N, false, nil)
+		s.imageResultStream(w, r, id, b.Prompt, b.Model, b.Size, b.Resolution, b.Quality, b.N, false, nil)
 		return
 	}
-	s.imageResult(w, r, id, b.Prompt, b.Model, b.Size, b.Resolution, b.ResponseFormat, b.N, false, nil)
+	s.imageResult(w, r, id, b.Prompt, b.Model, b.Size, b.Resolution, b.Quality, b.ResponseFormat, b.N, false, nil)
 }
 func (s *Server) handleV1ImagesEdits(w http.ResponseWriter, r *http.Request) {
 	id, ok := s.requireIdentity(w, r)
 	if !ok {
 		return
 	}
+	r = timedImageRequest(r.WithContext(s.withImageRetryPolicy(r.Context())))
+	finishInput := imageStage(r.Context(), "input_ms")
 	parsed, err := parseImageEditRequest(r)
+	finishInput()
 	if err != nil {
-		writeImageErr(w, 400, err.Error())
+		detail := imageEditInputErrorDetails(err)
+		var inputErr *imageURLInputError
+		if errors.As(err, &inputErr) && s.logSvc != nil {
+			// Reference fetching precedes imageResult and its normal call log.
+			requestID, fields := callLogDetail(r.Context(), id, "/v1/images/edits", parsed.Model, "图生图")
+			fields["status"] = "failed"
+			fields["error"], fields["error_code"] = inputErr.Error(), detail.Code
+			fields["duration_ms"] = imageTimingFrom(r.Context()).write(fields)
+			var fetchErr *imageURLFetchError
+			if errors.As(inputErr, &fetchErr) && fetchErr.dns != nil {
+				fields["dns_reason"] = fetchErr.dns.reason
+				fields["dns_attempts"] = fetchErr.dns.attempts
+				fields["dns_duration_ms"] = fetchErr.dns.elapsed.Milliseconds()
+			}
+			s.logSvc.addWithID(requestID, "call", "图生图失败", fields)
+		}
+		detail.write(w)
 		return
 	}
-	s.imageResult(w, r, id, parsed.Prompt, parsed.Model, parsed.Size, parsed.Resolution, parsed.ResponseFormat, parsed.N, true, parsed.Inputs)
+	if len(parsed.Markup) > 0 {
+		parsed.Inputs, err = applyImageMarkup(parsed.Inputs, parsed.Markup)
+		if err != nil {
+			detail := imageEditInputErrorDetails(err)
+			detail.Param, detail.Message = "markup", "请提供与首张参考图尺寸一致、含透明区域的 PNG 标注图"
+			detail.write(w)
+			return
+		}
+		parsed.Prompt += "\n\nThe first reference image contains markup overlaid on the source. Use the markup only to guide the edit; do not reproduce annotation marks in the final image."
+	}
+	s.imageResult(w, r, id, parsed.Prompt, parsed.Model, parsed.Size, parsed.Resolution, parsed.Quality, parsed.ResponseFormat, parsed.N, true, parsed.Inputs)
 }
 func (s *Server) handleV1ChatCompletions(w http.ResponseWriter, r *http.Request) {
 	id, ok := s.requireIdentity(w, r)
@@ -178,25 +276,29 @@ func (s *Server) handleV1ChatCompletions(w http.ResponseWriter, r *http.Request)
 	if !readBody(w, r, &b) {
 		return
 	}
-	if isImageChatRequest(b) {
+	image := isImageChatRequest(b)
+	r = classifyChatTrace(w, r, image)
+	if image {
 		s.handleV1ChatImageCompletion(w, r, id, b)
 		return
 	}
 	model := strAny(b["model"], "auto")
 	messages, err := s.chatCompletionMessages(b)
 	if err != nil {
-		writeErr(w, 400, err.Error())
+		writeV1RequestError(w, r, v1InvalidInput)
 		return
 	}
 	requestText := extractPrompt(b)
-	callID := s.logCallStart(id, "/v1/chat/completions", model, "文本生成", requestText)
+	requestID := s.logCallStart(r.Context(), id, "/v1/chat/completions", model, "文本生成", requestText)
+	defer s.finishPendingCall(requestID)
 	if err := s.checkContent(requestText); err != nil {
-		s.logCallFailure(callID, "/v1/chat/completions", model, "文本生成", err, nil)
-		writeErr(w, 400, err.Error())
+		s.logCallFailure(requestID, "/v1/chat/completions", model, "文本生成", err, nil)
+		writeV1RequestError(w, r, v1ContentRejected)
 		return
 	}
 	if !s.consumeChat(id, 1) {
-		writeErr(w, 402, "对话额度不足")
+		s.logCallFailure(requestID, "/v1/chat/completions", model, "文本生成", errors.New("对话额度不足"), nil)
+		writeV1RequestError(w, r, v1ChatQuota)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
@@ -241,16 +343,21 @@ func (s *Server) handleV1ChatCompletions(w http.ResponseWriter, r *http.Request)
 		}
 		if err := <-errs; err != nil {
 			s.refundChat(id, 1)
-			s.logCallFailure(callID, "/v1/chat/completions", model, "文本生成", err, nil)
-			sse(w, map[string]any{"error": map[string]any{"message": err.Error(), "type": "upstream_error"}})
-		} else {
-			s.logCallSuccess(callID, "/v1/chat/completions", model, "文本生成", map[string]any{"stream": true})
+			s.logCallFailure(requestID, "/v1/chat/completions", model, "文本生成", err, map[string]any{"stream": true})
+			sse(w, textErrorDetails(err).payload())
+			sseDone(w)
+			return
 		}
 		parsedToolCalls := parseToolCalls(full)
-		toolCalls := openAIToolCallsFromText(full, b["tools"])
 		if err := validateToolChoice(parsedToolCalls, b["tools"], b["tool_choice"]); err != nil {
-			sse(w, map[string]any{"error": map[string]any{"message": err.Error(), "type": "invalid_tool_choice"}})
+			s.refundChat(id, 1)
+			s.logCallFailure(requestID, "/v1/chat/completions", model, "文本生成", err, map[string]any{"stream": true})
+			sse(w, v1InvalidToolChoice.payload())
+			sseDone(w)
+			return
 		}
+		s.logCallSuccess(requestID, "/v1/chat/completions", model, "文本生成", map[string]any{"stream": true})
+		toolCalls := openAIToolCallsFromText(full, b["tools"])
 		if len(toolCalls) > 0 {
 			if !sentRole {
 				sse(w, map[string]any{"id": cid, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model, "choices": []any{map[string]any{"index": 0, "delta": map[string]any{"role": "assistant", "content": nil}, "finish_reason": nil}}})
@@ -267,15 +374,15 @@ func (s *Server) handleV1ChatCompletions(w http.ResponseWriter, r *http.Request)
 	content, err := s.collectTextWithRetry(ctx, messages, model)
 	if err != nil {
 		s.refundChat(id, 1)
-		s.logCallFailure(callID, "/v1/chat/completions", model, "文本生成", err, nil)
-		writeErr(w, 502, err.Error())
+		s.logCallFailure(requestID, "/v1/chat/completions", model, "文本生成", err, nil)
+		textErrorDetails(err).write(w)
 		return
 	}
 	parsedToolCalls := parseToolCalls(content)
 	if err := validateToolChoice(parsedToolCalls, b["tools"], b["tool_choice"]); err != nil {
 		s.refundChat(id, 1)
-		s.logCallFailure(callID, "/v1/chat/completions", model, "文本生成", err, nil)
-		writeErr(w, 422, err.Error())
+		s.logCallFailure(requestID, "/v1/chat/completions", model, "文本生成", err, nil)
+		writeV1RequestError(w, r, v1InvalidToolChoice)
 		return
 	}
 	toolCalls := openAIToolCallsFromText(content, b["tools"])
@@ -283,22 +390,28 @@ func (s *Server) handleV1ChatCompletions(w http.ResponseWriter, r *http.Request)
 	if len(toolCalls) > 0 || (toolsListNonEmpty(b["tools"]) && containsToolMarkup(content)) {
 		cleanContent = stripToolMarkup(content)
 	}
-	s.logCallSuccess(callID, "/v1/chat/completions", model, "文本生成", map[string]any{"completion_tokens": approxTokens(cleanContent)})
+	s.logCallSuccess(requestID, "/v1/chat/completions", model, "文本生成", map[string]any{"completion_tokens": approxTokens(cleanContent)})
 	pt, ct := countMessageTokens(messages), approxTokens(cleanContent)
 	writeJSON(w, 200, map[string]any{"id": "chatcmpl-" + randID(8), "object": "chat.completion", "created": time.Now().Unix(), "model": model, "choices": []any{map[string]any{"index": 0, "message": chatCompletionMessage(cleanContent, toolCalls), "finish_reason": chatCompletionFinishReason(toolCalls)}}, "usage": map[string]any{"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}})
 }
 func (s *Server) handleV1ChatImageCompletion(w http.ResponseWriter, r *http.Request, id *Identity, b map[string]any) {
+	const endpoint = "/v1/chat/completions"
+	const action = "对话生图"
 	model := strAny(b["model"], "gpt-image-2")
 	if strings.TrimSpace(model) == "" || !isSupportedImageModel(model) {
 		model = "gpt-image-2"
 	}
 	prompt := extractChatPrompt(b)
 	if strings.TrimSpace(prompt) == "" {
-		writeErr(w, 400, "prompt is required")
+		writeV1RequestError(w, r, v1MissingPrompt)
 		return
 	}
+	r = timedImageRequest(r)
+	requestID := s.logCallStart(r.Context(), id, endpoint, model, action, prompt)
+	defer s.finishPendingCall(requestID)
 	if err := s.checkContent(prompt); err != nil {
-		writeErr(w, 400, err.Error())
+		s.logCallFailure(requestID, endpoint, model, action, err, nil)
+		writeV1RequestError(w, r, v1ContentRejected)
 		return
 	}
 	n := intAny(b["n"], 1)
@@ -309,39 +422,50 @@ func (s *Server) handleV1ChatImageCompletion(w http.ResponseWriter, r *http.Requ
 		n = 4
 	}
 	if !s.consumeImage(id, n) {
-		writeErr(w, 402, "画图额度不足")
+		err := fmt.Errorf("画图额度不足")
+		s.logCallFailure(requestID, endpoint, model, action, err, nil)
+		writeV1RequestError(w, r, v1ImageQuota)
 		return
 	}
 	size := strAny(b["size"], "")
 	resolution := strAny(b["resolution"], "")
-	ctx, cancel := context.WithTimeout(r.Context(), s.imageRequestTimeout())
-	defer cancel()
+	quality := strAny(b["quality"], "")
+	ctx := r.Context()
 	refs := extractChatImages(b)
+	prompt = appendImageQualityPrompt(prompt, quality)
 	items, err := s.generateImagesWithPool(ctx, prompt, model, size, resolution, refs, n)
 	if err != nil {
 		s.refundImage(id, n)
-		writeErr(w, 502, err.Error())
+		s.logCallFailure(requestID, endpoint, model, action, err, map[string]any{"n": n})
+		writeImageGenerationError(w, err)
 		return
 	}
 	data, saveErr := collectSavedImageResults(items, n, func(result upstreamImageResult) (map[string]any, error) {
-		rel, url, err := s.saveImage(r, result.Bytes)
+		stored, err := s.storeOwnedImageResult(r.Context(), s.baseURL(r), result, id, len(refs) > 0)
 		if err != nil {
 			return nil, err
 		}
-		s.recordOwner(id, rel)
-		s.recordPrompt(rel, prompt, len(refs) > 0)
-		return map[string]any{"url": url, "b64_json": base64.StdEncoding.EncodeToString(result.Bytes), "revised_prompt": firstNonEmpty(result.RevisedPrompt, prompt)}, nil
+		defer imageStage(r.Context(), "result_ms")()
+		return map[string]any{"url": stored.URL, "b64_json": base64.StdEncoding.EncodeToString(stored.Data), "revised_prompt": firstNonEmpty(result.RevisedPrompt, prompt)}, nil
 	})
 	s.refundImage(id, n-len(data))
 	if len(data) == 0 {
-		status := http.StatusInternalServerError
 		if saveErr == nil {
 			saveErr = errNoImageGenerated
-			status = http.StatusBadGateway
 		}
-		writeErr(w, status, saveErr.Error())
+		s.logCallFailure(requestID, endpoint, model, action, saveErr, map[string]any{"n": n})
+		writeImageGenerationError(w, saveErr)
 		return
 	}
+	logFields := map[string]any{"n": n, "image_count": len(data)}
+	if len(data) < n {
+		logFields["status"] = "partial_success"
+		logFields["failed_count"] = n - len(data)
+		if saveErr != nil {
+			logFields["error"] = saveErr.Error()
+		}
+	}
+	s.logCallSuccess(requestID, endpoint, model, action, logFields)
 	content := buildChatImageMarkdown(data)
 	if boolAny(b["stream"], false) {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -366,52 +490,60 @@ func (s *Server) handleV1Responses(w http.ResponseWriter, r *http.Request) {
 	}
 	model := strAny(b["model"], "auto")
 	requestText := extractPrompt(b)
-	callID := s.logCallStart(id, "/v1/responses", model, "Responses", requestText)
-	if hasResponseImageGenerationTool(b) {
-		s.handleV1ResponseImage(w, r, id, b, callID)
+	image := hasResponseImageGenerationTool(b)
+	r = classifyChatTrace(w, r, image)
+	if image {
+		requestText = extractResponsePrompt(b["input"])
+		r = timedImageRequest(r)
+	}
+	requestID := s.logCallStart(r.Context(), id, "/v1/responses", model, "Responses", requestText)
+	defer s.finishPendingCall(requestID)
+	if image {
+		s.handleV1ResponseImage(w, r, id, b, requestID)
 		return
 	}
 	if !s.consumeChat(id, 1) {
-		writeErr(w, 402, "对话额度不足")
+		s.logCallFailure(requestID, "/v1/responses", model, "Responses", errors.New("对话额度不足"), nil)
+		writeV1RequestError(w, r, v1ChatQuota)
 		return
 	}
 	messages, err := s.responseMessagesFromBody(b)
 	if err != nil {
 		s.refundChat(id, 1)
-		s.logCallFailure(callID, "/v1/responses", model, "Responses", err, nil)
-		writeErr(w, 400, err.Error())
+		s.logCallFailure(requestID, "/v1/responses", model, "Responses", err, nil)
+		writeV1RequestError(w, r, v1InvalidInput)
 		return
 	}
 	requestText = messagesPlainText(messages)
 	if err := s.checkContent(requestText); err != nil {
 		s.refundChat(id, 1)
-		s.logCallFailure(callID, "/v1/responses", model, "Responses", err, nil)
-		writeErr(w, 400, err.Error())
+		s.logCallFailure(requestID, "/v1/responses", model, "Responses", err, nil)
+		writeV1RequestError(w, r, v1ContentRejected)
 		return
 	}
 	if boolAny(b["stream"], false) {
-		s.streamResponseEvents(w, r, id, messages, model, b["tools"], b["tool_choice"], callID)
+		s.streamResponseEvents(w, r, id, messages, model, b["tools"], b["tool_choice"], requestID)
 		return
 	}
 	content, err := s.collectUpstreamText(r, messages, model)
 	if err != nil {
 		s.refundChat(id, 1)
-		s.logCallFailure(callID, "/v1/responses", model, "Responses", err, nil)
-		writeErr(w, 502, err.Error())
+		s.logCallFailure(requestID, "/v1/responses", model, "Responses", err, nil)
+		textErrorDetails(err).write(w)
 		return
 	}
 	parsedToolCalls := parseToolCalls(content)
 	if err := validateToolChoice(parsedToolCalls, b["tools"], b["tool_choice"]); err != nil {
 		s.refundChat(id, 1)
-		s.logCallFailure(callID, "/v1/responses", model, "Responses", err, nil)
-		writeErr(w, 422, err.Error())
+		s.logCallFailure(requestID, "/v1/responses", model, "Responses", err, nil)
+		writeV1RequestError(w, r, v1InvalidToolChoice)
 		return
 	}
 	cleanContent := content
 	if len(parsedToolCalls) > 0 || (toolsListNonEmpty(b["tools"]) && containsToolMarkup(content)) {
 		cleanContent = stripToolMarkup(content)
 	}
-	s.logCallSuccess(callID, "/v1/responses", model, "Responses", map[string]any{"output_tokens": approxTokens(cleanContent)})
+	s.logCallSuccess(requestID, "/v1/responses", model, "Responses", map[string]any{"output_tokens": approxTokens(cleanContent)})
 	out := []map[string]any{}
 	if strings.TrimSpace(cleanContent) != "" || len(parsedToolCalls) == 0 {
 		out = append(out, responseTextOutputItem(cleanContent, "", "completed"))
@@ -434,48 +566,51 @@ func (s *Server) handleV1Messages(w http.ResponseWriter, r *http.Request) {
 	}
 	model := strAny(b["model"], "auto")
 	requestText := extractPrompt(b)
-	callID := s.logCallStart(id, "/v1/messages", model, "Messages", requestText)
+	requestID := s.logCallStart(r.Context(), id, "/v1/messages", model, "Messages", requestText)
+	defer s.finishPendingCall(requestID)
 	if !s.consumeChat(id, 1) {
-		writeErr(w, 402, "对话额度不足")
+		s.logCallFailure(requestID, "/v1/messages", model, "Messages", errors.New("对话额度不足"), nil)
+		writeV1RequestError(w, r, v1ChatQuota)
 		return
 	}
 	messages, err := s.anthropicMessagesFromBody(b)
 	if err != nil {
 		s.refundChat(id, 1)
-		s.logCallFailure(callID, "/v1/messages", model, "Messages", err, nil)
-		writeErr(w, 400, err.Error())
+		s.logCallFailure(requestID, "/v1/messages", model, "Messages", err, nil)
+		writeV1RequestError(w, r, v1InvalidInput)
 		return
 	}
 	requestText = messagesPlainText(messages)
 	if err := s.checkContent(requestText); err != nil {
 		s.refundChat(id, 1)
-		s.logCallFailure(callID, "/v1/messages", model, "Messages", err, nil)
-		writeErr(w, 400, err.Error())
+		s.logCallFailure(requestID, "/v1/messages", model, "Messages", err, nil)
+		writeV1RequestError(w, r, v1ContentRejected)
 		return
 	}
 	if boolAny(b["stream"], false) {
-		s.streamAnthropicEvents(w, r, id, messages, model, b["tools"], b["tool_choice"], callID)
+		s.streamAnthropicEvents(w, r, id, messages, model, b["tools"], b["tool_choice"], requestID)
 		return
 	}
 	content, err := s.collectUpstreamText(r, messages, model)
 	if err != nil {
 		s.refundChat(id, 1)
-		s.logCallFailure(callID, "/v1/messages", model, "Messages", err, nil)
-		writeErr(w, 502, err.Error())
+		s.logCallFailure(requestID, "/v1/messages", model, "Messages", err, nil)
+		detail := textErrorDetails(err)
+		writeJSON(w, detail.Status, detail.messagesPayload())
 		return
 	}
 	parsedToolCalls := parseToolCalls(content)
 	if err := validateToolChoice(parsedToolCalls, b["tools"], b["tool_choice"]); err != nil {
 		s.refundChat(id, 1)
-		s.logCallFailure(callID, "/v1/messages", model, "Messages", err, nil)
-		writeErr(w, 422, err.Error())
+		s.logCallFailure(requestID, "/v1/messages", model, "Messages", err, nil)
+		writeV1RequestError(w, r, v1InvalidToolChoice)
 		return
 	}
-	s.logCallSuccess(callID, "/v1/messages", model, "Messages", map[string]any{"output_tokens": approxTokens(stripToolMarkup(content))})
+	s.logCallSuccess(requestID, "/v1/messages", model, "Messages", map[string]any{"output_tokens": approxTokens(stripToolMarkup(content))})
 	blocks, stopReason := anthropicContentBlocks(content, b["tools"])
 	writeJSON(w, 200, map[string]any{"id": "msg_" + randID(8), "type": "message", "role": "assistant", "model": model, "content": blocks, "stop_reason": stopReason, "stop_sequence": nil, "usage": map[string]any{"input_tokens": approxTokens(requestText), "output_tokens": approxTokens(content)}})
 }
-func (s *Server) handleV1ResponseImage(w http.ResponseWriter, r *http.Request, id *Identity, b map[string]any, callID string) {
+func (s *Server) handleV1ResponseImage(w http.ResponseWriter, r *http.Request, id *Identity, b map[string]any, requestID string) {
 	model := strAny(b["model"], "gpt-image-2")
 	if strings.TrimSpace(model) == "" || !isSupportedImageModel(model) {
 		model = "gpt-image-2"
@@ -483,17 +618,18 @@ func (s *Server) handleV1ResponseImage(w http.ResponseWriter, r *http.Request, i
 	prompt := extractResponsePrompt(b["input"])
 	if prompt == "" {
 		err := fmt.Errorf("input text is required")
-		s.logCallFailure(callID, "/v1/responses", model, "Responses", err, nil)
-		writeErr(w, 400, err.Error())
+		s.logCallFailure(requestID, "/v1/responses", model, "Responses", err, nil)
+		writeV1RequestError(w, r, v1MissingInput)
 		return
 	}
 	if err := s.checkContent(prompt); err != nil {
-		s.logCallFailure(callID, "/v1/responses", model, "Responses", err, nil)
-		writeErr(w, 400, err.Error())
+		s.logCallFailure(requestID, "/v1/responses", model, "Responses", err, nil)
+		writeV1RequestError(w, r, v1ContentRejected)
 		return
 	}
 	if !s.consumeImage(id, 1) {
-		writeErr(w, 402, "画图额度不足")
+		s.logCallFailure(requestID, "/v1/responses", model, "Responses", errors.New("画图额度不足"), nil)
+		writeV1RequestError(w, r, v1ImageQuota)
 		return
 	}
 	refs := extractResponseImages(b["input"])
@@ -501,34 +637,33 @@ func (s *Server) handleV1ResponseImage(w http.ResponseWriter, r *http.Request, i
 	if len(refs) == 0 {
 		size = "1:1"
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), s.imageRequestTimeout())
-	defer cancel()
+	ctx := r.Context()
 	items, err := s.generateImageWithPool(ctx, prompt, model, size, "", refs)
 	if err != nil {
 		s.refundImage(id, 1)
-		s.logCallFailure(callID, "/v1/responses", model, "Responses", err, nil)
-		writeErr(w, 502, err.Error())
+		s.logCallFailure(requestID, "/v1/responses", model, "Responses", err, nil)
+		writeImageGenerationError(w, err)
 		return
 	}
 	data := []map[string]any{}
 	for _, result := range items {
-		rel, url, err := s.saveImage(r, result.Bytes)
+		stored, err := s.storeOwnedImageResult(r.Context(), s.baseURL(r), result, id, len(refs) > 0)
 		if err != nil {
 			s.refundImage(id, 1)
-			s.logCallFailure(callID, "/v1/responses", model, "Responses", err, nil)
-			writeErr(w, 500, err.Error())
+			s.logCallFailure(requestID, "/v1/responses", model, "Responses", err, nil)
+			writeImageGenerationError(w, err)
 			return
 		}
-		s.recordOwner(id, rel)
-		s.recordPrompt(rel, prompt, len(refs) > 0)
-		data = append(data, map[string]any{"url": url, "b64_json": base64.StdEncoding.EncodeToString(result.Bytes), "revised_prompt": firstNonEmpty(result.RevisedPrompt, prompt)})
+		endResult := imageStage(r.Context(), "result_ms")
+		data = append(data, map[string]any{"url": stored.URL, "b64_json": base64.StdEncoding.EncodeToString(stored.Data), "revised_prompt": firstNonEmpty(result.RevisedPrompt, prompt)})
+		endResult()
 		break
 	}
 	respID := "resp_" + randID(8)
 	created := time.Now().Unix()
 	out := responseImageOutputItems(prompt, data)
 	if boolAny(b["stream"], false) {
-		s.logCallSuccess(callID, "/v1/responses", model, "Responses", map[string]any{"stream": true, "image_count": len(out)})
+		s.logCallSuccess(requestID, "/v1/responses", model, "Responses", map[string]any{"stream": true, "image_count": len(out)})
 		w.Header().Set("Content-Type", "text/event-stream")
 		sse(w, responseCreatedEvent(respID, model, created))
 		sse(w, responseInProgressEvent(respID, model, created))
@@ -541,11 +676,11 @@ func (s *Server) handleV1ResponseImage(w http.ResponseWriter, r *http.Request, i
 		sseDone(w)
 		return
 	}
-	s.logCallSuccess(callID, "/v1/responses", model, "Responses", map[string]any{"image_count": len(out)})
+	s.logCallSuccess(requestID, "/v1/responses", model, "Responses", map[string]any{"image_count": len(out)})
 	writeJSON(w, 200, responseCompletedEvent(respID, model, created, out)["response"])
 }
 
-func (s *Server) streamResponseEvents(w http.ResponseWriter, r *http.Request, id *Identity, messages []map[string]any, model string, tools any, toolChoice any, callID string) {
+func (s *Server) streamResponseEvents(w http.ResponseWriter, r *http.Request, id *Identity, messages []map[string]any, model string, tools any, toolChoice any, requestID string) {
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
 	defer cancel()
 	events, errs := s.streamTextWithRetry(ctx, messages, model, "", "")
@@ -584,28 +719,22 @@ func (s *Server) streamResponseEvents(w http.ResponseWriter, r *http.Request, id
 	}
 	if err := <-errs; err != nil {
 		s.refundChat(id, 1)
-		s.logCallFailure(callID, "/v1/responses", model, "Responses", err, map[string]any{"stream": true})
-		failed := responseFailedEvent(respID, model, created, err.Error())
-		sse(w, failed)
-		sse(w, map[string]any{"type": "response.done", "response": failed["response"]})
-		sseDone(w)
+		s.logCallFailure(requestID, "/v1/responses", model, "Responses", err, map[string]any{"stream": true})
+		writeResponseFailure(w, respID, model, created, textErrorDetails(err))
 		return
 	}
 	parsedToolCalls := parseToolCalls(full)
 	if err := validateToolChoice(parsedToolCalls, tools, toolChoice); err != nil {
 		s.refundChat(id, 1)
-		s.logCallFailure(callID, "/v1/responses", model, "Responses", err, map[string]any{"stream": true})
-		failed := responseFailedEvent(respID, model, created, err.Error())
-		sse(w, failed)
-		sse(w, map[string]any{"type": "response.done", "response": failed["response"]})
-		sseDone(w)
+		s.logCallFailure(requestID, "/v1/responses", model, "Responses", err, map[string]any{"stream": true})
+		writeResponseFailure(w, respID, model, created, v1InvalidToolChoice)
 		return
 	}
 	cleanContent := full
 	if len(parsedToolCalls) > 0 || (toolsListNonEmpty(tools) && containsToolMarkup(full)) {
 		cleanContent = stripToolMarkup(full)
 	}
-	s.logCallSuccess(callID, "/v1/responses", model, "Responses", map[string]any{"stream": true, "output_tokens": approxTokens(cleanContent)})
+	s.logCallSuccess(requestID, "/v1/responses", model, "Responses", map[string]any{"stream": true, "output_tokens": approxTokens(cleanContent)})
 	out := []map[string]any{}
 	outputIndex := 0
 	if textOpened || strings.TrimSpace(cleanContent) != "" || len(parsedToolCalls) == 0 {
@@ -635,7 +764,7 @@ func (s *Server) streamResponseEvents(w http.ResponseWriter, r *http.Request, id
 	sseDone(w)
 }
 
-func (s *Server) streamAnthropicEvents(w http.ResponseWriter, r *http.Request, id *Identity, messages []map[string]any, model string, tools any, toolChoice any, callID string) {
+func (s *Server) streamAnthropicEvents(w http.ResponseWriter, r *http.Request, id *Identity, messages []map[string]any, model string, tools any, toolChoice any, requestID string) {
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
 	defer cancel()
 	events, errs := s.streamTextWithRetry(ctx, messages, model, "", "")
@@ -680,18 +809,18 @@ func (s *Server) streamAnthropicEvents(w http.ResponseWriter, r *http.Request, i
 	}
 	if err := <-errs; err != nil {
 		s.refundChat(id, 1)
-		s.logCallFailure(callID, "/v1/messages", model, "Messages", err, map[string]any{"stream": true})
-		sseEvent(w, "error", map[string]any{"type": "error", "error": map[string]any{"type": "upstream_error", "message": err.Error()}})
+		s.logCallFailure(requestID, "/v1/messages", model, "Messages", err, map[string]any{"stream": true})
+		sseEvent(w, "error", textErrorDetails(err).messagesPayload())
 		return
 	}
 	parsedToolCalls := parseToolCalls(current)
 	if err := validateToolChoice(parsedToolCalls, tools, toolChoice); err != nil {
 		s.refundChat(id, 1)
-		s.logCallFailure(callID, "/v1/messages", model, "Messages", err, map[string]any{"stream": true})
-		sseEvent(w, "error", map[string]any{"type": "error", "error": map[string]any{"type": "invalid_tool_choice", "message": err.Error()}})
+		s.logCallFailure(requestID, "/v1/messages", model, "Messages", err, map[string]any{"stream": true})
+		sseEvent(w, "error", v1InvalidToolChoice.messagesPayload())
 		return
 	}
-	s.logCallSuccess(callID, "/v1/messages", model, "Messages", map[string]any{"stream": true, "output_tokens": approxTokens(stripToolMarkup(current))})
+	s.logCallSuccess(requestID, "/v1/messages", model, "Messages", map[string]any{"stream": true, "output_tokens": approxTokens(stripToolMarkup(current))})
 	blocks, stopReason := anthropicContentBlocks(current, tools)
 	if textOpen {
 		sseEvent(w, "content_block_stop", map[string]any{"type": "content_block_stop", "index": 0})
@@ -718,49 +847,48 @@ func (s *Server) streamAnthropicEvents(w http.ResponseWriter, r *http.Request, i
 	sseEvent(w, "message_stop", map[string]any{"type": "message_stop", "created": time.Now().Unix()})
 }
 
-func (s *Server) imageResultStream(w http.ResponseWriter, r *http.Request, id *Identity, prompt, model, size, resolution string, n int, isEdit bool, inputs [][]byte) {
+func (s *Server) imageResultStream(w http.ResponseWriter, r *http.Request, id *Identity, prompt, model, size, resolution, quality string, n int, isEdit bool, inputs [][]byte) {
 	if n < 1 {
 		n = 1
 	}
 	if n > 4 {
 		n = 4
 	}
-	callID := s.logCallStart(id, "/v1/images/generations", model, "文生图", prompt)
+	r = timedImageRequest(r)
+	requestID := s.logCallStart(r.Context(), id, "/v1/images/generations", model, "文生图", prompt)
+	defer s.finishPendingCall(requestID)
 	if err := s.checkContent(prompt); err != nil {
-		s.logCallFailure(callID, "/v1/images/generations", model, "文生图", err, nil)
-		writeImageErr(w, 400, err.Error())
+		s.logCallFailure(requestID, "/v1/images/generations", model, "文生图", err, nil)
+		writeV1RequestError(w, r, v1ContentRejected)
 		return
 	}
 	if !s.consumeImage(id, n) {
-		s.logCallFailure(callID, "/v1/images/generations", model, "文生图", errors.New("画图额度不足"), nil)
-		writeImageErr(w, 402, "画图额度不足")
+		s.logCallFailure(requestID, "/v1/images/generations", model, "文生图", errors.New("画图额度不足"), nil)
+		writeV1RequestError(w, r, v1ImageQuota)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), s.imageRequestTimeout())
-	defer cancel()
-	proxyTracker := &imageProxyTracker{}
-	ctx = withImageProxyTracker(ctx, proxyTracker)
+	prompt = appendImageQualityPrompt(prompt, quality)
+	ctx := s.withImageRetryPolicy(r.Context())
 	refs := inputs
 	w.Header().Set("Content-Type", "text/event-stream")
 	created := time.Now().Unix()
-	succeeded, firstErr := streamImageSlots(w, ctx, model, created, n, func() ([]upstreamImageResult, error) {
+	succeeded, firstErr := streamImageSlots(w, ctx, model, created, n, s.imageBatchConcurrency(), func(ctx context.Context) ([]upstreamImageResult, error) {
 		return s.generateImageWithPool(ctx, prompt, model, size, resolution, refs)
 	}, func(result upstreamImageResult) (map[string]any, error) {
-		rel, url, err := s.saveImage(r, result.Bytes)
+		stored, err := s.storeOwnedImageResult(r.Context(), s.baseURL(r), result, id, isEdit)
 		if err != nil {
 			return nil, err
 		}
-		s.recordOwner(id, rel)
-		s.recordPrompt(rel, prompt, isEdit)
-		return map[string]any{"url": url, "b64_json": base64.StdEncoding.EncodeToString(result.Bytes), "revised_prompt": firstNonEmpty(result.RevisedPrompt, prompt)}, nil
+		defer imageStage(r.Context(), "result_ms")()
+		return map[string]any{"url": stored.URL, "b64_json": base64.StdEncoding.EncodeToString(stored.Data), "revised_prompt": firstNonEmpty(result.RevisedPrompt, prompt)}, nil
+	}, func(result upstreamImageResult) map[string]any {
+		defer imageStage(r.Context(), "result_ms")()
+		return imageUsageOrEstimate(result.Usage, prompt, model, size, resolution, refs, result.Bytes)
 	})
 	s.refundImage(id, n-succeeded)
 	logFields := map[string]any{"n": n, "image_count": succeeded}
-	if p := proxyTracker.String(); p != "" {
-		logFields["proxy"] = p
-	}
 	if succeeded == 0 {
-		s.logCallFailure(callID, "/v1/images/generations", model, "文生图", firstErr, logFields)
+		s.logCallFailure(requestID, "/v1/images/generations", model, "文生图", firstErr, logFields)
 	} else {
 		if succeeded < n {
 			logFields["status"] = "partial_success"
@@ -769,45 +897,55 @@ func (s *Server) imageResultStream(w http.ResponseWriter, r *http.Request, id *I
 				logFields["error"] = firstErr.Error()
 			}
 		}
-		s.logCallSuccess(callID, "/v1/images/generations", model, "文生图", logFields)
+		s.logCallSuccess(requestID, "/v1/images/generations", model, "文生图", logFields)
 	}
 	sseDone(w)
 }
 
-func streamImageSlots(w http.ResponseWriter, ctx context.Context, model string, created int64, n int, generate func() ([]upstreamImageResult, error), save func(upstreamImageResult) (map[string]any, error)) (int, error) {
+func streamImageSlots(w http.ResponseWriter, ctx context.Context, model string, created int64, n, limit int, generate func(context.Context) ([]upstreamImageResult, error), save func(upstreamImageResult) (map[string]any, error), usageFor ...func(upstreamImageResult) map[string]any) (int, error) {
 	succeeded := 0
 	var firstErr error
-	for i := 0; i < n; i++ {
-		if err := ctx.Err(); err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			break
-		}
-		items, err := generate()
-		if err == nil && len(items) == 0 {
-			err = errNoImageGenerated
-		}
+	writeFailure := func(index int, err error) {
+		event := imageGenerationErrorDetails(err).payload()
+		event["object"], event["created"], event["model"] = "image.generation.message", created, model
+		event["index"], event["total"] = index, n
+		sse(w, event)
+	}
+	for slot := range imageBatch(ctx, n, limit, generate) {
+		i, err := slot.index, slot.err
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
-			sse(w, map[string]any{"object": "image.generation.message", "created": created, "model": model, "index": i, "total": n, "message": err.Error()})
+			writeFailure(i, err)
 			if ctx.Err() != nil {
 				break
 			}
 			continue
 		}
-		item, err := save(items[0])
+		item, err := save(slot.item)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
-			sse(w, map[string]any{"object": "image.generation.message", "created": created, "model": model, "index": i, "total": n, "message": err.Error()})
+			writeFailure(i, err)
 			break
 		}
 		succeeded++
-		sse(w, map[string]any{"object": "image.generation.result", "created": created, "model": model, "index": i, "total": n, "data": []map[string]any{item}})
+		event := map[string]any{"object": "image.generation.result", "created": created, "model": model, "index": i, "total": n, "data": []map[string]any{item}}
+		if len(usageFor) > 0 {
+			if usage := usageFor[0](slot.item); usage != nil {
+				if boolAny(usage["estimated"], false) {
+					event["usage_estimated"] = true
+					event["usage_estimation_method"] = imageUsageEstimateMethod
+					event["usage_text_tokenizer"] = strAny(usage["text_tokenizer"], "")
+				}
+				if official := officialImageUsage(usage); official != nil {
+					event["usage"] = official
+				}
+			}
+		}
+		sse(w, event)
 	}
 	return succeeded, firstErr
 }
@@ -1278,9 +1416,14 @@ func responseCompletedEvent(id, model string, created int64, output []map[string
 	return map[string]any{"type": "response.completed", "response": responseBase(id, model, created, "completed", output, nil)}
 }
 
-func responseFailedEvent(id, model string, created int64, message string) map[string]any {
-	err := map[string]any{"message": message, "type": "upstream_error", "code": "upstream_error"}
-	return map[string]any{"type": "response.failed", "response": responseBase(id, model, created, "failed", []any{}, err)}
+func writeResponseFailure(w http.ResponseWriter, id, model string, created int64, detail v1ErrorDetail) {
+	event := detail.payload()
+	event["response"] = responseBase(id, model, created, "failed", []any{}, detail)
+	for _, typ := range []string{"response.failed", "response.done"} {
+		event["type"] = typ
+		sse(w, event)
+	}
+	sseDone(w)
 }
 
 func responseBase(id, model string, created int64, status string, output any, err any) map[string]any {
@@ -1478,7 +1621,14 @@ func buildChatImageMarkdown(data []map[string]any) string {
 			continue
 		}
 		if b64 := strings.TrimSpace(strAny(item["b64_json"], "")); b64 != "" {
-			parts = append(parts, fmt.Sprintf("![image_%d](data:image/png;base64,%s)", i+1, b64))
+			mimeType := "image/png"
+			if data, err := base64.StdEncoding.DecodeString(b64); err == nil {
+				mimeType = http.DetectContentType(data)
+				if !strings.HasPrefix(mimeType, "image/") {
+					mimeType = "image/png"
+				}
+			}
+			parts = append(parts, fmt.Sprintf("![image_%d](data:%s;base64,%s)", i+1, mimeType, b64))
 		}
 	}
 	if len(parts) == 0 {

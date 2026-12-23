@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -80,15 +81,16 @@ func TestPlatformAuthorizeStopsAtLoginLanding(t *testing.T) {
 
 func TestPlatformAuthorizeForRegistrationBranches(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		landing    string
-		wantResume bool
-		wantCalls  int
+		name     string
+		landing  string
+		allowed  bool
+		requests int
 	}{
-		{name: "password signup", landing: "/create-account/password", wantCalls: 2},
-		{name: "email verification", landing: "/email-verification", wantResume: true, wantCalls: 2},
-		{name: "account choice", landing: "/log-in-or-create-account", wantResume: true, wantCalls: 2},
-		{name: "login password", landing: "/log-in/password", wantResume: true, wantCalls: 2},
+		{name: "password signup", landing: "/create-account/password", allowed: true, requests: 2},
+		{name: "email verification", landing: "/email-verification", allowed: true, requests: 3},
+		{name: "account choice", landing: "/log-in-or-create-account", requests: 2},
+		{name: "login password", landing: "/log-in/password", requests: 2},
+		{name: "unexpected password path", landing: "/create-account/password-other", requests: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			session, err := newRegisterSession("", 2, nil)
@@ -98,9 +100,15 @@ func TestPlatformAuthorizeForRegistrationBranches(t *testing.T) {
 			defer session.close()
 			doer := &registerRedirectDoer{landing: tc.landing}
 			session.curl = doer
-			verifier, resume, err := session.platformAuthorizeForRegistration(context.Background(), "device-id", "test@example.com")
-			if err != nil || verifier == "" || resume != tc.wantResume || doer.requests != tc.wantCalls {
-				t.Fatalf("verifier present=%t resume=%t requests=%d err=%v", verifier != "", resume, doer.requests, err)
+			verifier, err := session.platformAuthorizeForRegistration(t.Context(), "device-id", "test@example.com")
+			if doer.requests != tc.requests || (verifier != "") != tc.allowed || (err == nil) != tc.allowed {
+				t.Fatalf("verifier present=%t requests=%d err=%v", verifier != "", doer.requests, err)
+			}
+			if !tc.allowed {
+				var unavailable registerPasswordStepUnavailableError
+				if !errors.As(err, &unavailable) {
+					t.Fatalf("unexpected rejection: %v", err)
+				}
 			}
 		})
 	}
@@ -374,7 +382,7 @@ func TestAuthorizeContinueUsesStructuredEmail(t *testing.T) {
 func TestRepairAbnormalDoesNotStartRegistrationWithoutAbnormalAccounts(t *testing.T) {
 	dir := t.TempDir()
 	store := NewStore(dir)
-	if err := store.SaveAccounts([]Account{{AccessToken: "token", Status: "正常"}}); err != nil {
+	if err := store.SaveAccounts([]Account{{AccessToken: "token", Status: "active"}}); err != nil {
 		t.Fatal(err)
 	}
 	svc := newRegisterService(dir)
@@ -394,7 +402,7 @@ func TestRepairAbnormalDoesNotStartRegistrationWithoutAbnormalAccounts(t *testin
 func TestRepairAbnormalSkipsAccountWithoutLoginCredentials(t *testing.T) {
 	dir := t.TempDir()
 	store := NewStore(dir)
-	if err := store.SaveAccounts([]Account{{AccessToken: "token", Status: "异常"}}); err != nil {
+	if err := store.SaveAccounts([]Account{{AccessToken: "token", Status: "abnormal"}}); err != nil {
 		t.Fatal(err)
 	}
 	svc := newRegisterService(dir)
@@ -406,7 +414,7 @@ func TestRepairAbnormalSkipsAccountWithoutLoginCredentials(t *testing.T) {
 	if got.Enabled || got.Stats.Done != 1 || got.Stats.Fail != 1 || got.Stats.Success != 0 || len(got.Failures) != 1 {
 		t.Fatalf("unexpected repair result: %+v", got.Stats)
 	}
-	if accounts := store.LoadAccounts(); len(accounts) != 1 || accounts[0].Status != "异常" {
+	if accounts := store.LoadAccounts(); len(accounts) != 1 || accounts[0].Status != "abnormal" {
 		t.Fatalf("repair changed accounts: %+v", accounts)
 	}
 }
@@ -458,6 +466,25 @@ func TestNormalizeRegisterConfigKeepsProxyDefaultWhenMissing(t *testing.T) {
 	cfg = normalizeRegisterConfigWithOptions(RegisterConfig{Mail: RegisterMailConfig{APIUseRegisterProxy: false}}, true)
 	if cfg.Mail.APIUseRegisterProxy {
 		t.Fatalf("api_use_register_proxy should allow explicit false")
+	}
+}
+
+func TestRegisterProxyGroupRotatesBetweenTasks(t *testing.T) {
+	store := NewStore(filepath.Join(t.TempDir(), "data"))
+	defer store.Close()
+	group, err := store.SaveProxyGroup(proxyGroupInput{Name: "register", Strategy: "round_robin", Nodes: []proxyNodeInput{
+		{URL: "http://127.0.0.1:7891"},
+		{URL: "http://127.0.0.1:7892"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := &registerService{server: &Server{store: store}}
+	for i, want := range []string{group.Nodes[0].URL, group.Nodes[1].URL, group.Nodes[0].URL} {
+		route, err := svc.resolveRegisterProxy("group:" + group.ID)
+		if err != nil || route.URL != want || route.NodeID == "" {
+			t.Fatalf("selection %d: route = %+v, err = %v, want URL %q", i, route, err, want)
+		}
 	}
 }
 
@@ -684,6 +711,26 @@ func TestRegisterLoadKeepsEnabledState(t *testing.T) {
 	}
 }
 
+func TestRegisterLoadClearsStaleRunningCountWhenStopped(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "register.json")
+	raw := `{"enabled":false,"threads":5,"stats":{"job_id":"old-job","job_kind":"repair_abnormal","running":2,"success":3,"fail":1},"pending_passwords":[{"email":"pending@example.com","password":"secret","state":"awaiting_manual_repair"}]}`
+	if err := os.WriteFile(path, []byte(raw), 0644); err != nil {
+		t.Fatalf("write register config: %v", err)
+	}
+	svc := &registerService{path: path}
+	if err := svc.load(); err != nil {
+		t.Fatalf("load error: %v", err)
+	}
+	snapshot := svc.snapshot()
+	if snapshot.Stats.Running != 0 {
+		t.Fatalf("running = %d, want stale count cleared", snapshot.Stats.Running)
+	}
+	if snapshot.Stats.Success != 3 || snapshot.Stats.Fail != 1 || len(snapshot.PendingPasswords) != 1 {
+		t.Fatalf("completed or pending data was changed: stats=%+v pending=%d", snapshot.Stats, len(snapshot.PendingPasswords))
+	}
+}
+
 func TestMaybeStartRegisterAutoStartsEnabledConfig(t *testing.T) {
 	svc := &registerService{path: t.TempDir() + "/register.json", cfg: defaultRegisterConfig()}
 	svc.cfg.Enabled = true
@@ -713,6 +760,52 @@ func TestRegisterStartIsIdempotentWhenRunning(t *testing.T) {
 	}
 	if len(snapshot.Logs) != 1 || snapshot.Logs[0].Text != "old" {
 		t.Fatalf("logs should stay untouched when already running: %#v", snapshot.Logs)
+	}
+}
+
+func TestRegisterJobCannotOverwriteNewerJobAfterCancellation(t *testing.T) {
+	svc := newRegisterService(t.TempDir())
+	svc.mu.Lock()
+	svc.cfg.Enabled = true
+	svc.cfg.Threads = 1
+	svc.cfg.Stats.JobID = "old-job"
+	probeEntered := make(chan struct{})
+	svc.passwordStepProbe = func(ctx context.Context, _ RegisterConfig) error {
+		close(probeEntered)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	svc.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		svc.runRegisterJob(ctx)
+		close(done)
+	}()
+
+	select {
+	case <-probeEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("old register job did not enter the probe")
+	}
+	// The worker has captured the old job; replace its state with a newer job
+	// before allowing the old context to finish.
+	svc.mu.Lock()
+	svc.cfg.Enabled = true
+	svc.cfg.Stats = RegisterStats{JobID: "new-job", Success: 7, Running: 2, Threads: 10}
+	svc.cancel = func() {}
+	svc.mu.Unlock()
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("old register job did not finish")
+	}
+	got := svc.snapshot()
+	if got.Stats.JobID != "new-job" || got.Stats.Success != 7 || got.Stats.Running != 2 || !got.Enabled || svc.cancel == nil {
+		t.Fatalf("newer register job state was overwritten: enabled=%t cancel=%v stats=%+v", got.Enabled, svc.cancel != nil, got.Stats)
 	}
 }
 
@@ -755,11 +848,32 @@ func TestRandomBirthdateAgeRange(t *testing.T) {
 			t.Fatalf("birthdate %q parse error: %v", birthdate, err)
 		}
 		age := now.Year() - parsed.Year()
-		if now.YearDay() < parsed.YearDay() {
+		if now.Month() < parsed.Month() || (now.Month() == parsed.Month() && now.Day() < parsed.Day()) {
 			age--
 		}
-		if age < 18 || age > 30 {
-			t.Fatalf("birthdate %q age = %d, want 18..30", birthdate, age)
+		if age < 18 || age > 40 {
+			t.Fatalf("birthdate %q age = %d, want 18..40", birthdate, age)
+		}
+	}
+}
+
+func TestRegisterProfileAgeBounds(t *testing.T) {
+	now := time.Date(2026, 11, 6, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		birthdate string
+		age       int
+		valid     bool
+	}{
+		{"2008-11-06", 18, true},
+		{"2008-11-07", 0, false},
+		{"1986-11-06", 40, true},
+		{"1985-11-07", 40, true},
+		{"1985-11-06", 0, false},
+		{"2000-02-30", 0, false},
+	} {
+		age, err := registerProfileAge(tc.birthdate, now)
+		if (err == nil) != tc.valid || age != tc.age {
+			t.Fatalf("age boundary %s: age=%d err=%v", tc.birthdate, age, err)
 		}
 	}
 }
@@ -884,6 +998,7 @@ func TestRegisterStopsBeforeClaimWhenPasswordStepUnavailable(t *testing.T) {
 	svc.cfg.Total = 1
 	svc.cfg.Threads = 2
 	svc.cfg.Mail.Providers = []map[string]any{{"type": "icloud_api", "enable": true, "api_base": mailAPI.URL, "api_key": "test-key"}}
+	svc.cfg.RecoveryEmails = []registerRecoveryEmail{{Email: "pending@example.com"}}
 	svc.mu.Unlock()
 	svc.runRegisterJob(context.Background())
 	snapshot := svc.snapshot()
@@ -892,6 +1007,25 @@ func TestRegisterStopsBeforeClaimWhenPasswordStepUnavailable(t *testing.T) {
 	}
 	if len(snapshot.Logs) < 2 || !strings.Contains(snapshot.Logs[0].Text, "未进入设置密码页") {
 		t.Fatalf("stop logs = %#v", snapshot.Logs)
+	}
+}
+
+func TestRegisterStopsDispatchWhenMailboxCannotUsePasswordSignup(t *testing.T) {
+	svc := newRegisterService(t.TempDir())
+	svc.passwordStepProbe = func(context.Context, RegisterConfig) error { return nil }
+	svc.cfg.Enabled = true
+	svc.cfg.Mode = "total"
+	svc.cfg.Total = 2
+	svc.cfg.Threads = 1
+	launched := 0
+	svc.registerTaskRunner = func(context.Context, RegisterConfig, int) (bool, error) {
+		launched++
+		return false, fmt.Errorf("mailbox: %w", registerPasswordStepUnavailableError{message: "上游未进入密码注册页"})
+	}
+	svc.runRegisterJob(t.Context())
+	snapshot := svc.snapshot()
+	if launched != 1 || snapshot.Enabled || snapshot.Stats.Success != 0 || snapshot.Stats.Fail != 1 || len(snapshot.Failures) != 1 {
+		t.Fatalf("launched=%d enabled=%t success=%d fail=%d records=%d", launched, snapshot.Enabled, snapshot.Stats.Success, snapshot.Stats.Fail, len(snapshot.Failures))
 	}
 }
 
@@ -1002,6 +1136,81 @@ func TestContinueURLFromCreateAccountResponse(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "registration_disallowed") || !strings.Contains(err.Error(), "request_id=req-1") {
 		t.Fatalf("unexpected auth error: %v", err)
+	}
+}
+
+func TestOAuthContinueURLFromNestedPayload(t *testing.T) {
+	payload := map[string]any{
+		"page": map[string]any{
+			"type": "external_url",
+			"payload": map[string]any{
+				"url": "https://chatgpt.com/api/auth/callback/openai?code=nested-code&state=state",
+			},
+		},
+	}
+	gotURL, gotCode := oauthContinueURLFromPayload(payload)
+	if gotURL == "" || gotCode != "nested-code" {
+		t.Fatalf("nested callback = %q, %q", gotURL, gotCode)
+	}
+	if got := parseContinueCode("https://chatgpt.com/api/auth/callback/openai#code=fragment-code&state=state"); got != "fragment-code" {
+		t.Fatalf("fragment callback code = %q", got)
+	}
+	if got := parseContinueCode("https://auth.openai.com/continue?callback_url=https%3A%2F%2Fchatgpt.com%2Fapi%2Fauth%2Fcallback%2Fopenai%3Fcode%3Dwrapped-code%26state%3Dstate"); got != "wrapped-code" {
+		t.Fatalf("wrapped callback code = %q", got)
+	}
+	if got := parseContinueCode(`{"url":"https://chatgpt.com/api/auth/callback/openai?code=json-code"}`); got != "json-code" {
+		t.Fatalf("JSON callback code = %q", got)
+	}
+	if got := parseContinueCode("https://chatgpt.com/api/auth/callback/openai#https%3A%2F%2Fchatgpt.com%2Fapi%2Fauth%2Fcallback%2Fopenai%3Fcode%3Dfragment-url-code"); got != "fragment-url-code" {
+		t.Fatalf("fragment URL callback code = %q", got)
+	}
+	if gotURL, gotCode := oauthContinueURLFromPayload(map[string]any{
+		"continue_url": map[string]any{
+			"url": "https://chatgpt.com/api/auth/callback/openai?code=nested-object-code&scope=openid",
+		},
+		"page": map[string]any{"type": "external_url", "payload": map[string]any{
+			"url": map[string]any{"url": "https://chatgpt.com/api/auth/callback/openai?code=payload-object-code"},
+		}},
+	}); gotCode != "nested-object-code" || gotURL == "" {
+		t.Fatalf("object callback = %q, %q", gotURL, gotCode)
+	}
+}
+
+func TestExchangeTokensRetriesTransientTimeout(t *testing.T) {
+	attempts := 0
+	session := &registerSession{client: &http.Client{Transport: mfaRoundTripper(func(req *http.Request) (*http.Response, error) {
+		attempts++
+		if req.URL.Path != "/api/accounts/oauth/token" {
+			t.Fatalf("unexpected path: %s", req.URL.Path)
+		}
+		if attempts == 1 {
+			return nil, context.DeadlineExceeded
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(`{"access_token":"access","refresh_token":"refresh"}`)),
+			Request:    req,
+		}, nil
+	})}}
+	got, err := session.exchangeTokens(context.Background(), "verifier", "code")
+	if err != nil || attempts != 2 || strAny(got["access_token"], "") != "access" {
+		t.Fatalf("exchange retry: attempts=%d result=%#v err=%v", attempts, got, err)
+	}
+}
+
+func TestIdentityVerificationIsReportedWithoutMissingCallback(t *testing.T) {
+	for _, body := range []string{
+		`{"continue_url":"https://auth.openai.com/verify-your-identity?private=secret"}`,
+		`{"page":{"type":"identity_verification"}}`,
+	} {
+		got, err := continueURLFromResponse(&http.Response{Header: make(http.Header)}, body)
+		if got != "" || err == nil || !strings.Contains(err.Error(), "当前授权流程返回身份验证步骤") || strings.Contains(err.Error(), "手动") || strings.Contains(err.Error(), "secret") {
+			t.Fatalf("invalid identity-verification result: %q %v", got, err)
+		}
+	}
+	if err := registerIdentityVerificationError("https://other.example/verify-your-identity"); err != nil {
+		t.Fatal("trusted a different origin")
 	}
 }
 

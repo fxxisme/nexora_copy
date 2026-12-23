@@ -10,6 +10,8 @@ import {
   CircleOff,
   Copy,
   Download,
+  Eye,
+  EyeOff,
   LayoutGrid,
   KeyRound,
   LoaderCircle,
@@ -24,6 +26,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { DateRangeFilter } from "@/components/date-range-filter";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -45,11 +48,19 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import {
+  accountRepairStartedKey,
   deleteAccounts,
+  deleteUnidentifiedAccount,
   fetchAccountGroups,
   fetchAccountRefreshProgress,
   fetchAccounts,
+  fetchSelectedAccounts,
+  type AccountStats,
+  fetchAccountEmails,
+  fetchAccountPage,
+  type AccountPage,
   fetchAccountMFACode,
+  fetchModels,
   fetchProxyGroups,
   startAccountRefresh,
   updateAccount,
@@ -57,27 +68,47 @@ import {
   updateAccountsStatus,
   type Account,
   type AccountGroup,
+  type AccountImportStream,
   type AccountRefreshProgress,
   type AccountStatus,
+  type AccountStatusReason,
+  type Model,
   type ProxyGroup,
 } from "@/lib/api";
+import { useAccountHealth, quotaDisplay } from "@/lib/use-account-health";
 import { useAuthGuard } from "@/lib/use-auth-guard";
 import { cn } from "@/lib/utils";
 
 import { AccountImportDialog } from "./components/account-import-dialog";
 import { AccountGroupsDialog } from "./components/account-groups-dialog";
 
+function emailKey(email: string | null | undefined) {
+  return email?.trim().toLowerCase() ?? "";
+}
+
+const accountStatusLabels: Record<AccountStatus, string> = {
+  active: "正常", limited: "限流", abnormal: "异常", banned: "封号", disabled: "禁用",
+};
+
+const accountReasonLabels: Record<AccountStatusReason, string> = {
+  account_deactivated: "账号已停用",
+  identity_verification: "身份验证未完成",
+  authorization_invalid: "授权失效",
+  invalid_client: "OAuth 客户端认证失败（invalid_client）",
+  image_quota_exhausted: "图片额度耗尽",
+  rate_limited: "请求受限",
+  model_unavailable: "默认对话模型不可用",
+};
+
 const accountStatusOptions: { label: string; value: AccountStatus | "all" }[] = [
-  { label: "全部状态", value: "all" },
-  { label: "正常", value: "正常" },
-  { label: "限流", value: "限流" },
-  { label: "异常", value: "异常" },
-  { label: "禁用", value: "禁用" },
+  { label: "默认状态", value: "all" },
+  ...(Object.keys(accountStatusLabels) as AccountStatus[]).map((value) => ({ value, label: accountStatusLabels[value] })),
 ];
 
 const trialFilterOptions = [
   { label: "全部优惠", value: "all" },
   { label: "有优惠资格", value: "offer" },
+  { label: "Team 优惠资格", value: "team-offer" },
   { label: "一个月免费", value: "eligible" },
   { label: "折扣券", value: "discount" },
   { label: "无优惠", value: "not-eligible" },
@@ -90,12 +121,39 @@ const metricCards = [
   { key: "active", label: "正常账户", color: "text-emerald-600", icon: CheckCircle2 },
   { key: "limited", label: "限流账户", color: "text-orange-500", icon: CircleAlert },
   { key: "abnormal", label: "异常账户", color: "text-rose-500", icon: CircleOff },
-  { key: "disabled", label: "禁用账户", color: "text-muted-foreground", icon: Ban },
+  { key: "banned", label: "封号账户", color: "text-red-700", icon: Ban },
+  { key: "disabled", label: "禁用账户", color: "text-stone-500", icon: Ban },
   { key: "quota", label: "剩余额度", color: "text-blue-500", icon: RefreshCw },
 ] as const;
 
+function AccountHealth({ account, view }: { account: Account; view: "card" | "table" }) {
+  const reason = account.status_reason && accountReasonLabels[account.status_reason];
+  const refreshError = account.last_refresh_error !== reason && account.last_refresh_error;
+  const lastError = account.last_error !== reason && account.last_error !== refreshError && account.last_error;
+  if (view === "card" && !reason && !refreshError && !lastError) {
+    return null;
+  }
+
+  return (
+    <div className="mt-2 space-y-0.5 whitespace-normal break-words text-xs leading-5 tabular-nums text-muted-foreground">
+      {reason && <div className="font-medium text-foreground">状态原因：{reason}</div>}
+      {view === "table" && <div>最近刷新：{account.last_refresh_at ? formatDateTime(account.last_refresh_at) : "—"}</div>}
+      {refreshError && <div className="text-amber-600">刷新失败：{refreshError}</div>}
+      {view === "table" && <div>最近成功：{account.last_success_at ? formatDateTime(account.last_success_at) : "—"}</div>}
+      {lastError && (
+        <div>最近错误：{lastError} <span className="inline-block">{formatDateTime(account.last_error_at)}</span></div>
+      )}
+    </div>
+  );
+}
+
+function isConfirmedZero(account: Account) {
+  return account.quota === 0 && !account.image_quota_unknown && !!account.quota_confirmed_at;
+}
+
 function isUnlimitedImageQuotaAccount(account: Account) {
-  return account.type === "pro" || account.type === "prolite";
+  const type = account.type?.toLowerCase();
+  return (type === "pro" || type === "prolite") && !isConfirmedZero(account);
 }
 
 function imageQuotaUnknown(account: Account) {
@@ -110,11 +168,12 @@ function formatCompact(value: number) {
 }
 
 function formatQuota(account: Account) {
+  if (isConfirmedZero(account) && account.status === "active") return "0 · 暂停分配";
   if (isUnlimitedImageQuotaAccount(account)) {
     return "∞";
   }
   if (imageQuotaUnknown(account)) {
-    return "未知";
+    return account.last_confirmed_quota == null ? "未知" : `未知 · 上次确认剩 ${account.last_confirmed_quota} 张`;
   }
   return String(Math.max(0, account.quota));
 }
@@ -151,32 +210,23 @@ function formatDateTime(value?: string | null) {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
-function formatQuotaSummary(accounts: Account[]) {
-  const availableAccounts = accounts.filter((account) => account.status === "正常");
-  if (availableAccounts.some(isUnlimitedImageQuotaAccount)) {
-    return "∞";
-  }
-  if (availableAccounts.some(imageQuotaUnknown)) {
-    return "未知";
-  }
-  return formatCompact(availableAccounts.reduce((sum, account) => sum + Math.max(0, account.quota), 0));
+function canCopyMFACode(account: Account) {
+  return account.mfa_status === "pending" || (account.mfa_status === "enabled" && Boolean(account.mfa_secret?.trim()));
 }
 
-function maskToken(token?: string) {
-  if (!token) return "—";
-  if (token.length <= 18) return token;
-  return `${token.slice(0, 16)}...${token.slice(-8)}`;
+function formatAccountCredentials(account: Account) {
+  return `${account.email ?? ""}----${account.password ?? ""}----${account.mfa_secret ?? ""}`;
 }
 
-function downloadAccounts(accounts: Account[], format: "txt" | "json") {
+function downloadAccounts(accounts: Account[], format: "txt" | "json" | "credentials") {
   const content = format === "json"
     ? JSON.stringify(accounts, null, 2)
-    : `${accounts.map((account) => account.access_token).join("\n")}\n`;
+    : accounts.map((account) => format === "credentials" ? formatAccountCredentials(account) : account.access_token).join("\n") + "\n";
   const blob = new Blob([content], { type: format === "json" ? "application/json" : "text/plain;charset=utf-8" });
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
-  link.download = `accounts-${Date.now()}.${format}`;
+  link.download = format === "credentials" ? `account-credentials-${Date.now()}.txt` : `accounts-${Date.now()}.${format}`;
   link.click();
   URL.revokeObjectURL(url);
 }
@@ -206,6 +256,27 @@ function accountProxyLabel(account: Account, groups: ProxyGroup[], accountGroups
   return group ? `${group.name} · ${label}` : account.group_id ? `账号组已移除 · ${label}` : label;
 }
 
+function RefreshTokenBadge({ account }: { account: Account }) {
+  const saved = account.has_refresh_token;
+  if (saved == null) return null;
+  const invalid = saved && account.refresh_token_issue === "invalid";
+  const retry = saved && account.refresh_token_issue === "retry";
+  const label = !saved ? "RT 缺失" : invalid ? "RT 已失效" : retry ? "RT 待复查" : "RT 已保存";
+  return (
+    <Badge
+      variant="outline"
+      className={cn("rounded-md font-medium", !saved || invalid || retry
+        ? "border-amber-200 bg-amber-50 text-amber-800"
+        : "border-emerald-200 bg-emerald-50 text-emerald-700")}
+      title={!saved || invalid ? `${label}，修复任务会自动尝试重新授权；无可用登录方式时需本人授权` : retry
+        ? "上次刷新未确认，保留原令牌等待复查"
+        : "已保存刷新令牌，未校验当前有效性"}
+    >
+      {label}
+    </Badge>
+  );
+}
+
 function TrialBadge({ account }: { account: Account }) {
   if (!account.trial_state) return null;
   const label = account.trial_promo_label || (account.trial_state === "unknown" ? "优惠未判定" : account.trial_state === "subscribed" ? "已订阅" : "无优惠");
@@ -226,7 +297,7 @@ function TrialBadge({ account }: { account: Account }) {
 }
 
 const TYPE_BADGE_CLASS: Record<string, string> = {
-  Free: "border-stone-200 bg-stone-50 text-foreground",
+  Free: "border-stone-200 bg-stone-50 text-stone-700",
   Plus: "border-blue-200 bg-blue-50 text-blue-700",
   pro: "border-violet-200 bg-violet-50 text-violet-700",
   prolite: "border-emerald-200 bg-emerald-50 text-emerald-700",
@@ -238,39 +309,36 @@ const SOURCE_BADGE_CLASS: Record<"Web" | "Codex", string> = {
 };
 
 const STATUS_BADGE_CLASS: Record<AccountStatus, string> = {
-  正常: "border-emerald-200 bg-emerald-50 text-emerald-700",
-  限流: "border-amber-200 bg-amber-50 text-amber-700",
-  异常: "border-rose-200 bg-rose-50 text-rose-700",
-  禁用: "border-stone-200 bg-stone-100 text-stone-600",
+  active: "border-emerald-200 bg-emerald-50 text-emerald-700",
+  limited: "border-amber-200 bg-amber-50 text-amber-700",
+  abnormal: "border-rose-200 bg-rose-50 text-rose-700",
+  banned: "border-red-300 bg-red-100 text-red-800",
+  disabled: "border-stone-200 bg-stone-100 text-stone-600",
 };
 
-function quotaUpperBound(account: Account) {
-  // 优先用注册时拿到的总额度（后端 _normalize_account 维护）；
-  // 兜底：按类型估（Plus 50 / 其他 25），主要用于历史数据还没来得及补 initial_quota 的场景。
-  const initial = Math.max(0, Math.floor(account.initial_quota ?? 0));
-  if (initial > 0) return initial;
-  return displayAccountType(account) === "Plus" ? 50 : 25;
+function quotaReferenceBaseline(account: Account) {
+  const baseline = account.image_quota_baseline;
+  return typeof baseline === "number" && Number.isFinite(baseline) && baseline >= 0
+    ? Math.max(baseline, account.quota)
+    : Math.max(0, account.quota);
 }
 
-function PillProgress({
-  percent,
-  segments = 15,
-}: {
-  percent: number;
-  segments?: number;
-}) {
+function accountWindowStats(account: Account, now: number) {
+  if (!account.window_started_at) return null;
+  const resetAt = account.window_reset_at ? Date.parse(account.window_reset_at) : NaN;
+  if (Number.isFinite(resetAt) && now >= resetAt) {
+    return { success: 0, fail: 0 };
+  }
+  return { success: Math.max(0, account.window_success ?? 0), fail: Math.max(0, account.window_fail ?? 0) };
+}
+
+function PillProgress({ percent, segments = 15 }: { percent: number; segments?: number }) {
   const clamped = Math.max(0, Math.min(100, percent));
   const filled = Math.round((clamped / 100) * segments);
   return (
-    <div className="flex gap-[3px]" aria-label={`${clamped}%`}>
+    <div className="flex gap-[3px]" role="progressbar" aria-label="参考剩余额度" aria-valuemin={0} aria-valuemax={100} aria-valuenow={clamped}>
       {Array.from({ length: segments }).map((_, i) => (
-        <span
-          key={i}
-          className={cn(
-            "h-2 flex-1 rounded-full transition-colors",
-            i < filled ? "bg-emerald-500" : "bg-amber-400/75",
-          )}
-        />
+        <span key={i} className={cn("h-2 flex-1 rounded-full transition-colors", i < filled ? "bg-emerald-500" : "bg-amber-400/75")} />
       ))}
     </div>
   );
@@ -306,6 +374,7 @@ function HealthPills({
 
 function AccountCard({
   account,
+  statsNow,
   proxyLabel,
   selected,
   onSelectChange,
@@ -313,15 +382,14 @@ function AccountCard({
   onRefresh,
   onToggleStatus,
   onDelete,
-  onCopyToken,
-  onCopyPassword,
-  onCopyMFA,
+  onCopyCredentials,
   onCopyMFACode,
   isRefreshing,
   isDeleting,
   isUpdating,
 }: {
   account: Account;
+  statsNow: number;
   proxyLabel: string;
   selected: boolean;
   onSelectChange: (v: boolean) => void;
@@ -329,9 +397,7 @@ function AccountCard({
   onRefresh: () => void;
   onToggleStatus: () => void;
   onDelete: () => void;
-  onCopyToken: () => void;
-  onCopyPassword: () => void;
-  onCopyMFA: () => void;
+  onCopyCredentials: () => void;
   onCopyMFACode: () => void;
   isRefreshing: boolean;
   isDeleting: boolean;
@@ -342,13 +408,9 @@ function AccountCard({
   const typeAvatar = (typeName[0] || "?").toUpperCase();
   const isUnlimited = isUnlimitedImageQuotaAccount(account);
   const isUnknown = imageQuotaUnknown(account);
-  const maxQuota = quotaUpperBound(account);
-  const remainingPct = isUnlimited
-    ? 100
-    : isUnknown
-      ? 0
-      : Math.max(0, Math.min(100, Math.round((account.quota / maxQuota) * 100)));
-  const restore = formatRestoreAt(account.restore_at);
+  const maxQuota = quotaReferenceBaseline(account);
+  const remainingPct = isUnlimited ? 100 : isUnknown || maxQuota === 0 ? 0 : Math.max(0, Math.min(100, Math.round((account.quota / maxQuota) * 100)));
+  const windowStats = accountWindowStats(account, statsNow);
 
   return (
     <div
@@ -359,6 +421,7 @@ function AccountCard({
     >
       <div className="flex items-center gap-3">
         <Checkbox
+          disabled={!emailKey(account.email)}
           checked={selected}
           onCheckedChange={(c) => onSelectChange(Boolean(c))}
         />
@@ -382,7 +445,7 @@ function AccountCard({
             variant="outline"
             className={cn("rounded-md font-medium", STATUS_BADGE_CLASS[account.status])}
           >
-            {account.status}
+            {accountStatusLabels[account.status]}
           </Badge>
           <TrialBadge account={account} />
           {account.is_signup_token ? <Badge variant="outline">注册令牌</Badge> : null}
@@ -391,63 +454,60 @@ function AccountCard({
               2FA {account.mfa_status === "enabled" ? "已启用" : account.mfa_status === "pending" ? "待确认" : "失败"}
             </Badge>
           ) : null}
-          <Badge variant="outline" className={account.refresh_token ? "border-emerald-200 text-emerald-700" : "text-muted-foreground"}>
-            RT {account.refresh_token ? "已保存" : "缺失"}
-          </Badge>
+          <RefreshTokenBadge account={account} />
         </div>
       </div>
 
       <div className="mt-3 truncate text-[15px] font-semibold text-foreground" title={account.email ?? ""}>
-        {account.email ?? "—"}
+        {account.email || `未识别邮箱 #${account.id}`}
       </div>
+
+      <dl className="mt-2 space-y-1 text-xs text-muted-foreground">
+        {[
+          { label: "创建时间", value: account.created_at },
+          { label: "更新时间", value: account.updated_at },
+          { label: "恢复时间", value: account.restore_at },
+        ].map(({ label, value }) => (
+          <div key={label} className="flex items-center gap-2">
+            <dt className="shrink-0">{label}:</dt>
+            <dd className="font-data tabular-nums">
+              {value ? <time dateTime={value}>{formatDateTime(value)}</time> : "—"}
+            </dd>
+          </div>
+        ))}
+      </dl>
+      <AccountHealth account={account} view="card" />
 
       <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
         <span>出口：{proxyLabel}</span>
-        <span className="inline-flex items-center gap-1">
-          <span>Token</span>
-          <span className="font-data text-foreground/80">{maskToken(account.access_token)}</span>
-        </span>
-        {account.password ? (
-          <button type="button" onClick={onCopyPassword} title="复制登录密码" className="inline-flex items-center gap-1 hover:text-foreground">
-            <Copy className="size-3" /> 密码
-          </button>
-        ) : null}
-        {account.mfa_secret ? (
-          <button type="button" onClick={onCopyMFA} title="复制 2FA 密钥" className="inline-flex items-center gap-1 hover:text-foreground">
-            <Copy className="size-3" /> 2FA 密钥
-          </button>
-        ) : null}
-        {account.mfa_status === "enabled" ? (
+        <button type="button" onClick={onCopyCredentials} title="复制账号----密码----2FA 密钥" className="inline-flex items-center gap-1 hover:text-foreground">
+          <Copy className="size-3" /> 账号凭据
+        </button>
+        {canCopyMFACode(account) ? (
           <button type="button" onClick={onCopyMFACode} title="复制当前 2FA 验证码" className="inline-flex items-center gap-1 hover:text-foreground">
             <KeyRound className="size-3" /> 验证码
           </button>
         ) : null}
-        {restore.absolute !== "—" ? (
-          <span className="inline-flex items-center gap-1">
-            <span>恢复</span>
-            <span className="font-data text-foreground/80">{restore.absolute}</span>
-          </span>
-        ) : null}
       </div>
 
-      <div className="mt-2.5 flex items-center gap-3 text-xs">
+      <div className="mt-2.5 flex items-center gap-3 text-xs" title="当前额度窗口内的调用统计">
         <span className="inline-flex items-center gap-1">
           <span className="size-1.5 rounded-full bg-emerald-500" />
           <span className="text-muted-foreground">成功</span>
-          <span className="font-data tabular-nums font-semibold text-emerald-600">{account.success}</span>
+          <span className="font-data tabular-nums font-semibold text-emerald-600">{windowStats?.success ?? "—"}</span>
         </span>
         <span className="inline-flex items-center gap-1">
           <span className="size-1.5 rounded-full bg-rose-500" />
           <span className="text-muted-foreground">失败</span>
-          <span className="font-data tabular-nums font-semibold text-rose-500">{account.fail}</span>
+          <span className="font-data tabular-nums font-semibold text-rose-500">{windowStats?.fail ?? "—"}</span>
         </span>
       </div>
 
       <div className="mt-3 space-y-1.5">
-        <div className="font-data text-[10px] font-semibold tracking-[0.18em] uppercase text-muted-foreground">
+        <div className="font-data text-[10px] font-semibold tracking-[0.18em] uppercase text-muted-foreground" title="按当前额度窗口内的成功和失败次数计算">
           健康状态
         </div>
-        <HealthPills success={account.success} fail={account.fail} />
+        <HealthPills success={windowStats?.success ?? 0} fail={windowStats?.fail ?? 0} />
       </div>
 
       <div className="mt-3 space-y-1.5">
@@ -458,35 +518,28 @@ function AccountCard({
           <span className="font-data tabular-nums text-xs">
             {isUnlimited ? (
               <span className="font-semibold text-emerald-600">∞</span>
+            ) : isConfirmedZero(account) ? (
+              <span title="已确认图片额度为零，暂不分配生图任务" className="text-muted-foreground">{formatQuota(account)}</span>
             ) : isUnknown ? (
-              <span className="text-muted-foreground">未知</span>
+              <span className="text-muted-foreground" title={account.quota_confirmed_at ? formatDateTime(account.quota_confirmed_at) : undefined}>{formatQuota(account)}</span>
             ) : (
-              <>
+              <span title="参考百分比：以同一重置窗口内读取到的最高剩余次数为基准；上游未提供真实总额度。">
                 <span className="font-semibold text-foreground">{remainingPct}%</span>
-                <span className="ml-1 text-muted-foreground">
-                  {account.quota}/{maxQuota}
-                </span>
-              </>
+                <span className="mx-1 text-muted-foreground">·</span>
+                <span className="text-muted-foreground">{account.quota}/{maxQuota}</span>
+              </span>
             )}
           </span>
         </div>
-        <PillProgress percent={remainingPct} />
+        {!isUnknown || isUnlimited ? <PillProgress percent={remainingPct} /> : null}
       </div>
 
       <div className="mt-4 flex items-center gap-0.5 border-t border-border/60 pt-2.5 text-muted-foreground">
         <button
           type="button"
-          className="cursor-pointer rounded-md p-1.5 transition hover:bg-secondary hover:text-foreground"
-          onClick={onCopyToken}
-          title="复制 Token"
-        >
-          <Copy className="size-4" />
-        </button>
-        <button
-          type="button"
           className="cursor-pointer rounded-md p-1.5 transition hover:bg-secondary hover:text-foreground disabled:opacity-50"
           onClick={onEdit}
-          disabled={isUpdating}
+          disabled={isUpdating || !emailKey(account.email)}
           title="编辑账号"
         >
           <Pencil className="size-4" />
@@ -495,7 +548,7 @@ function AccountCard({
           type="button"
           className="cursor-pointer rounded-md p-1.5 transition hover:bg-secondary hover:text-foreground disabled:opacity-50"
           onClick={onRefresh}
-          disabled={isRefreshing}
+          disabled={isRefreshing || !emailKey(account.email)}
           title="刷新额度"
         >
           <RefreshCw className={cn("size-4", isRefreshing && "animate-spin")} />
@@ -504,17 +557,17 @@ function AccountCard({
           type="button"
           className="cursor-pointer rounded-md p-1.5 transition hover:bg-secondary hover:text-foreground disabled:opacity-50"
           onClick={onToggleStatus}
-          disabled={isUpdating}
-          title={account.status === "禁用" ? "启用账号" : "禁用账号"}
-          aria-label={account.status === "禁用" ? "启用账号" : "禁用账号"}
+          disabled={isUpdating || !emailKey(account.email)}
+          title={account.status === "disabled" ? "启用账号" : "禁用账号"}
+          aria-label={account.status === "disabled" ? "启用账号" : "禁用账号"}
         >
-          {account.status === "禁用" ? <CheckCircle2 className="size-4" /> : <Ban className="size-4" />}
+          {account.status === "disabled" ? <CheckCircle2 className="size-4" /> : <Ban className="size-4" />}
         </button>
         <button
           type="button"
           className="ml-auto cursor-pointer rounded-md p-1.5 transition hover:bg-rose-50 hover:text-rose-500 disabled:opacity-50"
           onClick={onDelete}
-          disabled={isDeleting}
+          disabled={isDeleting || (!emailKey(account.email) && !account.id)}
           title="删除"
         >
           <Trash2 className="size-4" />
@@ -524,36 +577,74 @@ function AccountCard({
   );
 }
 
-// 模块级缓存。号池页表格高度可观，重新挂载时若从 [] 起跳，
-// 会出现塌缩→撑回的视觉跳动；命中缓存时直接给出已有数据并后台静默刷新。
-let cachedAccounts: Account[] | null = null;
-
 function AccountsPageContent() {
   const didLoadRef = useRef(false);
   const accountsLoadVersionRef = useRef(0);
-  // 命中模块级缓存时直接拿来当初始 state，避免再次切到号池页时
-  // accounts 从 [] 起跳、isLoading=true 让大表格塌缩成 spinner 再撑回。
-  const [accounts, setAccountsState] = useState<Account[]>(() => cachedAccounts ?? []);
+  const [statsNow, setStatsNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setStatsNow(Date.now()), 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const [availableModels, setAvailableModels] = useState<Model[]>([]);
+  const [isLoadingModels, setIsLoadingModels] = useState(true);
+  const [modelsError, setModelsError] = useState("");
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const selectionVersion = useRef(0);
+  const [selecting, setSelecting] = useState(false);
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const cancelPendingSelection = () => {
+    selectionVersion.current++;
+    setSelecting(false);
+  };
   const [query, setQuery] = useState("");
   const [typeFilter, setTypeFilter] = useState("all");
   const [statusFilter, setStatusFilter] = useState<AccountStatus | "all">("all");
+  const [healthFilter, setHealthFilter] = useState("all");
   const [trialFilter, setTrialFilter] = useState<(typeof trialFilterOptions)[number]["value"]>("all");
   const [groupFilter, setGroupFilter] = useState("all");
+  const [createdStartDate, setCreatedStartDate] = useState("");
+  const [createdEndDate, setCreatedEndDate] = useState("");
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState("10");
   const [editingAccount, setEditingAccount] = useState<Account | null>(null);
-  const [editStatus, setEditStatus] = useState<AccountStatus>("正常");
+  const [editStatus, setEditStatus] = useState<AccountStatus>("active");
   const [proxyGroups, setProxyGroups] = useState<ProxyGroup[]>([]);
   const [accountGroups, setAccountGroups] = useState<AccountGroup[]>([]);
   const [editAccountGroupID, setEditAccountGroupID] = useState("");
+  const [editPassword, setEditPassword] = useState("");
+  const [editMFASecret, setEditMFASecret] = useState("");
+  const [showEditPassword, setShowEditPassword] = useState(false);
+  const [showEditMFASecret, setShowEditMFASecret] = useState(false);
   const [editProxyMode, setEditProxyMode] = useState<"inherit" | "direct" | "group" | "custom">("inherit");
   const [editProxyGroupID, setEditProxyGroupID] = useState("");
   const [editProxyURL, setEditProxyURL] = useState("");
-  const [isLoading, setIsLoading] = useState(() => cachedAccounts === null);
+  const [isLoading, setIsLoading] = useState(true);
+  const health = useAccountHealth();
+  const [result, setResult] = useState<AccountPage & { queryKey: string; statsAt: number }>();
+  const [failedQuery, setFailedQuery] = useState<string>();
+  const statsCache = useRef<{ fetchedAt: number; data: AccountStats } | null>(null);
+  const repairSync = useRef<{ running: boolean; failures: number; timer?: number }>({ running: false, failures: 0 });
+  const filters = useMemo(() => {
+    const end = createdEndDate || createdStartDate;
+    const until = end ? new Date(`${end}T00:00:00`) : undefined;
+    until?.setDate(until.getDate() + 1);
+    return {
+      page, page_size: Number(pageSize), type: typeFilter, status: statusFilter,
+      trial: trialFilter, health: healthFilter, group_id: groupFilter, q: query.trim(),
+      from_ms: createdStartDate ? new Date(`${createdStartDate}T00:00:00`).getTime() : undefined,
+      until_ms: until?.getTime(),
+    };
+  }, [page, pageSize, typeFilter, statusFilter, healthFilter, trialFilter, groupFilter, query, createdStartDate, createdEndDate]);
+  const latestFilters = useRef(filters);
+  const queryKey = JSON.stringify(filters);
+  const currentResult = result?.queryKey === queryKey ? result : undefined;
+  const accounts = currentResult?.items ?? [];
+  const failed = failedQuery === queryKey;
+  const waiting = !currentResult && !failed;
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [refreshProgress, setRefreshProgress] = useState<AccountRefreshProgress | null>(null);
   const [activeRefreshId, setActiveRefreshId] = useState<string | null>(null);
+  const importStreamRef = useRef<AccountImportStream | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
   const [isUpdating, setIsUpdating] = useState(false);
   const [isBatchUpdating, setIsBatchUpdating] = useState(false);
@@ -563,15 +654,10 @@ function AccountsPageContent() {
   // 避免出现"按钮 disabled 闪一下、进度条一闪而过"的视觉抖动。
   const [showProgress, setShowProgress] = useState(false);
 
-  // 写 accounts 同步刷新缓存。
-  const setAccounts = (next: Account[]) => {
-    cachedAccounts = next;
-    setAccountsState(next);
-  };
-
   const copyMFACode = async (account: Account) => {
+    if (!emailKey(account.email)) { toast.error("账号缺少邮箱，请重新导入以补全邮箱"); return; }
     try {
-      const result = await fetchAccountMFACode(account.access_token);
+      const result = await fetchAccountMFACode(emailKey(account.email));
       await navigator.clipboard.writeText(result.code);
       toast.success(`2FA 验证码已复制，${result.expires_in} 秒后更新`);
     } catch {
@@ -579,13 +665,12 @@ function AccountsPageContent() {
     }
   };
 
-  const copyPassword = async (account: Account) => {
-    if (!account.password) return;
+  const copyCredentials = async (account: Account) => {
     try {
-      await navigator.clipboard.writeText(account.password);
-      toast.success("登录密码已复制");
+      await navigator.clipboard.writeText(formatAccountCredentials(account));
+      toast.success("账号凭据已复制");
     } catch {
-      toast.error("复制密码失败，请检查浏览器剪贴板权限");
+      toast.error("账号凭据复制失败，请检查浏览器剪贴板权限");
     }
   };
 
@@ -600,7 +685,7 @@ function AccountsPageContent() {
   }, []);
 
   useEffect(() => {
-    const savedId = window.sessionStorage.getItem("accounts.refreshProgressId");
+    const savedId = window.sessionStorage.getItem("accounts.importProgressId") ?? window.sessionStorage.getItem("accounts.refreshProgressId");
     if (savedId) {
       setActiveRefreshId(savedId);
       setIsRefreshing(true);
@@ -611,64 +696,137 @@ function AccountsPageContent() {
     if (!activeRefreshId) return;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const isImport = window.sessionStorage.getItem("accounts.importProgressId") === activeRefreshId;
+    const stream = importStreamRef.current?.initial.progress_id === activeRefreshId ? importStreamRef.current : null;
+    const finish = (progress: AccountRefreshProgress | null) => {
+      const quotaSummary = `额度已确认 ${progress?.refreshed ?? 0} 个，额度未知 ${progress?.quota_unknown ?? 0} 个`;
+      window.sessionStorage.removeItem("accounts.importProgressId");
+      window.sessionStorage.removeItem("accounts.refreshProgressId");
+      importStreamRef.current = null;
+      setRefreshProgress(progress?.import ? null : progress);
+      setActiveRefreshId(null);
+      setIsRefreshing(false);
+      void loadAccounts(true, true);
+      if (!progress) {
+        if (isImport) toast.info("导入进度已清理，请查看号池结果");
+        else toast.error("任务进度已失效，请核对号池中的账号状态");
+      } else if (progress.import) {
+        const result = progress.import;
+        const rtSummary = result.rt_provided != null && result.rt_written != null
+          ? `提供 RT ${result.rt_provided} 个，新增或替换 RT ${result.rt_written} 个，`
+          : "";
+        const summary = `新增 ${result.added} 个，合并 ${result.merged} 个，${rtSummary}${quotaSummary}，刷新失败 ${progress.failed - result.invalid} 个${result.invalid ? `，无效记录 ${result.invalid} 条` : ""}`;
+        if (result.error) toast.error(result.error);
+        else if (progress.failed) toast.warning(summary);
+        else if (progress.quota_unknown) toast.info(summary);
+        else toast.success(summary);
+      } else if (progress.failed > 0) {
+        toast.error(`${quotaSummary}，失败 ${progress.failed} 个`);
+      } else if (progress.quota_unknown) {
+        toast.info(quotaSummary);
+      } else {
+        toast.success(quotaSummary);
+      }
+    };
     const poll = async () => {
       try {
         const progress = await fetchAccountRefreshProgress(activeRefreshId);
         if (stopped) return;
+        if (progress.done) return finish(progress);
         setRefreshProgress(progress);
-        if (progress.done) {
-          window.sessionStorage.removeItem("accounts.refreshProgressId");
-          setActiveRefreshId(null);
-          setIsRefreshing(false);
-          void loadAccounts(true, true);
-          if (progress.failed > 0) {
-            toast.error(`刷新成功 ${progress.refreshed} 个，失败 ${progress.failed} 个`);
-          } else {
-            toast.success(`刷新成功 ${progress.refreshed} 个账户`);
-          }
-          return;
-        }
         timer = setTimeout(() => void poll(), 3000);
       } catch (error) {
         if (stopped) return;
-        const message = error instanceof Error ? error.message : "查询刷新进度失败";
-        if (message === "progress not found") {
-          window.sessionStorage.removeItem("accounts.refreshProgressId");
-          setActiveRefreshId(null);
-          setIsRefreshing(false);
-          setRefreshProgress(null);
-          void loadAccounts(true, true);
-          toast.error("刷新任务已失效，请重新发起");
-          return;
-        }
+        if (error instanceof Error && error.message === "progress not found") return finish(null);
         timer = setTimeout(() => void poll(), 5000);
       }
     };
-    void poll();
+    const watch = async () => {
+      if (stream) {
+        try {
+          for await (const progress of stream.updates) {
+            if (stopped) return;
+            if (progress.done) return finish(progress);
+            setRefreshProgress(progress);
+          }
+        } catch {
+          // The import continues on the server. Resume by ID without resubmitting.
+        }
+      }
+      if (!stopped) void poll();
+    };
+    void watch();
     return () => {
       stopped = true;
       if (timer) clearTimeout(timer);
+      if (stream) void stream.updates.return(undefined).catch(() => {});
     };
   }, [activeRefreshId]);
 
-  const loadAccounts = async (silent = false, reportError = false) => {
+  const loadAccounts = async (silent = false, reportError = false, reuseStats = false) => {
     const version = ++accountsLoadVersionRef.current;
+    const sync = repairSync.current;
+    window.clearTimeout(sync.timer);
+    if (!reuseStats || sync.running) statsCache.current = null;
     if (!silent) {
       setIsLoading(true);
     }
+    const requested = latestFilters.current;
+    setFailedQuery(undefined);
     try {
-      const data = await fetchAccounts();
+      const cache = statsCache.current;
+      const fresh = cache && Date.now() - cache.fetchedAt < 30_000 ? cache : undefined;
+      const cached = fresh?.data;
+      const statsAt = fresh?.fetchedAt ?? Date.now();
+      const data = await fetchAccountPage(requested, cached);
       if (version !== accountsLoadVersionRef.current) return;
-      setAccounts(data.items);
-      setSelectedIds((prev) => prev.filter((id) => data.items.some((item) => item.access_token === id)));
+      sync.running = Boolean(data.repair_running);
+      sync.failures = 0;
+      if (sync.running) {
+        statsCache.current = null;
+      } else if (!cached) {
+        const { summary, groups, types } = data;
+        statsCache.current = { fetchedAt: statsAt, data: { summary, groups, types } };
+      }
+      setResult({ ...data, statsAt, queryKey: JSON.stringify({ ...requested, page: data.page }) });
+      if (requested.page !== data.page) setPage(data.page);
     } catch (error) {
       if (version !== accountsLoadVersionRef.current) return;
+      if (sync.running && ++sync.failures < 3 && silent && !reportError) return;
+      setFailedQuery(JSON.stringify(requested));
       const message = error instanceof Error ? error.message : "加载账户失败";
       if (!silent || reportError) toast.error(`加载账户列表失败：${message}`);
     } finally {
       if (version === accountsLoadVersionRef.current) {
         setIsLoading(false);
+        if (sync.running && sync.failures < 3 && !document.hidden) {
+          sync.timer = window.setTimeout(() => {
+            if (!document.hidden) void loadAccounts(true);
+          }, sync.failures ? 5000 : 3000);
+        }
       }
+    }
+  };
+
+  const loadModels = async () => {
+    setIsLoadingModels(true);
+    setModelsError("");
+    try {
+      const data = await fetchModels();
+      setAvailableModels(Array.isArray(data.data) ? data.data.filter((model) => Boolean(model.id)) : []);
+    } catch (error) {
+      setModelsError(error instanceof Error ? error.message : "加载模型列表失败");
+    } finally {
+      setIsLoadingModels(false);
+    }
+  };
+
+  const copyModel = async (model: string) => {
+    try {
+      await navigator.clipboard.writeText(model);
+      toast.success("模型名已复制");
+    } catch {
+      toast.error("复制模型名失败");
     }
   };
 
@@ -689,8 +847,42 @@ function AccountsPageContent() {
       return;
     }
     didLoadRef.current = true;
-    // 已有缓存：后台静默刷新，不让大表格塌缩。
-    void loadAccounts(cachedAccounts !== null);
+    void loadModels();
+  }, []);
+
+  useEffect(() => {
+    const delay = latestFilters.current.q === filters.q ? 0 : 250;
+    latestFilters.current = filters;
+    cancelPendingSelection();
+    const timer = window.setTimeout(() => void loadAccounts(false, false, true), delay);
+    return () => {
+      window.clearTimeout(timer);
+      window.clearTimeout(repairSync.current.timer);
+      accountsLoadVersionRef.current++;
+    };
+  }, [filters]);
+
+  useEffect(() => {
+    let timer: number | undefined;
+    const refreshVisible = () => {
+      window.clearTimeout(timer);
+      if (!document.hidden) timer = window.setTimeout(() => void loadAccounts(true, true), 0);
+    };
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== accountRepairStartedKey) return;
+      repairSync.current.running = true;
+      repairSync.current.failures = 0;
+      refreshVisible();
+    };
+    window.addEventListener("storage", onStorage);
+    window.addEventListener("focus", refreshVisible);
+    document.addEventListener("visibilitychange", refreshVisible);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener("focus", refreshVisible);
+      document.removeEventListener("visibilitychange", refreshVisible);
+    };
   }, []);
 
   useEffect(() => {
@@ -698,65 +890,56 @@ function AccountsPageContent() {
     void fetchAccountGroups().then((data) => setAccountGroups(data.groups)).catch(() => toast.error("加载账号组失败"));
   }, []);
 
-  const filteredAccounts = useMemo(() => {
-    const normalizedQuery = query.trim().toLowerCase();
-    return accounts.filter((account) => {
-      const searchMatched = normalizedQuery.length === 0 || [
-        account.email,
-        account.user_id,
-        account.access_token,
-        displayAccountType(account),
-        displayAccountSource(account),
-      ].some((value) => value?.toLowerCase().includes(normalizedQuery));
-      const typeMatched = typeFilter === "all" || displayAccountType(account) === typeFilter;
-      const statusMatched = statusFilter === "all" || account.status === statusFilter;
-      const trialState = account.trial_state ?? "unknown";
-      const trialMatched = trialFilter === "all" ||
-        (trialFilter === "offer" ? trialState === "eligible" || trialState === "discount" : trialState === trialFilter);
-      const groupMatched = groupFilter === "all" || (groupFilter === "none" ? !account.group_id : account.group_id === groupFilter);
-      return searchMatched && typeMatched && statusMatched && trialMatched && groupMatched;
-    });
-  }, [accounts, query, statusFilter, typeFilter, trialFilter, groupFilter]);
-
-  const pageCount = Math.max(1, Math.ceil(filteredAccounts.length / Number(pageSize)));
-  const safePage = Math.min(page, pageCount);
+  const total = currentResult?.total ?? 0;
+  const pageCount = Math.max(1, Math.ceil(total / Number(pageSize)));
+  const safePage = currentResult?.page ?? 1;
   const startIndex = (safePage - 1) * Number(pageSize);
-  const currentRows = filteredAccounts.slice(startIndex, startIndex + Number(pageSize));
-  const allCurrentSelected =
-    currentRows.length > 0 && currentRows.every((row) => selectedIds.includes(row.access_token));
-
-  const summary = useMemo(() => {
-    const total = accounts.length;
-    const active = accounts.filter((item) => item.status === "正常").length;
-    const limited = accounts.filter((item) => item.status === "限流").length;
-    const abnormal = accounts.filter((item) => item.status === "异常").length;
-    const disabled = accounts.filter((item) => item.status === "禁用").length;
-    const quota = formatQuotaSummary(accounts);
-
-    return { total, active, limited, abnormal, disabled, quota };
-  }, [accounts]);
-
-  const accountTypeOptions = useMemo(
-    () => [
-      { label: "全部类型", value: "all" },
-      ...Array.from(new Set(accounts.map(displayAccountType))).map((type) => ({ label: type, value: type })),
-    ],
-    [accounts],
-  );
-
-  const selectedTokens = useMemo(() => {
-    const selectedSet = new Set(selectedIds);
-    return accounts.filter((item) => selectedSet.has(item.access_token)).map((item) => item.access_token);
-  }, [accounts, selectedIds]);
-
-  const selectedAccounts = useMemo(() => {
-    const selectedSet = new Set(selectedIds);
-    return accounts.filter((item) => selectedSet.has(item.access_token));
-  }, [accounts, selectedIds]);
-
-  const abnormalTokens = useMemo(() => {
-    return accounts.filter((item) => item.status === "异常").map((item) => item.access_token);
-  }, [accounts]);
+  const currentRows = accounts;
+  const allCurrentSelected = currentRows.some((row) => emailKey(row.email)) && currentRows.filter((row) => emailKey(row.email)).every((row) => selectedSet.has(emailKey(row.email)));
+  const stats = result?.summary ?? {total:0, active:0, limited:0, abnormal:0, banned:0, disabled:0, quota:0, pendingQuota:0, unlimited:0};
+  const live = health.updatedAt > (result?.statsAt ?? 0) ? health.stats : undefined;
+  const unknown = live?.unknown ?? stats.pendingQuota;
+  const unlimited = live?.unlimited ?? stats.unlimited;
+  const summary = { ...stats, quota: quotaDisplay(live?.remaining_quota ?? result?.summary.quota, live?.active ?? stats.active, unknown, unlimited) };
+  const showUnknownQuota = () => {
+    statsCache.current = null;
+    setQuery("");
+    setTypeFilter("all");
+    setGroupFilter("all");
+    setTrialFilter("all");
+    setCreatedStartDate("");
+    setCreatedEndDate("");
+    setStatusFilter("active");
+    setHealthFilter("unknown");
+    setPage(1);
+    if (statusFilter === "active" && healthFilter === "unknown" && page === 1 && !query && typeFilter === "all" && groupFilter === "all" && trialFilter === "all" && !createdStartDate && !createdEndDate) void loadAccounts(true);
+  };
+  const accountTypeOptions = [{label:"全部类型",value:"all"}, ...(result?.types ?? []).map(value => ({label:value,value}))];
+  const selectedEmails = selecting ? [] : selectedIds;
+  const selectAll = async (filtered: boolean) => {
+    const version = ++selectionVersion.current;
+    setSelecting(true);
+    try {
+      const { emails } = await fetchAccountEmails(filtered ? filters : undefined);
+      if (version !== selectionVersion.current || filters !== latestFilters.current) return;
+      setSelectedIds(prev => filtered ? Array.from(new Set([...prev, ...emails])) : emails);
+    } catch {
+      if (version === selectionVersion.current) toast.error("获取账号列表失败");
+    } finally {
+      if (version === selectionVersion.current) setSelecting(false);
+    }
+  };
+  const exportRows = async (selected: boolean, format: "txt" | "json" | "credentials") => {
+    try {
+      if (selected && !selectedEmails.length) return;
+      const { items } = await (selected ? fetchSelectedAccounts(selectedEmails) : fetchAccounts());
+      if (!items.length) {
+        toast.error("没有可导出的账号");
+        return;
+      }
+      downloadAccounts(items, format);
+    } catch { toast.error("导出账号失败"); }
+  };
 
   const paginationItems = useMemo(() => {
     const items: (number | "...")[] = [];
@@ -772,17 +955,19 @@ function AccountsPageContent() {
     return items;
   }, [pageCount, safePage]);
 
-  const handleDeleteTokens = async (tokens: string[]) => {
-    if (tokens.length === 0) {
+  const handleDeleteEmails = async (emails: string[], unidentifiedID?: number) => {
+    if (emails.length === 0 && !unidentifiedID) {
       toast.error("请先选择要删除的账户");
       return;
     }
 
     setIsDeleting(true);
     try {
-      const data = await deleteAccounts(tokens);
-      setAccounts(data.items);
-      setSelectedIds((prev) => prev.filter((id) => data.items.some((item) => item.access_token === id)));
+      const data = unidentifiedID ? await deleteUnidentifiedAccount(unidentifiedID) : await deleteAccounts(emails);
+      cancelPendingSelection();
+      const removed = new Set(emails);
+      setSelectedIds(prev => prev.filter(id => !removed.has(id)));
+      await loadAccounts(true, true);
       toast.success(`删除 ${data.removed ?? 0} 个账户`);
     } catch (error) {
       const message = error instanceof Error ? error.message : "删除账户失败";
@@ -792,8 +977,13 @@ function AccountsPageContent() {
     }
   };
 
-  const handleRefreshAccounts = async (accessTokens: string[]) => {
-    if (accessTokens.length === 0) {
+  const deleteRow = (account: Account) => {
+    const email = emailKey(account.email);
+    return email ? handleDeleteEmails([email]) : handleDeleteEmails([], account.id);
+  };
+
+  const handleRefreshAccounts = async (emails?: string[]) => {
+    if (emails && emails.length === 0) {
       toast.error("没有需要刷新的账户");
       return;
     }
@@ -801,7 +991,9 @@ function AccountsPageContent() {
     setIsRefreshing(true);
     setRefreshProgress(null);
     try {
-      const started = await startAccountRefresh(accessTokens);
+      // An empty selection asks the server to select all eligible accounts
+      // using current persisted statuses instead of the page's cached list.
+      const started = await startAccountRefresh(emails ?? []);
       window.sessionStorage.setItem("accounts.refreshProgressId", started.progress_id);
       setActiveRefreshId(started.progress_id);
     } catch (error) {
@@ -812,13 +1004,35 @@ function AccountsPageContent() {
   };
 
   const openEditDialog = (account: Account) => {
+    if (!emailKey(account.email)) { toast.error("账号缺少邮箱，请重新导入以补全邮箱"); return; }
     setEditingAccount(account);
     setEditStatus(account.status);
     setEditAccountGroupID(account.group_id ?? "");
+    setEditPassword("");
+    setEditMFASecret("");
+    setShowEditPassword(false);
+    setShowEditMFASecret(false);
     const assignment = account.proxy?.trim() ?? "";
     setEditProxyMode(!assignment ? "inherit" : assignment === "direct" ? "direct" : assignment.startsWith("group:") ? "group" : "custom");
     setEditProxyGroupID(assignment.startsWith("group:") ? assignment.slice(6) : "");
     setEditProxyURL(assignment && assignment !== "direct" && !assignment.startsWith("group:") ? assignment : "");
+  };
+
+  const closeAccountEditor = () => {
+    setEditMFASecret("");
+    setEditPassword("");
+    setEditingAccount(null);
+  };
+
+  const copySetupKey = async () => {
+    const key = editMFASecret.trim();
+    if (!key) return;
+    try {
+      await navigator.clipboard.writeText(key);
+      toast.success("设置密钥已复制，请存入密码管理器");
+    } catch {
+      toast.error("复制失败，请检查剪贴板权限");
+    }
   };
 
   const handleUpdateAccount = async () => {
@@ -837,15 +1051,20 @@ function AccountsPageContent() {
     const proxy = editProxyMode === "inherit" ? "" : editProxyMode === "direct" ? "direct" : editProxyMode === "group" ? `group:${editProxyGroupID}` : editProxyURL.trim();
     setIsUpdating(true);
     try {
-      const data = await updateAccount(editingAccount.access_token, {
+      const data = await updateAccount(emailKey(editingAccount.email), {
         status: editStatus,
         group_id: editAccountGroupID,
         proxy,
+        ...(editPassword !== "" ? { password: editPassword } : {}),
+        ...(editMFASecret.trim() !== "" ? { mfa_secret: editMFASecret.trim() } : {}),
       });
-      setAccounts(data.items);
-      setSelectedIds((prev) => prev.filter((id) => data.items.some((item) => item.access_token === id)));
-      setEditingAccount(null);
-      toast.success("账号信息已更新");
+      await loadAccounts(true, true);
+      closeAccountEditor();
+      if (editMFASecret.trim()) {
+        const saved = data.item;
+        if (saved?.mfa_secret?.trim()) toast.success("号池已保存设置密钥，本次保存未验证激活状态");
+        else toast.warning("账号已更新，未确认设置密钥已保存");
+      } else toast.success("账号信息已更新");
     } catch (error) {
       const message = error instanceof Error ? error.message : "更新账号失败";
       toast.error(message);
@@ -854,14 +1073,13 @@ function AccountsPageContent() {
     }
   };
 
-  const handleUpdateStatuses = async (tokens: string[], status: "正常" | "禁用") => {
-    if (tokens.length === 0) return;
+  const handleUpdateStatuses = async (emails: string[], status: "active" | "disabled") => {
+    if (emails.length === 0) return;
     setIsBatchUpdating(true);
     try {
-      const data = await updateAccountsStatus(tokens, status);
-      setAccounts(data.items);
-      setSelectedIds((prev) => prev.filter((id) => data.items.some((item) => item.access_token === id)));
-      toast.success(`${status === "正常" ? "启用" : "禁用"} ${data.updated} 个账号`);
+      const data = await updateAccountsStatus(emails, status);
+      await loadAccounts(true, true);
+      toast.success(`${status === "active" ? "启用" : "禁用"} ${data.updated} 个账号`);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "更新账号状态失败");
     } finally {
@@ -870,11 +1088,11 @@ function AccountsPageContent() {
   };
 
   const handleAssignGroup = async (groupID: string) => {
-    if (selectedTokens.length === 0) return;
+    if (selectedEmails.length === 0) return;
     setIsBatchUpdating(true);
     try {
-      const data = await updateAccountsGroup(selectedTokens, groupID);
-      setAccounts(data.items);
+      const data = await updateAccountsGroup(selectedEmails, groupID);
+      await loadAccounts(true, true);
       setGroupMenuOpen(false);
       toast.success(`已更新 ${data.updated} 个账号的分组`);
     } catch (error) {
@@ -884,13 +1102,12 @@ function AccountsPageContent() {
     }
   };
 
-  const toggleSelectAll = (checked: boolean) => {
-    if (checked) {
-      setSelectedIds((prev) => Array.from(new Set([...prev, ...currentRows.map((item) => item.access_token)])));
-      return;
-    }
-    setSelectedIds((prev) => prev.filter((id) => !currentRows.some((row) => row.access_token === id)));
+  const selectRows = (rows: Account[], checked: boolean) => {
+    cancelPendingSelection();
+    const emails = rows.map((row) => emailKey(row.email)).filter(Boolean);
+    setSelectedIds((prev) => checked ? Array.from(new Set([...prev, ...emails])) : prev.filter((id) => !emails.includes(id)));
   };
+  const toggleSelectAll = (checked: boolean) => selectRows(currentRows, checked);
 
   return (
     <>
@@ -919,18 +1136,30 @@ function AccountsPageContent() {
         <section className="space-y-2 py-2" aria-live="polite">
           <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
             <span className="font-medium text-foreground">
-              {refreshProgress.done ? "账号刷新完成" : "正在刷新账号"}
+              {refreshProgress.import
+                ? refreshProgress.processed === refreshProgress.total ? "正在汇总导入结果" : "已入库，正在后台刷新额度和套餐"
+                : refreshProgress.done ? "账号刷新完成" : "正在刷新账号"}
             </span>
             <span className="font-data tabular-nums text-muted-foreground">
-              {refreshProgress.processed}/{refreshProgress.total} · 成功 {refreshProgress.refreshed} · 失败 {refreshProgress.failed}
+              {refreshProgress.processed}/{refreshProgress.total} · 额度已确认 {refreshProgress.refreshed} · 额度未知 {refreshProgress.quota_unknown ?? 0} · 失败 {refreshProgress.failed}
             </span>
           </div>
+          {refreshProgress.import && (
+            <div className="text-xs text-muted-foreground">
+              本批有效 {refreshProgress.total - (refreshProgress.import.invalid ?? 0)}
+              {" · "}已有 {refreshProgress.import.existing} · 批内去重 {refreshProgress.import.duplicates}
+              {!!refreshProgress.import.invalid && ` · 无效 ${refreshProgress.import.invalid}`}
+            </div>
+          )}
           <div className="h-1.5 overflow-hidden rounded-full bg-stone-200" role="progressbar" aria-valuenow={refreshProgress.processed} aria-valuemin={0} aria-valuemax={refreshProgress.total}>
             <div className="h-full bg-emerald-600 transition-all" style={{ width: `${refreshProgress.total ? (refreshProgress.processed / refreshProgress.total) * 100 : 0}%` }} />
           </div>
           {refreshProgress.errors.length > 0 ? (
             <details className="text-sm text-rose-700">
-              <summary className="cursor-pointer">失败账号（{refreshProgress.failed}）</summary>
+              <summary className="cursor-pointer">
+                失败账号（{refreshProgress.failed}）
+                {refreshProgress.failed > refreshProgress.errors.length && ` · 仅显示前 ${refreshProgress.errors.length} 条`}
+              </summary>
               <ul className="mt-2 max-h-48 space-y-1 overflow-y-auto">
                 {refreshProgress.errors.map((item, index) => (
                   <li key={`${item.account}-${index}`} className="break-words">
@@ -943,19 +1172,59 @@ function AccountsPageContent() {
         </section>
       ) : null}
 
-      <Dialog open={Boolean(editingAccount)} onOpenChange={(open) => (!open ? setEditingAccount(null) : null)}>
-        <DialogContent showCloseButton={false} className="rounded-2xl p-6">
+      <Dialog open={Boolean(editingAccount)} onOpenChange={(open) => { if (!open) closeAccountEditor(); }}>
+        <DialogContent showCloseButton={false} className="max-h-[85vh] overflow-y-auto rounded-2xl p-6">
           <DialogHeader className="gap-2">
             <DialogTitle>编辑账户</DialogTitle>
             <DialogDescription className="text-sm leading-6">
-              修改账号状态和上游出口。
+              修改账号状态、上游出口和登录凭据。
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-4">
             <div className="space-y-2">
-              <label className="text-sm font-medium text-foreground">账号组</label>
+              <label htmlFor="account-login-password" className="text-sm font-medium text-stone-700">登录密码</label>
+              <div className="relative">
+                <Input id="account-login-password" type={showEditPassword ? "text" : "password"} value={editPassword} onChange={(event) => setEditPassword(event.target.value)} placeholder={editingAccount?.password ? "已保存，留空不修改" : "输入登录密码"} autoComplete="new-password" className="pr-10" />
+                <button
+                  type="button"
+                  className="absolute inset-y-0 right-0 inline-flex w-10 items-center justify-center rounded-r-md text-muted-foreground transition hover:text-foreground"
+                  onClick={() => setShowEditPassword((visible) => !visible)}
+                  aria-label={showEditPassword ? "隐藏登录密码" : "显示登录密码"}
+                  title={showEditPassword ? "隐藏登录密码" : "显示登录密码"}
+                >
+                  {showEditPassword ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
+                </button>
+              </div>
+            </div>
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label htmlFor="account-mfa-secret" className="text-sm font-medium text-stone-700">2FA 设置密钥</label>
+                <Button type="button" size="sm" variant="outline" disabled={!editMFASecret.trim()} onClick={copySetupKey}>
+                  <Copy className="size-3.5" />复制设置密钥
+                </Button>
+              </div>
+              <div className="relative">
+                <Input id="account-mfa-secret" type={showEditMFASecret ? "text" : "password"} value={editMFASecret} onChange={(event) => setEditMFASecret(event.target.value)} placeholder={editingAccount?.mfa_secret ? "已保存，留空不修改" : "输入验证器密钥"} autoComplete="off" spellCheck={false} className="pr-10" />
+                <button
+                  type="button"
+                  className="absolute inset-y-0 right-0 inline-flex w-10 items-center justify-center rounded-r-md text-muted-foreground transition hover:text-foreground"
+                  onClick={() => setShowEditMFASecret((visible) => !visible)}
+                  aria-label={showEditMFASecret ? "隐藏 2FA 密钥" : "显示 2FA 密钥"}
+                  title={showEditMFASecret ? "隐藏 2FA 密钥" : "显示 2FA 密钥"}
+                >
+                  {showEditMFASecret ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
+                </button>
+              </div>
+              <div className="flex flex-wrap gap-2 text-xs" role="status">
+                <Badge variant="outline">{editMFASecret.trim() ? "新密钥未保存" : editingAccount?.mfa_secret?.trim() ? "号池已保存密钥" : "号池未保存密钥"}</Badge>
+                <Badge variant="outline">{editMFASecret.trim() ? "新密钥未验证" : editingAccount?.mfa_status === "enabled" ? "号池标记已启用" : editingAccount?.mfa_status === "failed" ? "激活失败" : "激活待确认"}</Badge>
+              </div>
+              <p className="text-xs text-muted-foreground">首次绑定时可复制本次输入的密钥备份。请在账号安全设置中完成激活后再保存。</p>
+            </div>
+            <div className="space-y-2">
+              <label className="text-sm font-medium text-stone-700">账号组</label>
               <Select value={editAccountGroupID || "none"} onValueChange={(value) => setEditAccountGroupID(value === "none" ? "" : value)}>
-                <SelectTrigger className="h-11 rounded-md border-border bg-card text-foreground"><SelectValue /></SelectTrigger>
+                <SelectTrigger className="h-11 rounded-md border-stone-200 bg-white"><SelectValue /></SelectTrigger>
                 <SelectContent>
                   <SelectItem value="none">未分组</SelectItem>
                   {accountGroups.map((group) => <SelectItem key={group.id} value={group.id}>{group.name}{!group.enabled ? "（已停用）" : ""}</SelectItem>)}
@@ -963,9 +1232,9 @@ function AccountsPageContent() {
               </Select>
             </div>
             <div className="space-y-2">
-              <label className="text-sm font-medium text-foreground">状态</label>
+              <label className="text-sm font-medium text-stone-700">状态</label>
               <Select value={editStatus} onValueChange={(value) => setEditStatus(value as AccountStatus)}>
-                <SelectTrigger className="h-11 rounded-xl border-border bg-card text-foreground">
+                <SelectTrigger className="h-11 rounded-xl border-stone-200 bg-white">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -980,9 +1249,9 @@ function AccountsPageContent() {
               </Select>
             </div>
             <div className="space-y-2">
-              <label className="text-sm font-medium text-foreground">上游出口</label>
+              <label className="text-sm font-medium text-stone-700">上游出口</label>
               <Select value={editProxyMode} onValueChange={(value) => setEditProxyMode(value as typeof editProxyMode)}>
-                <SelectTrigger className="h-11 rounded-md border-border bg-card text-foreground"><SelectValue /></SelectTrigger>
+                <SelectTrigger className="h-11 rounded-md border-stone-200 bg-white"><SelectValue /></SelectTrigger>
                 <SelectContent>
                   <SelectItem value="inherit">继承账号组或默认出口</SelectItem>
                   <SelectItem value="direct">直连</SelectItem>
@@ -992,7 +1261,7 @@ function AccountsPageContent() {
               </Select>
               {editProxyMode === "group" ? (
                 <Select value={editProxyGroupID} onValueChange={setEditProxyGroupID}>
-                  <SelectTrigger className="h-11 rounded-md border-border bg-card text-foreground"><SelectValue placeholder="选择代理组" /></SelectTrigger>
+                  <SelectTrigger className="h-11 rounded-md border-stone-200 bg-white"><SelectValue placeholder="选择代理组" /></SelectTrigger>
                   <SelectContent>
                     {proxyGroups.map((group) => <SelectItem key={group.id} value={group.id} disabled={!group.enabled || !group.nodes.some((node) => node.enabled)}>{group.name}</SelectItem>)}
                   </SelectContent>
@@ -1004,16 +1273,16 @@ function AccountsPageContent() {
           <DialogFooter className="pt-2">
             <Button
               variant="secondary"
-              className="h-10 rounded-xl bg-stone-100 px-5 text-foreground hover:bg-stone-200"
-              onClick={() => setEditingAccount(null)}
-              disabled={isUpdating}
+              className="h-10 rounded-xl bg-stone-100 px-5 text-stone-700 hover:bg-stone-200"
+              onClick={closeAccountEditor}
+              disabled={isUpdating || !emailKey(editingAccount?.email)}
             >
               取消
             </Button>
             <Button
               className="h-10 rounded-xl bg-stone-950 px-5 text-white hover:bg-stone-800"
               onClick={() => void handleUpdateAccount()}
-              disabled={isUpdating}
+              disabled={isUpdating || !emailKey(editingAccount?.email)}
             >
               {isUpdating ? <LoaderCircle className="size-4 animate-spin" /> : null}
               保存修改
@@ -1023,7 +1292,7 @@ function AccountsPageContent() {
       </Dialog>
 
       <section className="border-b border-border py-3" aria-label="账号概览">
-        <div className="grid grid-cols-2 gap-x-4 gap-y-3 sm:grid-cols-3 xl:grid-cols-6">
+        <div className="grid grid-cols-2 gap-x-4 gap-y-3 sm:grid-cols-3 xl:grid-cols-7">
           {metricCards.map((item) => {
             const Icon = item.icon;
             const value = summary[item.key];
@@ -1031,28 +1300,57 @@ function AccountsPageContent() {
               <div key={item.key} className="min-w-0 border-l border-border pl-3 sm:pl-4">
                 <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
                   <Icon className={cn("size-3.5 shrink-0", item.color)} />
-                  <span>{item.label}</span>
+                  <span>{item.key === "quota" && unknown && !unlimited ? "已知剩余额度" : item.label}</span>
                 </div>
                 <div className={cn("mt-1 font-data text-xl font-semibold tabular-nums", item.color)}>
                   {typeof value === "number" ? formatCompact(value) : value}
                 </div>
+                {item.key === "quota" && unknown > 0 ? (
+                  <button type="button" onClick={showUnknownQuota} className="mt-1 cursor-pointer text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline" title="查看正常账号中额度未知的账号，这些账号未计入剩余额度">
+                    {unknown} 个正常账号额度未知
+                  </button>
+                ) : null}
               </div>
             );
           })}
         </div>
       </section>
 
+      <section className="border-b border-border py-4" aria-label="系统可用模型">
+        <div className="mb-3 flex items-center gap-2">
+          <h2 className="text-sm font-medium">系统可用模型 <span className="text-muted-foreground">({availableModels.length})</span></h2>
+          <Button variant="ghost" size="icon" className="size-7 rounded-md" onClick={() => void loadModels()} disabled={isLoadingModels} title="刷新模型列表" aria-label="刷新模型列表">
+            <RefreshCw className={cn("size-3.5", isLoadingModels && "animate-spin")} />
+          </Button>
+        </div>
+        {availableModels.length > 0 ? (
+          <div className="flex flex-wrap gap-2">
+            {availableModels.map((model) => (
+              <button key={model.id} type="button" onClick={() => void copyModel(model.id)} title={`点击复制 ${model.id}`} className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border bg-background px-2.5 py-1 text-xs text-foreground transition hover:bg-secondary">
+                <Copy className="size-3 shrink-0 text-muted-foreground" />
+                <span className="break-all text-left">{model.id}</span>
+              </button>
+            ))}
+          </div>
+        ) : (
+          <p className="text-sm text-muted-foreground">{isLoadingModels ? "正在加载模型列表..." : modelsError || "当前暂无可用模型"}</p>
+        )}
+      </section>
+
       <section className="pt-4">
+        {healthFilter === "rt_retry" && (
+          <p className="mb-3 text-sm text-amber-700">上次刷新未确认，原 RT 已保留，等待后续刷新复查。</p>
+        )}
         <div className="flex flex-wrap items-center gap-2">
             <div className="relative min-w-[220px] flex-1 sm:max-w-sm">
-              <Search className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
+              <Search className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-stone-400" />
               <Input
                 value={query}
                 onChange={(event) => {
                   setQuery(event.target.value);
                   setPage(1);
                 }}
-                placeholder="搜索邮箱、ID、Token 或套餐"
+                placeholder="邮箱、ID、套餐或完整 Token"
                 aria-label="搜索账号"
                 className="h-9 rounded-md border-border bg-background pl-10"
               />
@@ -1093,6 +1391,18 @@ function AccountsPageContent() {
                 ))}
               </SelectContent>
             </Select>
+            <Select value={healthFilter} onValueChange={(value) => { setHealthFilter(value); setPage(1); }}>
+              <SelectTrigger aria-label="筛选健康状态" className="h-9 w-[148px] rounded-md"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">全部健康状态</SelectItem>
+                <SelectItem value="failed">连续失败 ≥ 2 次</SelectItem>
+                <SelectItem value="refresh">刷新失败</SelectItem>
+                <SelectItem value="rt_missing_or_invalid">RT 缺失或失效</SelectItem>
+                <SelectItem value="rt_retry">RT 待复查</SelectItem>
+                <SelectItem value="unknown">额度未知</SelectItem>
+                <SelectItem value="unidentified">未识别邮箱</SelectItem>
+              </SelectContent>
+            </Select>
             <Select
               value={trialFilter}
               onValueChange={(value) => {
@@ -1117,6 +1427,32 @@ function AccountsPageContent() {
                 {accountGroups.map((group) => <SelectItem key={group.id} value={group.id}>{group.name}</SelectItem>)}
               </SelectContent>
             </Select>
+            <DateRangeFilter
+              startDate={createdStartDate}
+              endDate={createdEndDate}
+              onChange={(startDate, endDate) => {
+                setCreatedStartDate(startDate);
+                setCreatedEndDate(endDate);
+                setPage(1);
+              }}
+              placeholder="创建时间"
+              className="w-auto"
+              triggerClassName="h-9 rounded-md border-border bg-background text-foreground"
+            />
+            {createdStartDate || createdEndDate ? (
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-9"
+                onClick={() => {
+                  setCreatedStartDate("");
+                  setCreatedEndDate("");
+                  setPage(1);
+                }}
+              >
+                清除日期
+              </Button>
+            ) : null}
             <div className="inline-flex h-9 shrink-0 items-center rounded-md border border-border bg-secondary/40 p-1 sm:ml-auto">
               <button
                 type="button"
@@ -1160,16 +1496,25 @@ function AccountsPageContent() {
         <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-border py-3">
           <AccountImportDialog
             disabled={showProgress}
-            onImported={(items) => {
-              setAccounts(items);
+            onImported={(progressId, stream) => {
+              if (progressId) {
+                setIsRefreshing(true);
+                importStreamRef.current = stream ?? null;
+                setRefreshProgress(stream?.initial ?? null);
+                setActiveRefreshId(progressId);
+                window.sessionStorage.setItem("accounts.importProgressId", progressId);
+              }
+              cancelPendingSelection();
               setSelectedIds([]);
-              setPage(1);
+              statsCache.current = null;
+              if (page === 1) void loadAccounts(true, true);
+              else setPage(1);
             }}
           />
-          <AccountGroupsDialog groups={accountGroups} proxyGroups={proxyGroups} accounts={accounts} onChanged={async () => { const data = await fetchAccountGroups(); setAccountGroups(data.groups); }} />
+          <AccountGroupsDialog groups={accountGroups} proxyGroups={proxyGroups} counts={result?.groups ?? {}} onChanged={async () => { await loadAccounts(true, true); const data = await fetchAccountGroups(); setAccountGroups(data.groups); }} />
           <Popover open={groupMenuOpen} onOpenChange={setGroupMenuOpen}>
             <PopoverTrigger asChild>
-              <Button variant="outline" className="h-9 rounded-md" disabled={selectedTokens.length === 0 || isBatchUpdating}><UsersRound className="size-4" />分组选中</Button>
+              <Button variant="outline" className="h-9 rounded-md" disabled={selectedEmails.length === 0 || isBatchUpdating}><UsersRound className="size-4" />分组选中</Button>
             </PopoverTrigger>
             <PopoverContent align="start" className="w-48 rounded-md border-border p-1">
               <button type="button" onClick={() => void handleAssignGroup("")} className="w-full rounded-sm px-3 py-2 text-left text-sm hover:bg-secondary">移出账号组</button>
@@ -1178,51 +1523,56 @@ function AccountsPageContent() {
           </Popover>
           <Popover>
             <PopoverTrigger asChild>
-              <Button variant="outline" className="h-9 rounded-md" disabled={accounts.length === 0}>
+              <Button variant="outline" className="h-9 rounded-md" disabled={summary.total === 0}>
                 <Download className="size-4" />
                 导出
               </Button>
             </PopoverTrigger>
             <PopoverContent align="start" className="w-64 rounded-md border-border p-1">
               {([
-                ["选中账号 · Token TXT", selectedAccounts, "txt"],
-                ["选中账号 · 完整 JSON", selectedAccounts, "json"],
-                ["全部账号 · Token TXT", accounts, "txt"],
-                ["全部账号 · 完整 JSON", accounts, "json"],
-              ] as const).map(([label, items, format]) => (
-                <button key={label} type="button" disabled={items.length === 0} onClick={() => downloadAccounts(items, format)} className="w-full rounded-sm px-3 py-2 text-left text-sm hover:bg-secondary disabled:opacity-40">
+                ["选中账号 · Token TXT", true, "txt"],
+                ["选中账号 · 邮箱----密码----2FA", true, "credentials"],
+                ["选中账号 · 完整 JSON", true, "json"],
+                ["全部账号 · Token TXT", false, "txt"],
+                ["全部账号 · 邮箱----密码----2FA", false, "credentials"],
+                ["全部账号 · 完整 JSON", false, "json"],
+              ] as const).map(([label, selected, format]) => (
+                <button key={label} type="button" disabled={selected && selectedEmails.length === 0} onClick={() => void exportRows(selected, format)} className="w-full rounded-sm px-3 py-2 text-left text-sm hover:bg-secondary disabled:opacity-40">
                   {label}
                 </button>
               ))}
             </PopoverContent>
           </Popover>
-          <Button variant="outline" className="h-9 rounded-md" onClick={() => void handleRefreshAccounts(selectedTokens)} disabled={selectedTokens.length === 0 || isRefreshing}>
+          <Button variant="outline" className="h-9 rounded-md" onClick={() => void handleRefreshAccounts(selectedEmails)} disabled={selectedEmails.length === 0 || isRefreshing}>
             {isRefreshing ? <LoaderCircle className="size-4 animate-spin" /> : <RefreshCw className="size-4" />}
             刷新选中
           </Button>
-          <Button variant="outline" className="h-9 rounded-md" onClick={() => void handleRefreshAccounts(accounts.map((item) => item.access_token))} disabled={showProgress || accounts.length === 0}>
+          <Button variant="outline" className="h-9 rounded-md" title="刷新全部账号，跳过异常和封号账号" onClick={() => void handleRefreshAccounts()} disabled={showProgress || summary.total === summary.abnormal + summary.banned}>
             <RefreshCw className="size-4" />
             刷新全部
           </Button>
           <Popover>
             <PopoverTrigger asChild>
-              <Button variant="outline" className="h-9 rounded-md" disabled={accounts.length === 0}>
+              <Button variant="outline" className="h-9 rounded-md" disabled={summary.total === 0}>
                 <MoreHorizontal className="size-4" />
                 批量处理
               </Button>
             </PopoverTrigger>
             <PopoverContent align="start" className="w-56 rounded-md border-border p-1">
-              <button type="button" onClick={() => setSelectedIds(accounts.map((item) => item.access_token))} className="w-full rounded-sm px-3 py-2 text-left text-sm hover:bg-secondary">全选账号</button>
-              <button type="button" onClick={() => setSelectedIds((prev) => Array.from(new Set([...prev, ...filteredAccounts.map((item) => item.access_token)])))} className="w-full rounded-sm px-3 py-2 text-left text-sm hover:bg-secondary">全选筛选结果</button>
-              <button type="button" disabled={selectedIds.length === 0} onClick={() => setSelectedIds([])} className="w-full rounded-sm px-3 py-2 text-left text-sm hover:bg-secondary disabled:opacity-40">取消选择</button>
+              <button type="button" onClick={() => void selectAll(false)} className="w-full rounded-sm px-3 py-2 text-left text-sm hover:bg-secondary">全选账号</button>
+              <button type="button" onClick={() => void selectAll(true)} className="w-full rounded-sm px-3 py-2 text-left text-sm hover:bg-secondary">全选筛选结果</button>
+              <button type="button" disabled={!selecting && selectedIds.length === 0} onClick={() => { cancelPendingSelection(); setSelectedIds([]); }} className="w-full rounded-sm px-3 py-2 text-left text-sm hover:bg-secondary disabled:opacity-40">取消选择</button>
               <div className="my-1 border-t border-border" />
-              <button type="button" disabled={selectedTokens.length === 0 || isBatchUpdating} onClick={() => void handleUpdateStatuses(selectedTokens, "正常")} className="w-full rounded-sm px-3 py-2 text-left text-sm hover:bg-secondary disabled:opacity-40">批量启用</button>
-              <button type="button" disabled={selectedTokens.length === 0 || isBatchUpdating} onClick={() => void handleUpdateStatuses(selectedTokens, "禁用")} className="w-full rounded-sm px-3 py-2 text-left text-sm hover:bg-secondary disabled:opacity-40">批量禁用</button>
-              <button type="button" disabled={abnormalTokens.length === 0 || isDeleting} onClick={() => void handleDeleteTokens(abnormalTokens)} className="w-full rounded-sm px-3 py-2 text-left text-sm text-rose-600 hover:bg-rose-50 disabled:opacity-40">移除异常账号</button>
-              <button type="button" disabled={selectedTokens.length === 0 || isDeleting} onClick={() => void handleDeleteTokens(selectedTokens)} className="w-full rounded-sm px-3 py-2 text-left text-sm text-rose-600 hover:bg-rose-50 disabled:opacity-40">删除选中</button>
+              <button type="button" disabled={selectedEmails.length === 0 || isBatchUpdating} onClick={() => void handleUpdateStatuses(selectedEmails, "active")} className="w-full rounded-sm px-3 py-2 text-left text-sm hover:bg-secondary disabled:opacity-40">批量启用</button>
+              <button type="button" disabled={selectedEmails.length === 0 || isBatchUpdating} onClick={() => void handleUpdateStatuses(selectedEmails, "disabled")} className="w-full rounded-sm px-3 py-2 text-left text-sm hover:bg-secondary disabled:opacity-40">批量禁用</button>
+              <button type="button" disabled={selectedEmails.length === 0 || isDeleting} onClick={() => void handleDeleteEmails(selectedEmails)} className="w-full rounded-sm px-3 py-2 text-left text-sm text-rose-600 hover:bg-rose-50 disabled:opacity-40">删除选中</button>
             </PopoverContent>
           </Popover>
-          {selectedIds.length > 0 ? <span className="text-xs font-medium text-muted-foreground">已选 {selectedIds.length}</span> : null}
+          {selecting ? (
+            <span role="status" className="inline-flex items-center gap-1 text-xs text-muted-foreground">
+              <LoaderCircle className="size-3 animate-spin" />正在选择
+            </span>
+          ) : selectedIds.length > 0 ? <span className="text-xs font-medium text-muted-foreground">已选 {selectedIds.length}</span> : null}
           {viewMode === "grid" ? (
             <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-muted-foreground sm:ml-auto">
               <Checkbox checked={allCurrentSelected} onCheckedChange={(checked) => toggleSelectAll(Boolean(checked))} />
@@ -1234,7 +1584,12 @@ function AccountsPageContent() {
           </Button>
         </div>
 
-        {isLoading && accounts.length === 0 ? (
+        {failed ? (
+          <div role="alert" className="flex items-center justify-center gap-2 border-t border-border py-10 text-sm">
+            账户列表加载失败
+            <Button variant="outline" size="sm" onClick={() => void loadAccounts()}><RefreshCw className="size-4" />重试</Button>
+          </div>
+        ) : waiting ? (
           <div className="flex items-center justify-center gap-2 border-t border-border py-14 text-sm text-muted-foreground">
             <LoaderCircle className="size-4 animate-spin" />
             正在加载账户
@@ -1244,7 +1599,7 @@ function AccountsPageContent() {
         <div
           className={cn(
             "border-t border-border",
-            isLoading && accounts.length === 0 ? "hidden" : "",
+            waiting || failed ? "hidden" : "",
           )}
         >
           <div>
@@ -1259,69 +1614,31 @@ function AccountsPageContent() {
                         onCheckedChange={(checked) => toggleSelectAll(Boolean(checked))}
                       />
                     </th>
-                    <th className="w-56 px-4 py-2.5 font-medium">Token</th>
                     <th className="w-36 px-4 py-2.5 font-medium">类型</th>
                     <th className="w-24 px-4 py-2.5 font-medium">状态</th>
                     <th className="w-56 px-4 py-2.5 font-medium">账号信息</th>
                     <th className="w-24 px-4 py-2.5 font-medium">额度</th>
                     <th className="w-40 px-4 py-2.5 font-medium">恢复时间</th>
                     <th className="w-36 px-4 py-2.5 font-medium">注册时间</th>
-                    <th className="w-18 px-4 py-2.5 font-medium">成功</th>
-                    <th className="w-18 px-4 py-2.5 font-medium">失败</th>
+                    <th className="w-18 px-4 py-2.5 font-medium" title="当前额度窗口内的调用成功次数">成功</th>
+                    <th className="w-18 px-4 py-2.5 font-medium" title="当前额度窗口内的失败次数">失败</th>
                     <th className="w-24 px-4 py-2.5 font-medium">操作</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {currentRows.map((account) => {
+                  {currentRows.map((account, index) => {
+                    const windowStats = accountWindowStats(account, statsNow);
                     return (
                       <tr
-                        key={account.access_token}
+                        key={account.id ?? (emailKey(account.email) || `unresolved:${index}`)}
                         className="border-b border-border/60 text-sm text-foreground/80 transition-colors even:bg-secondary/30 hover:bg-secondary/60"
                       >
                         <td className="px-4 py-3">
                           <Checkbox
-                            checked={selectedIds.includes(account.access_token)}
-                            onCheckedChange={(checked) => {
-                              setSelectedIds((prev) =>
-                                checked
-                                  ? Array.from(new Set([...prev, account.access_token]))
-                                  : prev.filter((item) => item !== account.access_token),
-                              );
-                            }}
+                            disabled={!emailKey(account.email)}
+                            checked={selectedSet.has(emailKey(account.email))}
+                            onCheckedChange={(checked) => selectRows([account], Boolean(checked))}
                           />
-                        </td>
-                        <td className="px-4 py-3">
-                          <div className="flex items-center gap-2">
-                            <span className="font-data text-[12.5px] text-foreground">
-                              {maskToken(account.access_token)}
-                            </span>
-                            <button
-                              type="button"
-                              title="复制 Token"
-                              aria-label="复制 Token"
-                              className="cursor-pointer rounded-md p-1 text-muted-foreground transition hover:bg-secondary hover:text-foreground"
-                              onClick={() => {
-                                void navigator.clipboard.writeText(account.access_token);
-                                toast.success("token 已复制");
-                              }}
-                            >
-                              <Copy className="size-4" />
-                            </button>
-                          </div>
-                          <div className="mt-1 flex items-center gap-2 text-[11px] text-muted-foreground">
-                            <span>AT 已保存</span>
-                            <span>·</span>
-                            <span className={account.refresh_token ? "text-emerald-700" : ""}>RT {account.refresh_token ? "已保存" : "缺失"}</span>
-                            {account.refresh_token ? (
-                              <button type="button" title="复制 Refresh Token" aria-label="复制 Refresh Token" onClick={() => {
-                                void navigator.clipboard.writeText(account.refresh_token ?? "");
-                                toast.success("Refresh Token 已复制");
-                              }} className="rounded-sm p-0.5 hover:text-foreground">
-                                <Copy className="size-3" />
-                              </button>
-                            ) : null}
-                          </div>
-                          <div className="mt-1 text-[11px] text-muted-foreground">出口：{accountProxyLabel(account, proxyGroups, accountGroups)}</div>
                         </td>
                         <td className="px-4 py-3">
                           <div className="flex flex-wrap gap-1.5">
@@ -1343,58 +1660,48 @@ function AccountsPageContent() {
                             <span
                               className={cn(
                                 "size-2 rounded-full ring-[3px]",
-                                account.status === "正常" && "bg-emerald-500 ring-emerald-500/15",
-                                account.status === "限流" && "bg-amber-500 ring-amber-500/15",
-                                account.status === "异常" && "bg-rose-500 ring-rose-500/15",
-                                account.status === "禁用" && "bg-stone-400 ring-stone-400/15",
+                                account.status === "active" && "bg-emerald-500 ring-emerald-500/15",
+                                account.status === "limited" && "bg-amber-500 ring-amber-500/15",
+                                account.status === "abnormal" && "bg-rose-500 ring-rose-500/15",
+                                account.status === "banned" && "bg-red-700 ring-red-700/15",
+                                account.status === "disabled" && "bg-stone-400 ring-stone-400/15",
                               )}
                             />
-                            <span className="text-sm font-medium text-foreground">{account.status}</span>
+                            <span className="text-sm font-medium text-foreground">{accountStatusLabels[account.status]}</span>
                           </span>
                         </td>
                         <td className="px-4 py-3">
-                          <div className="font-data text-[12px] leading-5 text-muted-foreground">{account.email ?? "—"}</div>
-                          {account.password ? (
-                            <button
-                              type="button"
-                              title="复制登录密码"
-                              aria-label="复制登录密码"
-                              onClick={() => void copyPassword(account)}
-                              className="mt-1 inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
-                            >
-                              <Copy className="size-3.5" /> 密码
-                            </button>
-                          ) : null}
-                          {account.mfa_status ? (
-                            <div className="mt-1 flex items-center gap-2 text-xs text-muted-foreground">
-                              <span>2FA {account.mfa_status === "enabled" ? "已启用" : account.mfa_status === "pending" ? "待确认" : "失败"}</span>
-                              {account.mfa_secret ? (
-                                <button
-                                  type="button"
-                                  title="复制 2FA 密钥"
-                                  aria-label="复制 2FA 密钥"
-                                  onClick={() => {
-                                    void navigator.clipboard.writeText(account.mfa_secret!);
-                                    toast.success("2FA 密钥已复制");
-                                  }}
-                                  className="cursor-pointer hover:text-foreground"
-                                >
-                                  <Copy className="size-3.5" />
-                                </button>
-                              ) : null}
-                              {account.mfa_status === "enabled" ? (
-                                <button
-                                  type="button"
-                                  title="复制当前 2FA 验证码"
-                                  aria-label="复制当前 2FA 验证码"
-                                  onClick={() => void copyMFACode(account)}
-                                  className="cursor-pointer hover:text-foreground"
-                                >
-                                  <KeyRound className="size-3.5" />
-                                </button>
-                              ) : null}
-                            </div>
-                          ) : null}
+                          <div className="font-data text-[12px] leading-5 text-muted-foreground">{account.email || `未识别邮箱 #${account.id}`}</div>
+                          <AccountHealth account={account} view="table" />
+                          <div className="mt-1 text-[11px] text-muted-foreground">出口：{accountProxyLabel(account, proxyGroups, accountGroups)}</div>
+                          <button
+                            type="button"
+                            title="复制账号----密码----2FA 密钥"
+                            aria-label="账号凭据"
+                            onClick={() => void copyCredentials(account)}
+                            className="mt-1 inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
+                          >
+                            <Copy className="size-3.5" /> 账号凭据
+                          </button>
+                          <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground empty:hidden">
+                            {account.mfa_status ? (
+                              <span className="inline-flex items-center gap-2">
+                                2FA {account.mfa_status === "enabled" ? "已启用" : account.mfa_status === "pending" ? "待确认" : "失败"}
+                                {canCopyMFACode(account) ? (
+                                  <button
+                                    type="button"
+                                    title="复制当前 2FA 验证码"
+                                    aria-label="复制当前 2FA 验证码"
+                                    onClick={() => void copyMFACode(account)}
+                                    className="cursor-pointer hover:text-foreground"
+                                  >
+                                    <KeyRound className="size-3.5" />
+                                  </button>
+                                ) : null}
+                              </span>
+                            ) : null}
+                            <RefreshTokenBadge account={account} />
+                          </div>
                         </td>
                         <td className="px-4 py-3">
                           <span className="font-data tabular-nums text-sm font-semibold text-foreground">
@@ -1415,8 +1722,8 @@ function AccountsPageContent() {
                         <td className="px-4 py-3 font-data text-xs leading-5 text-muted-foreground">
                           {formatDateTime(account.created_at)}
                         </td>
-                        <td className="px-4 py-3 font-data tabular-nums text-emerald-600">{account.success}</td>
-                        <td className="px-4 py-3 font-data tabular-nums text-rose-500">{account.fail}</td>
+                        <td className="px-4 py-3 font-data tabular-nums text-emerald-600">{windowStats?.success ?? "—"}</td>
+                        <td className="px-4 py-3 font-data tabular-nums text-rose-500">{windowStats?.fail ?? "—"}</td>
                         <td className="px-4 py-3">
                           <div className="flex items-center gap-0.5 text-muted-foreground">
                             <button
@@ -1425,7 +1732,7 @@ function AccountsPageContent() {
                               aria-label="编辑账号"
                               className="cursor-pointer rounded-md p-1.5 transition hover:bg-secondary hover:text-foreground"
                               onClick={() => openEditDialog(account)}
-                              disabled={isUpdating}
+                              disabled={isUpdating || !emailKey(account.email)}
                             >
                               <Pencil className="size-4" />
                             </button>
@@ -1434,28 +1741,28 @@ function AccountsPageContent() {
                               title="刷新账号信息和额度"
                               aria-label="刷新账号信息和额度"
                               className="cursor-pointer rounded-md p-1.5 transition hover:bg-secondary hover:text-foreground"
-                              onClick={() => void handleRefreshAccounts([account.access_token])}
-                              disabled={isRefreshing}
+                              onClick={() => void handleRefreshAccounts([emailKey(account.email)])}
+                              disabled={isRefreshing || !emailKey(account.email)}
                             >
                               <RefreshCw className={cn("size-4", isRefreshing ? "animate-spin" : "")} />
                             </button>
                             <button
                               type="button"
-                              title={account.status === "禁用" ? "启用账号" : "禁用账号"}
-                              aria-label={account.status === "禁用" ? "启用账号" : "禁用账号"}
+                              title={account.status === "disabled" ? "启用账号" : "禁用账号"}
+                              aria-label={account.status === "disabled" ? "启用账号" : "禁用账号"}
                               className="cursor-pointer rounded-md p-1.5 transition hover:bg-secondary hover:text-foreground"
-                              onClick={() => void handleUpdateStatuses([account.access_token], account.status === "禁用" ? "正常" : "禁用")}
-                              disabled={isBatchUpdating}
+                              onClick={() => void handleUpdateStatuses([emailKey(account.email)], account.status === "disabled" ? "active" : "disabled")}
+                              disabled={isBatchUpdating || !emailKey(account.email)}
                             >
-                              {account.status === "禁用" ? <CheckCircle2 className="size-4" /> : <Ban className="size-4" />}
+                              {account.status === "disabled" ? <CheckCircle2 className="size-4" /> : <Ban className="size-4" />}
                             </button>
                             <button
                               type="button"
                               title="删除账号"
                               aria-label="删除账号"
                               className="cursor-pointer rounded-md p-1.5 transition hover:bg-rose-50 hover:text-rose-500"
-                              onClick={() => void handleDeleteTokens([account.access_token])}
-                              disabled={isDeleting}
+                              onClick={() => void deleteRow(account)}
+                              disabled={isDeleting || (!emailKey(account.email) && !account.id)}
                             >
                               <Trash2 className="size-4" />
                             </button>
@@ -1468,64 +1775,50 @@ function AccountsPageContent() {
               </table>
             </div>
             ) : (
-              <div className="grid gap-3 p-4 sm:grid-cols-2 xl:grid-cols-3">
-                {currentRows.map((account) => (
-                  <AccountCard
-                    key={account.access_token}
+              <div className="grid gap-3 p-4 sm:grid-cols-2 xl:grid-cols-5">
+                {currentRows.map((account, index) => {
+                  return <AccountCard
+                    key={account.id ?? (emailKey(account.email) || `unresolved:${index}`)}
                     account={account}
+                    statsNow={statsNow}
                     proxyLabel={accountProxyLabel(account, proxyGroups, accountGroups)}
-                    selected={selectedIds.includes(account.access_token)}
-                    onSelectChange={(checked) => {
-                      setSelectedIds((prev) =>
-                        checked
-                          ? Array.from(new Set([...prev, account.access_token]))
-                          : prev.filter((item) => item !== account.access_token),
-                      );
-                    }}
+                    selected={selectedSet.has(emailKey(account.email))}
+                    onSelectChange={(checked) => selectRows([account], checked)}
                     onEdit={() => openEditDialog(account)}
-                    onRefresh={() => void handleRefreshAccounts([account.access_token])}
-                    onToggleStatus={() => void handleUpdateStatuses([account.access_token], account.status === "禁用" ? "正常" : "禁用")}
-                    onDelete={() => void handleDeleteTokens([account.access_token])}
-                    onCopyToken={() => {
-                      void navigator.clipboard.writeText(account.access_token);
-                      toast.success("token 已复制");
-                    }}
-                    onCopyPassword={() => void copyPassword(account)}
-                    onCopyMFA={() => {
-                      if (!account.mfa_secret) return;
-                      void navigator.clipboard.writeText(account.mfa_secret);
-                      toast.success("2FA 密钥已复制");
-                    }}
+                    onRefresh={() => void handleRefreshAccounts([emailKey(account.email)])}
+                    onToggleStatus={() => void handleUpdateStatuses([emailKey(account.email)], account.status === "disabled" ? "active" : "disabled")}
+                    onDelete={() => void deleteRow(account)}
+                    onCopyCredentials={() => void copyCredentials(account)}
                     onCopyMFACode={() => void copyMFACode(account)}
                     isRefreshing={isRefreshing}
                     isDeleting={isDeleting}
                     isUpdating={isUpdating}
-                  />
-                ))}
+                  />;
+                })}
               </div>
             )}
 
             {!isLoading && currentRows.length === 0 ? (
               <div className="flex flex-col items-center justify-center gap-3 px-6 py-14 text-center">
-                <div className="rounded-xl bg-stone-100 p-3 text-muted-foreground">
+                <div className="rounded-xl bg-stone-100 p-3 text-stone-500">
                   <Search className="size-5" />
                 </div>
                 <div className="space-y-1">
-                  <p className="text-sm font-medium text-foreground">没有匹配的账户</p>
-                  <p className="text-sm text-muted-foreground">调整筛选条件或搜索关键字后重试。</p>
+                  <p className="text-sm font-medium text-stone-700">没有匹配的账户</p>
+                  <p className="text-sm text-stone-500">调整筛选条件或搜索关键字后重试。</p>
                 </div>
               </div>
             ) : null}
 
-            <div className="border-t border-border px-4 py-4">
+            <div className="border-t border-stone-100 px-4 py-4">
               <div className="flex items-center justify-center gap-3 overflow-x-auto whitespace-nowrap">
-                <div className="shrink-0 text-sm text-muted-foreground">
-                显示第 {filteredAccounts.length === 0 ? 0 : startIndex + 1} -{" "}
-                {Math.min(startIndex + Number(pageSize), filteredAccounts.length)} 条，共{" "}
-                {filteredAccounts.length} 条
+                <div className="shrink-0 text-sm text-stone-500">
+                显示第 {total === 0 ? 0 : startIndex + 1} -{" "}
+                {Math.min(startIndex + Number(pageSize), total)} 条，共{" "}
+                {total} 条
                 </div>
 
-                <span className="shrink-0 text-sm leading-none text-muted-foreground">
+                <span className="shrink-0 text-sm leading-none text-stone-500">
                   {safePage} / {pageCount} 页
                 </span>
                 <Select
@@ -1535,7 +1828,7 @@ function AccountsPageContent() {
                     setPage(1);
                   }}
                 >
-                  <SelectTrigger className="h-10 w-[108px] shrink-0 rounded-lg border-border bg-card text-foreground text-sm leading-none">
+                  <SelectTrigger className="h-10 w-[108px] shrink-0 rounded-lg border-stone-200 bg-white text-sm leading-none">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -1548,7 +1841,7 @@ function AccountsPageContent() {
                 <Button
                   variant="outline"
                   size="icon"
-                  className="size-10 shrink-0 rounded-lg border-border bg-card text-foreground"
+                  className="size-10 shrink-0 rounded-lg border-stone-200 bg-white"
                   disabled={safePage <= 1}
                   onClick={() => setPage((prev) => Math.max(1, prev - 1))}
                 >
@@ -1556,7 +1849,7 @@ function AccountsPageContent() {
                 </Button>
                 {paginationItems.map((item, index) =>
                   item === "..." ? (
-                    <span key={`ellipsis-${index}`} className="px-1 text-sm text-muted-foreground">
+                    <span key={`ellipsis-${index}`} className="px-1 text-sm text-stone-400">
                       ...
                     </span>
                   ) : (
@@ -1566,8 +1859,8 @@ function AccountsPageContent() {
                       className={cn(
                         "h-10 min-w-10 shrink-0 rounded-lg px-3",
                         item === safePage
-                          ? "bg-primary text-primary-foreground hover:bg-primary/90"
-                          : "border-border bg-card text-foreground hover:bg-accent",
+                          ? "bg-stone-950 text-white hover:bg-stone-800"
+                          : "border-stone-200 bg-white text-stone-700",
                       )}
                       onClick={() => setPage(item)}
                     >
@@ -1578,7 +1871,7 @@ function AccountsPageContent() {
                 <Button
                   variant="outline"
                   size="icon"
-                  className="size-10 shrink-0 rounded-lg border-border bg-card text-foreground"
+                  className="size-10 shrink-0 rounded-lg border-stone-200 bg-white"
                   disabled={safePage >= pageCount}
                   onClick={() => setPage((prev) => Math.min(pageCount, prev + 1))}
                 >
@@ -1599,7 +1892,7 @@ export default function AccountsPage() {
   if (isCheckingAuth || !session || session.role !== "admin") {
     return (
       <div className="flex min-h-[40vh] items-center justify-center">
-        <LoaderCircle className="size-5 animate-spin text-muted-foreground" />
+        <LoaderCircle className="size-5 animate-spin text-stone-400" />
       </div>
     );
   }

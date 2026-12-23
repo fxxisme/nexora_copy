@@ -1,0 +1,35 @@
+{
+  "enabled": false,
+  "mail": {
+    "request_timeout": 0,
+    "wait_timeout": 0,
+    "wait_interval": 0,
+    "api_use_register_proxy": false,
+    "providers": null
+  },
+  "proxy": "",
+  "proxy_api": {
+    "enabled": true,
+    "mode": "",
+    "url": "http://white.1024proxy.com/white/api?region=US\u0026num=5\u0026key=private-api-key",
+    "protocol": "http",
+    "template": ""
+  },
+  "total": 0,
+  "threads": 10,
+  "mode": "",
+  "target_quota": 0,
+  "target_available": 0,
+  "check_interval": 0,
+  "fixed_password": "",
+  "stats": {
+    "success": 0,
+    "partial": 0,
+    "fail": 0,
+    "done": 0,
+    "running": 0,
+    "queued": 0,
+    "pending_repair_count": 0,
+    "threads": 0
+  }
+}

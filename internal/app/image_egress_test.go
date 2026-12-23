@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"net/http/httptest"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -39,11 +40,11 @@ func TestImageProxyRouteUsesOtherNodeAndWaitsForCapacity(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) || !isProxyConnectionFailure(err) {
 		t.Fatalf("full group should respect request deadline: %v", err)
 	}
-	if err := store.SaveAccounts([]Account{{AccessToken: "token", Status: "正常", Quota: 3}}); err != nil {
+	if err := store.SaveAccounts([]Account{{AccessToken: "token", Status: "active", Quota: 3}}); err != nil {
 		t.Fatal(err)
 	}
-	s.markAccountFailure("token", err, true, "")
-	if account := store.LoadAccounts()[0]; account.Fail != 0 || account.Status != "正常" {
+	s.markAccountFailureFor(s.store.LoadAccounts()[0], err, true, "")
+	if account := store.LoadAccounts()[0]; account.Fail != 0 || account.Status != "active" {
 		t.Fatalf("egress capacity wait changed account health: %+v", account)
 	}
 	releaseFirst()
@@ -205,4 +206,19 @@ func TestImageProxyReservationReleasedAfterGenerationFailure(t *testing.T) {
 		t.Fatalf("reservation was not released: %v", err)
 	}
 	release()
+}
+
+func TestImageProxyNodeLogDoesNotIncludeCredentials(t *testing.T) {
+	ctx := timedImageRequest(httptest.NewRequest("POST", "/v1/images/generations", nil)).Context()
+	s := &Server{}
+	route := proxyRoute{NodeID: "node-123", URL: "http://user:password@proxy.example:8080?token=private"}
+	recordImageProxyAttempt(ctx, s.formatProxyRouteLabel(route))
+	recordImageProxyAttempt(ctx, s.formatProxyRouteLabel(route))
+
+	detail := map[string]any{}
+	imageTimingFrom(ctx).write(detail)
+	nodes, ok := detail["image_proxy_nodes"].([]string)
+	if !ok || len(nodes) != 1 || nodes[0] != "代理节点 node-123" {
+		t.Fatalf("logged proxy nodes = %#v", detail["image_proxy_nodes"])
+	}
 }

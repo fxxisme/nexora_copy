@@ -100,32 +100,75 @@ func (p *iCloudAPIRegisterProvider) CreateMailbox(username string) (*registerMai
 	}, nil
 }
 
+func (p *iCloudAPIRegisterProvider) ReleaseMailbox(ctx context.Context, mailbox *registerMailbox) error {
+	email := normalizeAccountEmail(mailbox.Address)
+	var response iCloudAPIResponse
+	path := "/api/v1/mailboxes/" + url.PathEscape(email) + "/release"
+	if err := p.request(ctx, http.MethodPost, path, nil, &response); err != nil {
+		var failure *registrationHTTPFailure
+		if errors.As(err, &failure) && failure.status == http.StatusNotFound && failure.code == "mailbox_not_found" {
+			return nil
+		}
+		return err
+	}
+	if !response.Success && response.Code != "mailbox_not_found" {
+		return fmt.Errorf("iCloud Privacy Mail 释放邮箱失败: %s", firstNonEmpty(response.Message, response.Code, "未知错误"))
+	}
+	return nil
+}
+
+var errICloudNoCodeAtDeadline = errors.New("等待邮箱验证码超时")
+
 func (p *iCloudAPIRegisterProvider) WaitForCode(ctx context.Context, mailbox *registerMailbox) (string, error) {
 	if mailbox == nil || strings.TrimSpace(mailbox.Address) == "" {
 		return "", errors.New("iCloud Privacy Mail 缺少邮箱地址")
 	}
-	query := url.Values{"keyword": {"OpenAI"}}
+	timeoutSeconds := intAny(p.entry["wait_timeout"], 30)
+	if timeoutSeconds <= 0 {
+		timeoutSeconds = 30
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSeconds)*time.Second)
+	defer cancel()
+	// Bound each server poll; the overall OTP wait is managed here rather than
+	// inheriting the mail service's configurable long-poll duration.
+	query := url.Values{"keyword": {"OpenAI"}, "wait_ms": {"1000"}}
 	if !mailbox.CodeNotBefore.IsZero() {
 		query.Set("after", mailbox.CodeNotBefore.UTC().Format(time.RFC3339Nano))
 	}
 	path := "/api/v1/mailboxes/" + url.PathEscape(mailbox.Address) + "/code?" + query.Encode()
-	return waitForRegisterCode(ctx, mailbox, intAny(p.entry["wait_timeout"], 30), intAny(p.entry["wait_interval"], 2), func() ([]map[string]any, error) {
+	requests, emptyResponses := 0, 0
+	lastResult := "尚未收到接口响应"
+	lastReport := time.Time{}
+	code, err := waitForRegisterCode(waitCtx, mailbox, timeoutSeconds, intAny(p.entry["wait_interval"], 2), func() ([]map[string]any, error) {
+		requests++
+		defer func() {
+			if lastReport.IsZero() || time.Since(lastReport) >= 15*time.Second {
+				reportAccountRepairProgress(ctx, fmt.Sprintf("等待邮箱验证码（取码请求%d次，无新验证码%d次，最近结果：%s）", requests, emptyResponses, lastResult))
+				lastReport = time.Now()
+			}
+		}()
 		var response iCloudAPIResponse
-		if err := p.request(ctx, http.MethodGet, path, nil, &response); err != nil {
+		if err := p.request(waitCtx, http.MethodGet, path, nil, &response); err != nil {
+			lastResult = err.Error()
 			return nil, err
 		}
 		if !response.Success {
+			lastResult = response.Code
 			if response.Code == "no_code" && response.Retryable {
+				emptyResponses++
 				return nil, nil
 			}
 			return nil, fmt.Errorf("iCloud Privacy Mail 取码失败: %s", firstNonEmpty(response.Message, response.Code, "未知错误"))
 		}
 		if response.Email != "" && !strings.EqualFold(response.Email, mailbox.Address) {
+			lastResult = "返回邮箱不匹配"
 			return nil, errors.New("iCloud Privacy Mail 返回了其他邮箱的验证码")
 		}
 		if strings.TrimSpace(response.Code) == "" {
+			lastResult = "返回空验证码"
 			return nil, errors.New("iCloud Privacy Mail 返回空验证码")
 		}
+		lastResult = "已返回验证码"
 		// The API already applies `after`; its returned timestamp loses subsecond precision.
 		return []map[string]any{{
 			"provider":     p.Name(),
@@ -135,4 +178,15 @@ func (p *iCloudAPIRegisterProvider) WaitForCode(ctx context.Context, mailbox *re
 			"text_content": response.Code,
 		}}, nil
 	})
+	if err != nil {
+		cause := error(context.DeadlineExceeded)
+		if ctx.Err() != nil {
+			cause = ctx.Err()
+		}
+		if errors.Is(cause, context.DeadlineExceeded) && requests > 0 && emptyResponses == requests {
+			return "", fmt.Errorf("%w（取码请求%d次，无新验证码%d次，最近结果：no_code）: %w", errICloudNoCodeAtDeadline, requests, emptyResponses, cause)
+		}
+		return "", fmt.Errorf("iCloud Privacy Mail 等待验证码未完成（取码请求%d次，无新验证码%d次，最近结果：%s）: %w", requests, emptyResponses, lastResult, cause)
+	}
+	return code, nil
 }

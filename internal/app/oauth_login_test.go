@@ -2,7 +2,6 @@ package app
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -176,7 +175,7 @@ func TestHandleOAuthLoginFlow(t *testing.T) {
 
 	// Verify getSessionForFinish with callback URL
 	callbackURL := fmt.Sprintf("https://platform.openai.com/auth/callback?code=mock_code_123&state=%s", cachedSession.state)
-	code, callbackState, err := extractCodeAndStateFromCallback(callbackURL)
+	_, callbackState, err := extractCodeAndStateFromCallback(callbackURL)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -194,6 +194,7 @@ Content-Type: application/json
 | `n` | int |   | 1-4，默认 1。**会按 n 整体预扣额度**，详见下方"额度与失败退额度"|
 | `size` | string |   | 支持 `1:1` `16:9` `9:16` `4:3` `3:4`，其它字符串会原样注入 prompt |
 | `resolution` | string |   | 支持 `1k` `2k` `4k`。`2k` / `4k` 需要高级用户密钥，后端会强制校验 |
+| `quality` | string |   | 支持 `auto` `low` `medium` `high`，控制生成质量偏好；与 `resolution` 独立。 |
 | `response_format` | string |   | `url` 或 `b64_json`，默认 `b64_json`。**安卓端强烈建议 `url`**（解 b64 慢且耗内存） |
 | `stream` | bool |   | 见下文流式说明 |
 
@@ -211,20 +212,22 @@ Content-Type: application/json
   "created": 1779256269,
   "data": [
     {
-      "url": "https://your-backend/images/2026/05/20/1779256269_abc.png",
+      "url": "https://your-backend/images/task_202612181423193357cd6f90e667c8f5cdd072ef-1.png",
       "revised_prompt": "..."
     }
   ]
 }
 ```
 
-如果上游拒绝（内容策略命中等），返回 OpenAI 标准错误：
+如果生成阶段内容被拒绝，返回以下错误：
 
 ```json
 {
+  "message": "未能生成图片，请调整提示词或参考图后重试",
   "error": {
-    "message": "Image generation was rejected by upstream policy.",
+    "message": "未能生成图片，请调整提示词或参考图后重试",
     "type": "invalid_request_error",
+    "param": null,
     "code": "content_policy_violation"
   }
 }
@@ -257,6 +260,7 @@ Content-Type: multipart/form-data
 | `n` | int |   | 1-4 |
 | `size` | string |   | 同上 |
 | `resolution` | string |   | 同上，multipart 表单字段名就是 `resolution` |
+| `quality` | string |   | `auto` `low` `medium` `high`，multipart 表单字段名就是 `quality` |
 | `response_format` | string |   | 同上 |
 | `stream` | string |   | `true`/`false` |
 
@@ -444,7 +448,7 @@ Cache-Control: no-store
 
 ### 6. 公共画廊
 
-画廊是后端原生功能：用户可以把自己生成的图发布到公共池，其它用户能浏览、复用 prompt、把这张图当参考图二创。所有接口都走 `require_identity`，admin / user key 都能调，部分写操作只对发布者本人或 admin 开放。
+用户可以把自己的作品发布到公共画廊。可见作品的列表和详情允许匿名浏览。发布、查询发布状态和撤回需要登录，只有管理员能下架或恢复作品。
 
 #### 6.1 GalleryItem 字段
 
@@ -472,7 +476,7 @@ Cache-Control: no-store
 |---|---|
 | `id` | 服务端 uuid hex，作为 detail / unpublish 的主键 |
 | `url` | 完整 http(s) 图片地址，可直接喂给 Coil |
-| `image_rel` | `image_owners` 的 rel 路径，发布者本人的"撤回 / 重新覆盖"靠这个匹配 |
+| `image_rel` | 图片索引中的相对路径，按发布者和路径识别重复发布 |
 | `width` / `height` | 用于瀑布流 aspectRatio；后端没存就给 0，AP 端按 1:1 兜底 |
 | `status` | `visible` / `hidden`。普通用户只能看见 visible；admin 加 `?include_hidden=true` 能看到 hidden |
 | `created_at` | epoch **秒**（不是毫秒），AP 端展示"几分钟前"时注意 |
@@ -500,7 +504,7 @@ Authorization: Bearer <token>
 ```json
 {
   "items": [ { "id": "...", "url": "...", "..." } ],
-  "next_cursor": "eyJ0Ijo..."
+  "next_cursor": "1779256269:abc123hex"
 }
 ```
 
@@ -531,7 +535,7 @@ Content-Type: application/json
 
 | 字段 | 必需 | 说明 |
 |---|---|---|
-| `image_rel` | ✓ | 后端 `image_owners` 里挂在自己名下的图。403 = 不是自己的图 |
+| `image_rel` | ✓ | 图片必须在索引中可见。普通用户只能发布 `app_image_index` 中归自己所有的图片，归属不符返回 403，图片不存在返回 404 |
 | `prompt` / `model` / `size` / `width` / `height` |   | 全部可选，但**强烈建议都带**——画廊条目跟生成时元数据一致，"用此 prompt 生成"才能完整还原 |
 
 **幂等**：同一 `(publisher_id, image_rel)` 重复发布会返回旧记录，不会重复生成。
@@ -547,7 +551,7 @@ DELETE /api/gallery/items/abc123hex
 Authorization: Bearer <token>
 ```
 
-后端通过 `publisher_id == requester_id` 校验本人撤回权限；admin 全权。原图（`image_owners`）不会动，作品在"我的作品"里仍保留——撤回 = 从画廊里把这条记录删了。
+服务端按发布者 ID 校验撤回权限，管理员可撤回任意作品。撤回只删除画廊记录，原图仍保留在「我的作品」。
 
 #### 6.6 POST /api/gallery/items/{id}/hide / unhide — admin 软下架
 
@@ -557,7 +561,7 @@ POST /api/gallery/items/abc123hex/unhide
 Authorization: Bearer <admin-token>
 ```
 
-软下架：不删原图、不丢数据，只把 `status` 改成 `hidden`。前台 feed 看不到，admin 后台带 `include_hidden=true` 仍能看到。发布者本人若再 publish 同一张图，service 会自动恢复成 visible。
+下架时将 `status` 改成 `hidden`。公开列表和详情不再展示该作品，管理员可用 `include_hidden=true` 查询。重复发布会返回已有记录并保留隐藏状态，管理员调用 `unhide` 后才恢复展示。
 
 #### 6.7 GET /api/gallery/published?image_rel=... — 单条查询
 
@@ -594,52 +598,51 @@ Content-Type: application/json
 }
 ```
 
-> admin 视角自动跨用户查询：admin 在图片管理页要管理任何用户的图，只关心"这张图被任何人发过没"，不区分发布者；普通 user 仍按自己 publisher_id 过滤。
+> admin 视角自动跨用户查询：admin 在日志管理的图片视图中要管理任何用户的图，只关心"这张图被任何人发过没"，不区分发布者；普通 user 仍按自己 publisher_id 过滤。
 
 ---
 
 ### 7. 我的作品（云端聚合）
 
 ```http
-GET /api/me/images?start_date=2026-05-01&end_date=2026-05-31
+GET /api/me/images?start_date=2026-05-01&end_date=2026-05-31&page=1&page_size=30
 Authorization: Bearer <token>
 ```
 
-返回当前 identity 名下的所有云端图。**用途**：AP 启动 / 进入"我的作品"页时拉一次，与本地 Room 历史合并去重，让重装应用 / 换设备时云端图也能恢复出来。
+返回当前身份的作品，每页默认 30 张。同步本地历史时从第 1 页起读取，直到 `has_more` 为 `false`，按 `rel` 去重。切换用户或筛选条件时从第 1 页重新加载。
 
-| Query | 必需 | 说明 |
-|---|---|---|
-| `start_date` |   | `YYYY-MM-DD`，留空表示不限下界 |
-| `end_date` |   | 同上，留空表示不限上界 |
+| 参数 | 说明 |
+|---|---|
+| `start_date`、`end_date` | 可选的 `YYYY-MM-DD` 日期范围，包含首尾两天 |
+| `page` | 从 1 开始的页码 |
+| `page_size` | 每页最多 200 张 |
+| `tag` | 可重复传入，同时匹配所有指定标签 |
 
-**身份过滤逻辑**：
-
-- 普通 user 密钥：只返回自己生成的图（按 identity.id 过滤 `image_owners.json`）
-- admin 密钥：自动过滤为 `__admin__`，把所有 admin 角色生成的图聚合返回（语义上"我"= 管理员这个角色）
-- 不开放 `owner` 参数：避免用户冒名查别人的图
-
-**响应**：
+普通用户按自己的用户 ID 过滤，管理员使用管理员归属。`owner` 参数在此接口不生效。`request_id` 可精确筛选同一次请求的成图。`has_log` 表示是否有关联调用日志；手动删除日志后，作品仍可访问，但 `prompt` 为空。
 
 ```json
 {
+  "page": 1,
+  "page_size": 30,
+  "total": 1,
+  "has_more": false,
   "items": [
     {
       "rel": "2026/05/21/foo.png",
       "url": "https://your-backend/images/2026/05/21/foo.png",
-      "thumb_url": "https://your-backend/images/2026/05/21/foo.thumb.webp",
+      "thumbnail_url": "https://your-backend/images/2026/05/21/foo.png",
       "date": "2026-05-21",
-      "size_bytes": 1234567,
-      "mtime": 1779256269,
-      "owner": "<user_key_id>"
+      "created_at": "2026-05-21T15:00:00+08:00",
+      "size": 1234567,
+      "storage": "local",
+      "tags": [],
+      "owner_id": "<user_key_id>"
     }
-  ],
-  "groups": [
-    { "date": "2026-05-21", "items": [ ... ] }
   ]
 }
 ```
 
-`groups` 是按日期分组的视图，AP 端如果要"按日期分段"渲染可以直接用；不需要的话只看 `items` 即可。
+客户端可按 `date` 把各页的 `items` 合并为日期分组。
 
 ---
 
@@ -648,50 +651,77 @@ Authorization: Bearer <token>
 | HTTP | 含义 | 退额度？ | AP 端建议 |
 |---|---|---|---|
 | 200 | 成功 | n/a | |
-| 400 | 参数错误（prompt 为空、size 不合法、image 缺失、image_rel 不存在等） | 不扣不退 | 提示具体 `error` 字段，不重试 |
+| 400 | 参数错误（prompt 为空、size 不合法、image 缺失、image_rel 不存在等）或上游文字拒绝生图（不含账号额度不足） | 入口校验不扣；上游拒绝已退还 | 提示具体错误文案，不重试 |
 | 401 | 密钥无效 | n/a | 清密钥跳登录页（生图链路除外，见鉴权钩子说明） |
 | 402 | **额度不足** | n/a | 弹窗提示"额度不足，请联系管理员"，不要自动重试 |
 | 403 | 权限不足（发布别人的图、user key 调 admin 接口、普通用户请求 2K / 4K 等） | n/a | 提示具体 `error`，不重试 |
 | 404 | 画廊条目不存在 / 已下架 | n/a | 把对应卡片从列表中移除 |
-| 429 | 号池没有可用配额（所有上游账户都被限流） | 已退还 | 提示"服务繁忙，稍后重试"，可定时重试 |
-| 502 | 上游 ChatGPT Web 异常或网络错误 | 已退还 | 自动重试 1 次，仍失败弹错 |
+| 422 | 上游会话准备请求被拒绝，`code=upstream_prepare_rejected` | 已退还 | 提示减少参考图或稍后重试，不自动重复提交 |
+| 429 | 图片生成暂时受限，`code=rate_limit_exceeded` | 已退还 | 稍后重试，不立即重复提交 |
+| 502 | 未调用生图工具、仅返回文字或空结果，`code` 为 `image_tool_not_invoked`、`upstream_image_task_error` 或 `no_image_generated` | 已退还 | 展示 `error.message`，避免立即自动重复提交 |
+| 502 | 上游异常、网络错误或生图各阶段超时，具体原因见 `error.code` | 已退还 | 自动重试 1 次，仍失败弹错 |
 | IO 异常 | 后端连不到 / DNS 失败 / TLS 失败 | n/a | 启动体检场景：清密钥跳登录；普通业务请求：错误条提示后保留登录态等下次重试（生图链路也不踢） |
+
+图片生成的 429 使用 `type=rate_limit_error`。客户端按 HTTP 状态和 `error.code` 处理，避免根据提示文案判定内容违规或要求用户充值。只有 402 表示调用方自身额度不足。
 
 **退额度规则总结**：
 
 - 入口扣费：`/v1/images/*` 进入处理流程时按 `n` 整体预扣（admin / unlimited 跳过）
 - 上游真实失败（5xx / 502 / 内容策略 / SE 中途断流 / 取消任务）→ 后端**自动退还**
-- 用户错误（400 / 内容审查命中 / 鉴权失败）→ 走 fail-fast，**根本没扣**所以也不用退
+- 入口校验错误（参数不合法 / 本地敏感词命中 / 鉴权失败）→ 走 fail-fast，**根本没扣**所以也不用退；不能仅凭 HTTP 400 判断是否经过上游，内容拒绝的 400 会退还已预扣额度
 - AP 端不需要做退额度逻辑，但生图链路 finally 里建议主动调一次 `/api/auth/me` 刷新本地 `remaining`，让"可用额度"数字立刻更新
 
-错误响应统一格式：
+管理接口等保留以下错误响应格式：
 
 ```json
 { "detail": { "error": "具体错误信息" } }
 ```
 
-或（部分接口）：
+`/v1/images/edits` 在扣额度前下载参考图。下载失败返回 HTTP 400，`error.message` 固定为「参考图下载失败」，`error.code` 为 `image_url_fetch_failed`，`error.param` 为 `image_url` 或 `markup`。服务端对临时 DNS 解析故障最多重试一次，客户端提示用户检查链接，不自动重放编辑请求。可凭响应头 `X-Request-Id` 在调用日志中查询失败的图片序号和具体原因，DNS 失败另有 `dns_reason`、`dns_attempts`、`dns_duration_ms`。链接校验失败为 `invalid_image_url`，其他图片编辑输入解析或标注处理错误为 `invalid_image_input`。
+
+`/v1` 的 JSON 错误和 SSE 错误事件均提供同值的 `message` 与 `error.message`。客户端可直接展示文案，按 HTTP 状态和 `error.code` 判断错误。原有 `detail.error` 兼容字段使用同一文案。例如：
 
 ```json
-{ "error": { "message": "...", "type": "...", "code": "..." } }
+{
+  "message": "图片生成失败，请稍后重试",
+  "error": {
+    "message": "图片生成失败，请稍后重试",
+    "type": "server_error",
+    "param": null,
+    "code": "upstream_error"
+  }
+}
 ```
 
-AP 端解析时两种都要兼容。
+明确内容拒绝为 400 `content_policy_violation`。仅返回普通文字时为 502 `upstream_image_task_error`，提示“图片生成失败，请稍后重试”。422 `upstream_prepare_rejected` 提示减少参考图或稍后重试。429 `rate_limit_exceeded` 即使提示修改提示语，也按限流处理。对外文案不包含账号、代理、内部异常或上游响应正文。异步图片任务保留字符串 `error`，历史任务中的内部错误也会替换为面向用户的提示。
+
+生图执行超时返回 HTTP 502。顶层 `message` 与 `error.message` 一致，可以直接展示。调用日志记录超时阶段和实际等待时长。以下示例为等待账号超时。
+
+```json
+{
+  "message": "网关超时，请稍后重试",
+  "error": {
+    "message": "网关超时，请稍后重试",
+    "type": "server_error",
+    "param": null,
+    "code": "image_account_queue_timeout"
+  }
+}
+```
+
+每张图从申请账号到下载成图默认共用 300 秒（`image_result_timeout_secs`），包含排队、预检、上传、换号、SSE 和轮询。达到总时限时返回 `image_result_timeout`。`image_queue_timeout_secs` 默认 0，设为正数可额外限制累计排队时间。各阶段时限不会延长总时限；批量请求中每张图独立计时，保存成图另计。
+
+等待账号和代理出口分别使用 `image_account_queue_timeout`、`image_proxy_queue_timeout`。参考图上传、上游生图、轮询结果、下载成图及保存成图分别使用 `image_upload_timeout`、`image_generation_timeout`、`image_poll_timeout`、`image_download_timeout`、`image_storage_timeout`。未能确定阶段的上游超时保留 `upstream_error`。客户端和反向代理的超时仍然有效，长任务可使用异步接口。
+
+流开始后 HTTP 状态保持不变。图片流通过 `image.generation.message` 传递失败，Responses 失败事件保留 `response.error`，Messages 通过 `event: error` 传递失败。仅在错误响应或错误事件中读取字符串 `message`；正常的 Messages 起始事件中 `message` 是对象。
 
 ---
 
 ## 六、图片 URL 生命周期
 
-后端把图存在 `data/images/` 下，按 `YYYY/MM/DD/` 分目录。**图片有过期时间**，由 `config.json` 里 `image_retention_days` 控制（默认 30 天）。
+新图文件名为 `task_<request_id>-<序号>.<扩展名>`，序号从 1 开始。响应头 `X-Request-Id` 返回 40 位生图请求 ID，不含 `task_` 前缀。本机副本直接放在 `data/images/` 下，R2 默认路径为 `images/<文件名>`。旧图仍可能包含 `YYYY/MM/DD/` 日期目录，客户端请直接使用返回的 URL 或 `image_rel`。
 
-但单纯按 mtime 清会把"还在用的图"也删掉（画廊瓦片瞬间变裂图、用户作品凭空消失），所以从 v1.2.2 开始引入**两个保护开关**，默认开启：
-
-| 配置项 | 默认 | 作用 |
-|---|---|---|
-| `cleanup_protect_gallery` | true | 已发布到画廊的图永不被自动清理 |
-| `cleanup_protect_user_images` | true | 所有挂在 user key 名下的图永不被自动清理。匿名 / admin 生成的无归属图仍按 mtime 清 |
-
-管理员可以在设置页关掉这两个开关回到一刀切清理。
+本地图片、日志和已结束的图片任务统一使用 `log_retention_days`。默认 `0` 表示永久保留。正整数表示保留最近 N 个自然日（按服务器时区，含今天），服务启动时及每小时执行清理。公共画廊和「我的作品」也适用。待同步图片暂时跳过，远端对象不会被自动删除。只有本地副本的图片到期后，原地址失效，作品和画廊中也不再展示；已同步至 R2 或 WebDAV 的图片仍可访问。
 
 **AP 端策略**（与服务端清理是否开启都建议遵守）：
 
@@ -699,10 +729,7 @@ AP 端解析时两种都要兼容。
 2. **历史记录里只存本地路径**，不依赖远程 URL 长期存活
 3. **远程 URL 仅作为生成后短期回显**，不要把它写进 Room 当唯一来源
 
-为什么不能完全靠服务端保护开关？两个原因：
-
-- 管理员可能关掉保护开关释放存储，AP 端不能假定一定开启
-- 用户可能在多端使用（换设备 / 重装 AP）：本地缓存丢了，靠 `/api/me/images` 拉云端能恢复，但前提是云端 PNG 还在——保护开关让这个前提更稳
+更换设备或重装客户端后，可从 `/api/me/images` 恢复服务端仍有副本的作品。
 
 ---
 
@@ -745,7 +772,6 @@ app/
 | P1 | 用户密钥普通 / 高级等级 | ✅ 已实现。普通用户限制 free 账号池和 1K，高级用户可用 Plus / Team / Pro 与 2K / 4K |
 | P1 | `/v1/images/*` 接受 `resolution=1k/2k/4k` | ✅ 已实现。2K / 4K 会走 Codex 高清路线，并保持后端强制权限校验 |
 | P1 | 图片 429 限流账号自动标记与恢复 | ✅ 已实现。命中 429 / `rate_limit_exceeded` / `usage_limit_reached` 时跳过当前账号并按 reset header 恢复 |
-| P1 | 画廊已发布 / 用户作品不被自动清理 | ✅ v1.2.2 实现，两个保护开关默认开启 |
 | P1 | `/api/gallery/published/batch` 批量查询 | ✅ v1.2.2 实现，避免逐张 N+1 请求 |
 | P2 | 流式事件加上 `error` 单独事件类型 | 暂未实现，目前用 `image.generation.message` 复用 |
 | P3 | 提供 `/v1/images/sizes` 查询模型支持的尺寸 | 暂未实现，AP 端硬编码 `1:1` `16:9` `9:16` `4:3` `3:4` 即可 |
@@ -812,5 +838,5 @@ A：后端没硬限制，但建议 AP 端压到 4MB 以内，否则上行慢且�
 
 | 日期 | 版本 | 改动 |
 |---|---|---|
-| 2026-05-22 | v1.2.2 | 新增画廊接口（feed/publish/unpublish/published/batch）+ `/api/me/images` 章节；鉴权节加 IOException / 启动 me() 体检策略与 skip-unauth-hook 头使用；图片清理引入 `cleanup_protect_gallery` / `cleanup_protect_user_images` 两个保护开关；生图链路统一上游真失败 / 取消自动退还预扣额度；错误码表加退额度列；澄清画图模型只有 `gpt-image-2` / `codex-gpt-image-2` |
+| 2026-05-22 | v1.2.2 | 新增画廊接口（feed/publish/unpublish/published/batch）+ `/api/me/images` 章节；鉴权节加 IOException / 启动 me() 体检策略与 skip-unauth-hook 头使用；生图链路统一上游真失败 / 取消自动退还预扣额度；错误码表加退额度列；澄清画图模型只有 `gpt-image-2` / `codex-gpt-image-2` |
 | 2026-05-20 | v1.2.1 | 初版 |

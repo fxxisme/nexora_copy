@@ -18,9 +18,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
 
 # ---------- 默认值 ----------
-PORT="${CHATGPT2API_ADDR:-3000}"
-PORT="${PORT#:}"
-TRANSPORT="${CHATGPT2API_UPSTREAM_TRANSPORT:-tls-client}"
+PORT=""
+TRANSPORT=""
 BUILD_FRONTEND=false
 WEB_ONLY=false
 FORCE_BUILD=false
@@ -32,7 +31,12 @@ while [[ $# -gt 0 ]]; do
         --build)   FORCE_BUILD=true; shift ;;
         --curl)    TRANSPORT="curl-impersonate"; shift ;;
         --tls)     TRANSPORT="tls-client"; shift ;;
-        --port)    PORT="$2"; shift 2 ;;
+        --port)
+            if [[ $# -lt 2 || ! "$2" =~ ^[0-9]+$ ]] || (( 10#$2 < 1 || 10#$2 > 65535 )); then
+                echo "--port 需要填写 1–65535 的端口号"
+                exit 1
+            fi
+            PORT="$2"; shift 2 ;;
         --web)     BUILD_FRONTEND=true; WEB_ONLY=true; FORCE_BUILD=true; shift ;;
         --help|-h) SHOW_HELP=true; shift ;;
         *)         echo "未知参数: $1"; exit 1 ;;
@@ -76,15 +80,20 @@ if $BUILD_FRONTEND; then
 fi
 
 # ---------- 环境变量 ----------
-export CHATGPT2API_ADDR=":$PORT"
-export CHATGPT2API_UPSTREAM_TRANSPORT="$TRANSPORT"
+if [ -n "$PORT" ]; then
+    export CHATGPT2API_ADDR=":$PORT"
+fi
+if [ -n "$TRANSPORT" ]; then
+    export CHATGPT2API_UPSTREAM_TRANSPORT="$TRANSPORT"
+fi
 
-# curl-impersonate 自动下载
+# 传输模式提示；下载策略由部署配置决定
 if [ "$TRANSPORT" = "curl-impersonate" ]; then
-    export CHATGPT2API_CURL_IMPERSONATE_AUTO_DOWNLOAD=1
-    echo ">>> 传输模式: curl-impersonate（自动下载）"
-else
+    echo ">>> 传输模式: curl-impersonate"
+elif [ "$TRANSPORT" = "tls-client" ]; then
     echo ">>> 传输模式: tls-client（纯 Go）"
+else
+    echo ">>> 传输模式: 读取启动环境或 .env，默认 tls-client"
 fi
 
 # 前端静态目录
@@ -95,9 +104,9 @@ else
 fi
 
 # ---------- 启动 ----------
-echo ">>> 启动服务: http://127.0.0.1:$PORT"
-echo ">>> 管理面板: http://127.0.0.1:$PORT"
-echo ">>> API 地址: http://127.0.0.1:$PORT/v1"
+echo ">>> 部署配置: .env 或启动环境"
+echo ">>> 应用设置: config.json（由管理页面维护）"
+echo ">>> 监听地址以程序的 Nexora listening 日志为准"
 echo ">>> 停止方式: Ctrl+C"
 echo ""
 

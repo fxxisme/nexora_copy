@@ -1,10 +1,6 @@
 package app
 
-import (
-	"context"
-	"strings"
-	"time"
-)
+import "context"
 
 type upstreamStreamAttempt struct {
 	Client *UpstreamClient
@@ -26,7 +22,7 @@ func (s *Server) streamTextWithRetryMode(ctx context.Context, messages []map[str
 	go func() {
 		defer close(out)
 		defer close(errs)
-		excluded := map[string]bool{}
+		excluded := map[int64]bool{}
 		attempt := 0
 		for {
 			attempt++
@@ -36,24 +32,10 @@ func (s *Server) streamTextWithRetryMode(ctx context.Context, messages []map[str
 				errs <- err
 				return
 			}
-			token := account.AccessToken
 			traceLogf(ctx, "│  ├─ selected text account %s", accountLabel(account))
-			excluded[token] = true
-			if account.RefreshToken != nil && strings.TrimSpace(*account.RefreshToken) != "" && accessTokenNeedsRefresh(account.AccessToken) {
-				ctxRefresh, cancel := context.WithTimeout(ctx, 45*time.Second)
-				refreshed, refErr := s.refreshOAuthAccount(ctxRefresh, account.AccessToken)
-				cancel()
-				if refErr == nil && refreshed.AccessToken != "" {
-					account = refreshed
-					token = refreshed.AccessToken
-					excluded[token] = true
-				} else {
-					traceLogf(ctx, "│  ├─ preemptive refresh failed: %v", refErr)
-				}
-			}
+			excluded[account.ID] = true
 			client, err := s.newUpstreamClientForAccount(account)
 			if err != nil {
-				s.accountPool.releaseToken(token)
 				errs <- err
 				return
 			}
@@ -67,11 +49,19 @@ func (s *Server) streamTextWithRetryMode(ctx context.Context, messages []map[str
 					events, streamErrs = current.StreamChatConversationEvents(ctx, messages, model, conversationID)
 				}
 				for ev := range events {
-					ev.AccountToken = token
+					ev.PoolAccountID = account.ID
 					if ev.Delta != "" {
 						emitted = true
 					}
-					out <- ev
+					select {
+					case out <- ev:
+					case <-ctx.Done():
+						// Wait for the upstream producer to release its response
+						// before inspecting the attempt's client state.
+						for range events {
+						}
+						return ctx.Err()
+					}
 				}
 				return <-streamErrs
 			}
@@ -100,32 +90,14 @@ func (s *Server) streamTextWithRetryMode(ctx context.Context, messages []map[str
 					err = runStream(fallback)
 				}
 			}
-			if !emitted && isInvalidTokenErrorText(err) && account.RefreshToken != nil && strings.TrimSpace(*account.RefreshToken) != "" {
-				traceLogf(ctx, "│  ├─ token 401 expired, attempting oauth refresh with rt")
-				ctxRefresh, cancel := context.WithTimeout(ctx, 45*time.Second)
-				refreshed, refErr := s.refreshOAuthAccount(ctxRefresh, account.AccessToken)
-				cancel()
-				if refErr == nil && refreshed.AccessToken != "" {
-					account = refreshed
-					token = refreshed.AccessToken
-					excluded[token] = true
-					if newClient, clientErr := s.newUpstreamClientForAccount(account); clientErr == nil {
-						client = newClient
-						err = runStream(client)
-					}
-				} else {
-					traceLogf(ctx, "│  ├─ reactive oauth refresh failed: %v", refErr)
-				}
-			}
-			s.accountPool.releaseToken(token)
 			if err == nil {
 				traceLogf(ctx, "└─ text account attempt %d success", attempt)
-				s.markAccountSuccess(token, false)
+				s.markAccountSuccessFor(account, false)
 				errs <- nil
 				return
 			}
 			traceLogf(ctx, "│  └─ text account attempt %d failed emitted=%v error=%v", attempt, emitted, err)
-			s.markAccountFailure(token, err, false, model)
+			s.markAccountFailureFor(account, err, false, model)
 			if !emitted && (isInvalidTokenErrorText(err) || isAutoConversationModelNotFound(err, model) || isUpstreamBlockErrorText(err) || isTurnstileRequirementErrorText(err) || isRetryableBootstrapError(err)) {
 				traceLogf(ctx, "│  ├─ retry with another text account")
 				continue

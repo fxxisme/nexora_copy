@@ -15,6 +15,7 @@ const maxProxyImportBodyBytes = 8 << 20
 const defaultProxyImportImageConcurrency = 30
 
 type proxyNodeImportRequest struct {
+	Residential  bool     `json:"residential"`
 	Text         string   `json:"text"`
 	ExistingURLs []string `json:"existing_urls"`
 }
@@ -82,7 +83,7 @@ func parseProxyNodeImport(input proxyNodeImportRequest) (proxyNodeImportResult, 
 	}
 	existing := make(map[string]bool, len(input.ExistingURLs))
 	for _, raw := range input.ExistingURLs {
-		if normalized, err := normalizeProxyNodeImportURL(raw); err == nil {
+		if normalized, err := normalizeProxyNodeImportURL(withResidentialProxyScheme(raw, input.Residential)); err == nil {
 			existing[normalized] = true
 		}
 	}
@@ -123,7 +124,7 @@ func parseProxyNodeImport(input proxyNodeImportRequest) (proxyNodeImportResult, 
 				continue
 			}
 		}
-		normalized, err := normalizeProxyNodeImportURL(parts[0])
+		normalized, err := normalizeProxyNodeImportURL(withResidentialProxyScheme(parts[0], input.Residential))
 		if err != nil {
 			result.InvalidItems = append(result.InvalidItems, proxyNodeImportInvalidItem{Line: index + 1, Raw: raw, Reason: err.Error()})
 			continue

@@ -125,7 +125,7 @@ func TestRecoverUnfinishedImageTasksIncludesPending(t *testing.T) {
 func TestCleanupOldImageTasksKeepsCurrentAndActiveTasks(t *testing.T) {
 	store := NewStore(filepath.Join(t.TempDir(), "data"))
 	defer store.Close()
-	s := &Server{store: store, cfg: Config{ImageRetentionDays: 1}}
+	s := &Server{store: store, cfg: Config{LogRetentionDays: 1}}
 	old := time.Now().Add(-48 * time.Hour).UTC().Format(time.RFC3339)
 	current := nowISO()
 	if err := store.SaveTasks([]ImageTask{
@@ -136,7 +136,7 @@ func TestCleanupOldImageTasksKeepsCurrentAndActiveTasks(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.cleanupOldTasks(); err != nil {
+	if err := s.cleanupExpiredData(t.Context(), time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	tasks := store.LoadTasks()
@@ -244,7 +244,7 @@ func TestImageTaskGenerationEarlyFailureReturnsTerminalProjection(t *testing.T) 
 	defer store.Close()
 	s := &Server{
 		store: store, cfg: Config{AuthKey: "admin-key", SensitiveWords: []string{"blocked"}},
-		logSvc: newLogService(filepath.Join(t.TempDir(), "logs")), callStarts: map[string]time.Time{},
+		logSvc: newLogService(filepath.Join(t.TempDir(), "logs")), callStarts: map[string]callStart{},
 		taskCancels: map[imageTaskKey]context.CancelFunc{},
 	}
 	req := httptest.NewRequest(http.MethodPost, "/api/image-tasks/generations", strings.NewReader(`{"client_task_id":"early-error","prompt":"blocked prompt"}`))
@@ -272,7 +272,7 @@ func TestImageTaskEditMissingInputReturnsTerminalProjection(t *testing.T) {
 	defer store.Close()
 	s := &Server{
 		store: store, cfg: Config{AuthKey: "admin-key"},
-		logSvc: newLogService(filepath.Join(t.TempDir(), "logs")), callStarts: map[string]time.Time{},
+		logSvc: newLogService(filepath.Join(t.TempDir(), "logs")), callStarts: map[string]callStart{},
 		taskCancels: map[imageTaskKey]context.CancelFunc{},
 	}
 	var body bytes.Buffer

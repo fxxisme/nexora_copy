@@ -1,14 +1,15 @@
 "use client";
 
 import { ChevronDown, LoaderCircle, PlugZap, Plus, RefreshCw, Save, Trash2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
-import { deleteProxyGroup, fetchProxyGroups, fetchProxyView, saveProxyDefaults, saveProxyGroup, testProxy, testProxyGroup, testImageStorage, type ProxyGroup, type ProxyTestResult } from "@/lib/api";
+import { deleteProxyGroup, fetchProxyGroups, fetchProxyView, saveProxyDefaults, saveProxyGroup, syncImageStorage, testImageStorage, testProxy, testProxyGroup, type ProxyGroup, type ProxyTestResult } from "@/lib/api";
 
 import { useSettingsStore } from "../store";
 import { ProxyNodeImportDialog } from "./proxy-node-import-dialog";
@@ -39,14 +40,14 @@ export function AccountSection() {
   return (
     <div className="grid gap-4 md:grid-cols-2">
       <div className="space-y-2 md:col-span-2">
-        <label className={LABEL_CLASS}>账号刷新间隔（分钟）</label>
+        <label className={LABEL_CLASS}>账号巡检间隔（分钟）</label>
         <Input
           value={String(config?.refresh_account_interval_minute || "")}
           onChange={(e) => setRefreshAccountIntervalMinute(e.target.value)}
           placeholder="5"
           className={INPUT_CLASS + " md:max-w-xs"}
         />
-        <p className={HELP_CLASS}>控制账号自动刷新频率。</p>
+        <p className={HELP_CLASS}>每轮优先检查待恢复和额度未知的账号。正常且有余额的账号每 6 小时核对一次，额度重置时提前检查。</p>
       </div>
       <label className={`flex items-center gap-3 ${TILE_CLASS} text-sm text-stone-700`}>
         <Checkbox
@@ -116,12 +117,19 @@ export function NetworkSection() {
 
   useEffect(() => { void loadProxyView(); }, []);
 
+  const nodeTextInput = useRef<HTMLTextAreaElement>(null);
+
   const editProxyGroup = (group: ProxyGroup) => {
     setSelectedGroupID(group.id);
     setGroupName(group.name);
     setGroupStrategy(group.strategy);
     setNodeURLs(group.nodes.map((node) => node.url).join("\n"));
     setNodeLimits(Object.fromEntries(group.nodes.map((node) => [node.url, String(node.image_concurrency_limit)])));
+  };
+
+  const openGroupEditor = (group: ProxyGroup) => {
+    editProxyGroup(group);
+    nodeTextInput.current?.focus();
   };
 
   const resetProxyGroup = () => {
@@ -132,7 +140,8 @@ export function NetworkSection() {
     setNodeLimits({});
   };
 
-  const parsedNodeURLs = nodeURLs.split(/\r?\n/).map((url) => url.trim()).filter(Boolean);
+  const residential = groupName.trim() === "住宅";
+  const parsedNodeURLs = nodeURLs.split(/\r?\n/).map((url) => url.trim()).filter(Boolean).map((url) => residential && !url.includes("://") ? `http://${url}` : url);
 
   const applyImportedNodes = (nodes: Array<{ url: string; image_concurrency_limit: number }>) => {
     setNodeURLs((current) => [current.trim(), ...nodes.map((node) => node.url)].filter(Boolean).join("\n"));
@@ -149,7 +158,7 @@ export function NetworkSection() {
       return !Number.isInteger(value) || value < 0 || value > 10000;
     })) { toast.error("节点生图并发需为 0 到 10000 的整数"); return; }
     const existingGroup = groups.find((group) => group.id === selectedGroupID);
-    const existingNodes = existingGroup?.nodes ?? [];
+    const existingNodes = new Map(existingGroup?.nodes.map((node) => [node.url, node]));
     setGroupsBusy(true);
     try {
       const response = await saveProxyGroup({
@@ -160,7 +169,7 @@ export function NetworkSection() {
         enabled: existingGroup?.enabled ?? true,
         notes: existingGroup?.notes ?? "",
         nodes: parsedNodeURLs.map((url) => {
-          const existing = existingNodes.find((node) => node.url === url);
+          const existing = existingNodes.get(url);
           return { id: existing?.id, name: existing?.name, url, enabled: existing?.enabled, image_concurrency_limit: Number(nodeLimits[url] ?? existing?.image_concurrency_limit ?? 0), notes: existing?.notes };
         }),
       });
@@ -300,11 +309,12 @@ export function NetworkSection() {
         {groups.map((group) => (
           <div key={group.id} className="rounded-xl border border-stone-200 bg-white p-3">
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <button type="button" className="min-w-0 flex-1 text-left" onClick={() => editProxyGroup(group)}>
+              <button type="button" className="min-w-0 flex-1 text-left" onClick={() => openGroupEditor(group)}>
                 <span className="block truncate text-sm font-medium text-stone-800">{group.name}</span>
                 <span className="text-xs text-stone-500">{group.nodes.length} 个节点 · {PROXY_STRATEGY_LABELS[group.strategy]} · {PROXY_HEALTH_LABELS[group.health.state]}</span>
               </button>
               <div className="flex gap-2">
+                <Button type="button" variant="outline" className="h-8 rounded-lg" disabled={groupsBusy} aria-label={`编辑代理组 ${group.name}`} onClick={() => openGroupEditor(group)}>编辑</Button>
                 <Button type="button" variant="outline" className="h-8 rounded-lg" disabled={groupsBusy} onClick={() => void handleTestProxyGroup(group)}>
                   {testingGroupID === group.id ? <LoaderCircle className="size-3.5 animate-spin" /> : <PlugZap className="size-3.5" />}测试
                 </Button>
@@ -357,33 +367,14 @@ export function NetworkSection() {
           </div>
         ))}
         <div className="grid gap-3 md:grid-cols-2">
-          <Input value={groupName} onChange={(event) => setGroupName(event.target.value)} placeholder="代理组名称" className={INPUT_CLASS} />
+          <Input aria-label="代理组名称" value={groupName} onChange={(event) => setGroupName(event.target.value)} placeholder="代理组名称" className={INPUT_CLASS} />
           <select value={groupStrategy} onChange={(event) => setGroupStrategy(event.target.value as ProxyGroup["strategy"])} className="h-10 rounded-xl border border-stone-200 bg-white px-3 text-sm">
             <option value="round_robin">轮询</option><option value="request_random">每请求随机</option><option value="time_window">时间窗口</option>
           </select>
-          <Textarea value={nodeURLs} onChange={(event) => setNodeURLs(event.target.value)} placeholder={'每行一个代理 URL\nhttp://127.0.0.1:7890\nsocks5h://127.0.0.1:1080'} className="min-h-24 rounded-xl border-stone-200 bg-white font-mono text-xs md:col-span-2" />
+          <Textarea ref={nodeTextInput} aria-label="节点地址（每行一个）" rows={12} wrap="off" spellCheck={false} value={nodeURLs} onChange={(event) => setNodeURLs(event.target.value)} placeholder={'每行一个代理 URL\nhttp://127.0.0.1:7890\nsocks5h://127.0.0.1:1080'} className="min-h-24 rounded-xl border-stone-200 bg-white font-mono text-xs md:col-span-2" />
+          <p className="text-xs text-muted-foreground md:col-span-2">{residential && "住宅组默认 HTTP，可直接粘贴 用户名:密码@主机:端口。"}SOCKS 节点支持 socks://host:port:user:pass、socks5h://host:port:user:pass，也支持标准的 socks5://user:pass@host:port。</p>
         </div>
-        <div className="flex justify-end"><ProxyNodeImportDialog existingURLs={parsedNodeURLs} onApply={applyImportedNodes} /></div>
-        {parsedNodeURLs.length > 0 ? (
-          <div className="space-y-2">
-            <div className="grid grid-cols-[minmax(0,1fr)_7rem] gap-3 text-xs text-stone-500">
-              <span>节点</span><span>生图并发上限</span>
-            </div>
-            {parsedNodeURLs.map((url, index) => (
-              <div key={`${url}-${index}`} className="grid grid-cols-[minmax(0,1fr)_7rem] items-center gap-3">
-                <span className="truncate font-mono text-xs text-stone-700" title={url}>{url}</span>
-                <Input
-                  type="number" min={0} max={10000} step={1}
-                  aria-label={`${url} 生图并发上限`}
-                  value={nodeLimits[url] ?? "0"}
-                  onChange={(event) => setNodeLimits((current) => ({ ...current, [url]: event.target.value }))}
-                  className={INPUT_CLASS}
-                />
-              </div>
-            ))}
-            <p className={HELP_CLASS}>0 表示不限制；满额时优先使用组内其他节点。</p>
-          </div>
-        ) : null}
+        <div className="flex justify-end"><ProxyNodeImportDialog residential={residential} existingURLs={parsedNodeURLs} onApply={applyImportedNodes} /></div>
         <div className="flex justify-between">
           <Button type="button" variant="ghost" className="h-9 rounded-xl" onClick={resetProxyGroup}><Plus className="size-4" />新建代理组</Button>
           <Button type="button" className="h-9 rounded-xl bg-stone-950 text-white" onClick={() => void handleSaveProxyGroup()} disabled={groupsBusy}><Save className="size-4" />{groupsBusy ? "保存中…" : selectedGroupID ? "保存代理组" : "创建代理组"}</Button>
@@ -395,187 +386,86 @@ export function NetworkSection() {
 
 /* ───────────────────────── 图片 ───────────────────────── */
 
+function ImageSettingSwitch({ id, label, help, checked, disabled, onChange }: {
+  id: string;
+  label: string;
+  help: string;
+  checked: boolean;
+  disabled: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  return (
+    <div className="flex items-center justify-between gap-4">
+      <div className="space-y-1">
+        <label htmlFor={id} className={LABEL_CLASS}>{label}</label>
+        <p id={`${id}-help`} className={HELP_CLASS}>{help}</p>
+      </div>
+      <button
+        id={id}
+        type="button"
+        role="switch"
+        aria-describedby={`${id}-help`}
+        aria-checked={checked}
+        disabled={disabled}
+        onClick={() => onChange(!checked)}
+        className="group inline-flex h-6 w-11 shrink-0 items-center rounded-full bg-stone-300 p-0.5 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-stone-800 disabled:cursor-not-allowed disabled:opacity-50 aria-checked:bg-stone-900"
+      >
+        <span className="size-5 rounded-full bg-white shadow-sm transition-transform group-aria-checked:translate-x-5" />
+      </button>
+    </div>
+  );
+}
+
 export function ImageSection() {
+  const [isTestingStorage, setIsTestingStorage] = useState(false);
+  const [isSyncingStorage, setIsSyncingStorage] = useState(false);
   const config = useSettingsStore((s) => s.config);
+  const saveConfig = useSettingsStore((s) => s.saveConfig);
   const setBaseUrl = useSettingsStore((s) => s.setBaseUrl);
-  const setImageRetentionDays = useSettingsStore((s) => s.setImageRetentionDays);
-  const setCleanupProtectGallery = useSettingsStore((s) => s.setCleanupProtectGallery);
-  const setCleanupProtectUserImages = useSettingsStore((s) => s.setCleanupProtectUserImages);
+  const setImageCandidateLimit = useSettingsStore((s) => s.setImageCandidateLimit);
+  const setRemoteImagePreflight = useSettingsStore((s) => s.setRemoteImagePreflight);
+  const setImageSuccessCooldown = useSettingsStore((s) => s.setImageSuccessCooldown);
+  const setImageAccountRetries = useSettingsStore((s) => s.setImageAccountRetries);
+  const setImageScheduling = useSettingsStore((s) => s.setImageScheduling);
   const setImagePollTimeoutSecs = useSettingsStore((s) => s.setImagePollTimeoutSecs);
+  const setImageUploadTimeoutSecs = useSettingsStore((s) => s.setImageUploadTimeoutSecs);
   const setImagePollIntervalSecs = useSettingsStore((s) => s.setImagePollIntervalSecs);
   const setImagePollInitialWaitSecs = useSettingsStore((s) => s.setImagePollInitialWaitSecs);
   const setImageAccountConcurrency = useSettingsStore((s) => s.setImageAccountConcurrency);
-  const setImageStorageMode = useSettingsStore((s) => s.setImageStorageMode);
-  const setWebDAVUrl = useSettingsStore((s) => s.setWebDAVUrl);
-  const setWebDAVUsername = useSettingsStore((s) => s.setWebDAVUsername);
-  const setWebDAVPassword = useSettingsStore((s) => s.setWebDAVPassword);
-  const setWebDAVRootPath = useSettingsStore((s) => s.setWebDAVRootPath);
-  const setImageStoragePublicBaseUrl = useSettingsStore((s) => s.setImageStoragePublicBaseUrl);
+  const setImageStorageField = useSettingsStore((s) => s.setImageStorageField);
 
-  const [testingWebDAV, setTestingWebDAV] = useState(false);
-
-  const handleTestWebDAV = async () => {
-    const url = String(config?.webdav_url || "").trim();
-    if (!url) {
-      toast.error("请先填写 WebDAV 服务地址");
-      return;
-    }
-    setTestingWebDAV(true);
+  const handleTestStorage = async () => {
+    if (!config?.image_storage) return;
+    setIsTestingStorage(true);
     try {
-      const res = await testImageStorage({
-        webdav_url: url,
-        webdav_username: String(config?.webdav_username || "").trim(),
-        webdav_password: String(config?.webdav_password || "").trim(),
-        webdav_root_path: String(config?.webdav_root_path || "nexora/images").trim(),
-      });
-      if (res.ok) {
-        toast.success("WebDAV 连接测试成功，读写正常！");
-      } else {
-        toast.error(`WebDAV 连接失败: ${res.error || "未知错误"}`);
-      }
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "测试 WebDAV 异常");
+      const { result } = await testImageStorage(config.image_storage);
+      if (!result.ok) throw new Error(result.error || "连接失败");
+      toast.success("存储连接正常");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "连接失败");
     } finally {
-      setTestingWebDAV(false);
+      setIsTestingStorage(false);
     }
   };
 
-  const storageMode = String(config?.image_storage_mode || "local");
+  const r2Selected = config?.image_storage?.mode === "r2" || config?.image_storage?.mode === "r2_both";
+  const localOnly = !config?.image_storage?.enabled || config.image_storage.mode === "local";
+
+  const handleSyncStorage = async () => {
+    setIsSyncingStorage(true);
+    try {
+      if (!await saveConfig()) return;
+      const { result } = await syncImageStorage();
+      toast.success(`同步完成：原图上传 ${result.uploaded}，失败 ${result.failed}`);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "同步失败");
+    } finally {
+      setIsSyncingStorage(false);
+    }
+  };
 
   return (
     <div className="space-y-6">
-      {/* 存储模式与 WebDAV 云端存储配置 */}
-      <div className="space-y-4 rounded-2xl border border-stone-200 bg-stone-50/70 p-5 dark:border-border dark:bg-card/50">
-        <div>
-          <h3 className="text-sm font-semibold text-stone-900 dark:text-foreground">图片存储模式</h3>
-          <p className="mt-1 text-xs text-stone-500 dark:text-muted-foreground">
-            支持将生成的原图存放在云端 WebDAV 服务（如 Alist、Nextcloud、坚果云、群晖等），避免占用服务器本地磁盘。
-          </p>
-        </div>
-
-        <div className="grid gap-3 sm:grid-cols-3">
-          <button
-            type="button"
-            onClick={() => setImageStorageMode("local")}
-            className={`flex flex-col gap-1.5 rounded-xl border p-3.5 text-left transition-all ${
-              storageMode === "local"
-                ? "border-primary bg-primary/5 text-foreground ring-2 ring-primary/20 dark:bg-primary/10"
-                : "border-stone-200 bg-white text-stone-700 hover:border-stone-300 dark:border-border dark:bg-card dark:text-foreground"
-            }`}
-          >
-            <div className="text-xs font-semibold">仅本地存储</div>
-            <div className="text-[11px] text-stone-500 dark:text-muted-foreground leading-4">所有原图保存在服务器本地磁盘目录</div>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setImageStorageMode("webdav")}
-            className={`flex flex-col gap-1.5 rounded-xl border p-3.5 text-left transition-all ${
-              storageMode === "webdav"
-                ? "border-primary bg-primary/5 text-foreground ring-2 ring-primary/20 dark:bg-primary/10"
-                : "border-stone-200 bg-white text-stone-700 hover:border-stone-300 dark:border-border dark:bg-card dark:text-foreground"
-            }`}
-          >
-            <div className="text-xs font-semibold text-primary">WebDAV 云端存储</div>
-            <div className="text-[11px] text-stone-500 dark:text-muted-foreground leading-4">原图直接存入 WebDAV，本地不存大图，节省本地空间</div>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setImageStorageMode("both")}
-            className={`flex flex-col gap-1.5 rounded-xl border p-3.5 text-left transition-all ${
-              storageMode === "both"
-                ? "border-primary bg-primary/5 text-foreground ring-2 ring-primary/20 dark:bg-primary/10"
-                : "border-stone-200 bg-white text-stone-700 hover:border-stone-300 dark:border-border dark:bg-card dark:text-foreground"
-            }`}
-          >
-            <div className="text-xs font-semibold">双写备份模式</div>
-            <div className="text-[11px] text-stone-500 dark:text-muted-foreground leading-4">本地磁盘与 WebDAV 同时写入，保障高可用与容灾</div>
-          </button>
-        </div>
-
-        {/* 图片访问地址 / 公共前缀（通用配置，本地与 WebDAV 均生效） */}
-        <div className="rounded-xl border border-stone-200 bg-white p-4 dark:border-border dark:bg-card">
-          <div className="space-y-1.5">
-            <label className={LABEL_CLASS}>图片访问地址 / 公开前缀 (当前域名)</label>
-            <Input
-              value={String(config?.image_storage_public_base_url || "")}
-              onChange={(e) => setImageStoragePublicBaseUrl(e.target.value)}
-              placeholder="https://api.example.com 或 https://images.example.com"
-              className={INPUT_CLASS}
-            />
-            <p className={HELP_CLASS}>
-              通用配置（本地存储与 WebDAV 均生效）：可填写当前服务的公网域名（如 https://api.yourdomain.com）或独立图片 CDN 前缀。生图 API 与画廊将据此生成图片访问链接；留空时默认使用本应用当前请求域名（/images/...）。
-            </p>
-          </div>
-        </div>
-
-        {(storageMode === "webdav" || storageMode === "both") && (
-          <div className="mt-4 space-y-4 rounded-xl border border-stone-200 bg-white p-4 dark:border-border dark:bg-card">
-            <div className="grid gap-4 md:grid-cols-2">
-              <div className="space-y-1.5 md:col-span-2">
-                <label className={LABEL_CLASS}>WebDAV 服务地址 (URL)</label>
-                <Input
-                  value={String(config?.webdav_url || "")}
-                  onChange={(e) => setWebDAVUrl(e.target.value)}
-                  placeholder="https://dav.jianguoyun.com/dav 或 http://192.168.1.100:5244/dav"
-                  className={INPUT_CLASS}
-                />
-                <p className={HELP_CLASS}>支持带有路径前缀的完整 WebDAV 根地址</p>
-              </div>
-
-              <div className="space-y-1.5">
-                <label className={LABEL_CLASS}>WebDAV 用户名</label>
-                <Input
-                  value={String(config?.webdav_username || "")}
-                  onChange={(e) => setWebDAVUsername(e.target.value)}
-                  placeholder="username"
-                  className={INPUT_CLASS}
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <label className={LABEL_CLASS}>WebDAV 密码 / 授权密钥</label>
-                <Input
-                  type="password"
-                  value={String(config?.webdav_password || "")}
-                  onChange={(e) => setWebDAVPassword(e.target.value)}
-                  placeholder="••••••••"
-                  className={INPUT_CLASS}
-                />
-              </div>
-
-              <div className="space-y-1.5 md:col-span-2">
-                <label className={LABEL_CLASS}>WebDAV 相对存储目录</label>
-                <Input
-                  value={String(config?.webdav_root_path || "")}
-                  onChange={(e) => setWebDAVRootPath(e.target.value)}
-                  placeholder="nexora/images"
-                  className={INPUT_CLASS}
-                />
-                <p className={HELP_CLASS}>将在该目录下按 年/月/日 自动建立结构</p>
-              </div>
-            </div>
-
-            <div className="flex items-center justify-between border-t border-stone-100 pt-3 dark:border-border">
-              <span className="text-xs text-stone-500 dark:text-muted-foreground">
-                提示：纯 WebDAV 模式下画廊仍会自动利用轻量缩略图加速预览，点击大图自动从 WebDAV 回源。
-              </span>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={handleTestWebDAV}
-                disabled={testingWebDAV}
-                className="h-8 gap-1.5 rounded-lg px-3 text-xs"
-              >
-                {testingWebDAV ? <LoaderCircle className="size-3.5 animate-spin" /> : <PlugZap className="size-3.5" />}
-                测试 WebDAV 连接
-              </Button>
-            </div>
-          </div>
-        )}
-      </div>
       <div className="space-y-2">
         <label className={LABEL_CLASS}>图片访问地址</label>
         <Input
@@ -587,16 +477,146 @@ export function ImageSection() {
         <p className={HELP_CLASS}>用作生成结果 URL 的前缀。留空则按请求 host 自动推断。</p>
       </div>
 
+      <div className="space-y-4 border-t border-stone-200 pt-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <label className="flex items-center gap-3 text-sm font-medium text-stone-800">
+            <Checkbox checked={Boolean(config?.image_storage?.enabled)} onCheckedChange={(checked) => setImageStorageField("enabled", Boolean(checked))} />
+            生图对象存储
+          </label>
+          <div className="flex gap-2">
+            <Button variant="outline" size="sm" disabled={!(r2Selected ? config?.image_storage?.r2_endpoint : config?.image_storage?.webdav_url) || isTestingStorage} onClick={() => void handleTestStorage()}>
+              {isTestingStorage ? <LoaderCircle className="size-4 animate-spin" /> : <PlugZap className="size-4" />}
+              测试连接
+            </Button>
+            <Button variant="outline" size="sm" disabled={localOnly || isSyncingStorage} onClick={() => void handleSyncStorage()}>
+              {isSyncingStorage ? <LoaderCircle className="size-4 animate-spin" /> : <RefreshCw className="size-4" />}
+              同步历史图片
+            </Button>
+          </div>
+        </div>
+        <ImageSettingSwitch
+          id="compress-reference-before-upload"
+          label="参考图上传前压缩"
+          help="仅当长边超过 2048 px 或文件超过 3 MiB 时，才尝试将静态 JPEG、PNG 转为更小的 WebP。保留原分辨率，仅本机模式也生效。"
+          checked={config?.image_storage?.compress_reference_before_upload ?? true}
+          disabled={!config?.image_storage}
+          onChange={(checked) => setImageStorageField("compress_reference_before_upload", checked)}
+        />
+        <ImageSettingSwitch
+          id="compress-generated-before-upload"
+          label="成图保存前压缩"
+          help={localOnly
+            ? "先保存原图并返回，后台压缩 PNG 后替换本机文件。压缩失败或文件未变小时保留原图。"
+            : "PNG 先压缩再上传，未得到更小的有效图片时不上传原图。仅远端模式等上传成功后返回，双存模式保留本机原图并在后台同步。"}
+          checked={config?.image_storage?.compress_generated_before_upload ?? true}
+          disabled={!config?.image_storage}
+          onChange={(checked) => setImageStorageField("compress_generated_before_upload", checked)}
+        />
+        <div className="grid gap-4 md:grid-cols-2">
+          <div className="space-y-2">
+            <label className={LABEL_CLASS}>保存模式</label>
+            <Select value={config?.image_storage?.mode || "local"} onValueChange={(value) => setImageStorageField("mode", value)} disabled={!config?.image_storage?.enabled}>
+              <SelectTrigger className={INPUT_CLASS}><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="local">仅本机</SelectItem>
+                <SelectItem value="webdav">仅 WebDAV</SelectItem>
+                <SelectItem value="both">本机 + WebDAV</SelectItem>
+                <SelectItem value="r2">仅 Cloudflare R2</SelectItem>
+                <SelectItem value="r2_both">本机 + Cloudflare R2</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+          {!r2Selected && <><div className="space-y-2">
+            <label className={LABEL_CLASS}>WebDAV URL</label>
+            <Input value={config?.image_storage?.webdav_url || ""} onChange={(event) => setImageStorageField("webdav_url", event.target.value)} placeholder="https://example.com/dav" className={INPUT_CLASS} />
+          </div>
+          <div className="space-y-2">
+            <label className={LABEL_CLASS}>用户名</label>
+            <Input value={config?.image_storage?.webdav_username || ""} onChange={(event) => setImageStorageField("webdav_username", event.target.value)} className={INPUT_CLASS} />
+          </div>
+          <div className="space-y-2">
+            <label className={LABEL_CLASS}>密码</label>
+            <Input type="password" value={config?.image_storage?.webdav_password || ""} onChange={(event) => setImageStorageField("webdav_password", event.target.value)} className={INPUT_CLASS} />
+          </div>
+          <div className="space-y-2">
+            <label className={LABEL_CLASS}>远端目录</label>
+            <Input value={config?.image_storage?.webdav_root_path || ""} onChange={(event) => setImageStorageField("webdav_root_path", event.target.value)} placeholder="chatgpt2api/images" className={INPUT_CLASS} />
+          </div>
+          <div className="space-y-2">
+            <label className={LABEL_CLASS}>公开访问前缀</label>
+            <Input value={config?.image_storage?.public_base_url || ""} onChange={(event) => setImageStorageField("public_base_url", event.target.value)} placeholder="https://cdn.example.com/images" className={INPUT_CLASS} />
+            <p className={HELP_CLASS}>留空时使用本应用的 /images/ 地址。</p>
+          </div></>}
+          {r2Selected && <>
+            <div className="space-y-2"><label className={LABEL_CLASS}>R2 S3 Endpoint</label><Input value={config?.image_storage?.r2_endpoint || ""} onChange={(event) => setImageStorageField("r2_endpoint", event.target.value)} placeholder="https://ACCOUNT_ID.r2.cloudflarestorage.com" className={INPUT_CLASS} /></div>
+            <div className="space-y-2"><label className={LABEL_CLASS}>Bucket</label><Input value={config?.image_storage?.r2_bucket || ""} onChange={(event) => setImageStorageField("r2_bucket", event.target.value)} className={INPUT_CLASS} /></div>
+            <div className="space-y-2"><label className={LABEL_CLASS}>Access Key ID</label><Input value={config?.image_storage?.r2_access_key_id || ""} onChange={(event) => setImageStorageField("r2_access_key_id", event.target.value)} className={INPUT_CLASS} /></div>
+            <div className="space-y-2"><label className={LABEL_CLASS}>Secret Access Key</label><Input type="password" value={config?.image_storage?.r2_secret_access_key || ""} onChange={(event) => setImageStorageField("r2_secret_access_key", event.target.value)} className={INPUT_CLASS} /></div>
+            <div className="space-y-2"><label className={LABEL_CLASS}>对象前缀</label><Input value={config?.image_storage?.r2_prefix || ""} onChange={(event) => setImageStorageField("r2_prefix", event.target.value)} placeholder="images" className={INPUT_CLASS} /></div>
+            <div className="space-y-2"><label className={LABEL_CLASS}>R2 公开访问前缀</label><Input value={config?.image_storage?.r2_public_url || ""} onChange={(event) => setImageStorageField("r2_public_url", event.target.value)} placeholder="https://cdn.example.com" className={INPUT_CLASS} /><p className={HELP_CLASS}>留空时由本应用读取私有 Bucket；公开地址需要已绑定的域名。</p></div>
+          </>}
+        </div>
+      </div>
+
+      <ImageSettingSwitch id="image-remote-preflight" label="生图前远程预检"
+        help="默认开启。生图前检查账号身份、额度和套餐。关闭后仅按本地记录选号，后台刷新仍会执行。"
+        checked={config?.image_account_remote_preflight ?? true} disabled={!config}
+        onChange={setRemoteImagePreflight} />
+      <ImageSettingSwitch id="image-account-retries" label="生图失败自动重试"
+        help="开启后，确认上游技术故障且没有待处理的生图任务时，每张图最多重试 2 次。关闭后只选一次账号，预检、连接、参考图解析、初始化、上传和会话准备均不重试。访问被拒绝时停止尚未提交的图片，已提交的图片仍会查询原结果。"
+        checked={Number(config?.image_account_retries ?? 2) > 0} disabled={!config}
+        onChange={(enabled) => setImageAccountRetries(enabled ? "2" : "0")} />
       <div className="grid gap-4 md:grid-cols-2">
         <div className="space-y-2">
-          <label className={LABEL_CLASS}>图片总等待超时（秒）</label>
+          <label className={LABEL_CLASS} htmlFor="image-success-cooldown">生图成功冷却（秒）</label>
+          <Input id="image-success-cooldown" type="number" min={0} max={86400} step={1}
+            value={config?.image_success_cooldown_secs ?? ""}
+            onChange={(e) => setImageSuccessCooldown(e.target.value)}
+            placeholder="0" className={INPUT_CLASS} />
+          <p className={HELP_CLASS}>成功后暂停分配新任务，同一上游身份共享。默认 0 秒，最长 86400 秒。</p>
+        </div>
+        <div className="space-y-2">
+          <label className={LABEL_CLASS} htmlFor="reference-upload-timeout">参考图上传超时（秒）</label>
+          <Input id="reference-upload-timeout" type="number" min={1} max={3600}
+            value={config?.image_upload_timeout_secs ?? ""}
+            onChange={(e) => setImageUploadTimeoutSecs(e.target.value)}
+            placeholder="300" className={INPUT_CLASS} />
+          <p className={HELP_CLASS}>每张参考图的上传单独计时，包含重试等待。默认 300 秒。</p>
+        </div>
+        <div className="space-y-2">
+          <label className={LABEL_CLASS} htmlFor="image-candidate-limit">单次选号检查上限</label>
+          <Input id="image-candidate-limit" type="number" min={1} max={100} step={1}
+            disabled={config?.image_account_remote_preflight === false || Number(config?.image_account_retries ?? 2) <= 0}
+            value={config?.image_candidate_limit ?? ""}
+            onChange={(e) => setImageCandidateLimit(e.target.value)}
+            placeholder="20" className={INPUT_CLASS} />
+          <p className={HELP_CLASS}>开启远程预检和自动重试后生效。每轮默认检查 20 个身份（含首个），可设 1 至 100。连续 3 个身份返回相同客户端认证错误时提前停止。</p>
+        </div>
+        <div className="space-y-2">
+          <label className={LABEL_CLASS} htmlFor="image-result-timeout">单张生图总超时（秒）</label>
+          <Input id="image-result-timeout" type="number" min={1} max={86400} step={1}
+            value={config?.image_result_timeout_secs ?? ""}
+            onChange={(e) => setImageScheduling("image_result_timeout_secs", e.target.value)}
+            placeholder="300" className={INPUT_CLASS} />
+          <p className={HELP_CLASS}>默认 300 秒。从申请账号到下载成图共用这段时间，包含排队、预检、上传、重试、SSE 和轮询。</p>
+        </div>
+        <div className="space-y-2">
+          <label className={LABEL_CLASS} htmlFor="image-queue-timeout">生图排队超时（秒）</label>
+          <Input id="image-queue-timeout" type="number" min={0} max={86400} step={1}
+            value={config?.image_queue_timeout_secs ?? ""}
+            onChange={(e) => setImageScheduling("image_queue_timeout_secs", e.target.value)}
+            placeholder="0" className={INPUT_CLASS} />
+          <p className={HELP_CLASS}>累计等待账号和代理出口的时间。默认 0，仅受总超时限制；设置后以先到的时限为准。</p>
+        </div>
+        <div className="space-y-2">
+          <label className={LABEL_CLASS}>图片结果轮询超时（秒）</label>
           <Input
             value={String(config?.image_poll_timeout_secs || "")}
             onChange={(e) => setImagePollTimeoutSecs(e.target.value)}
-            placeholder="120"
+            placeholder="300"
             className={INPUT_CLASS}
           />
-          <p className={HELP_CLASS}>控制图片 SSE 等待和最终图片记录轮询的最长时间；例如 600 表示最多等待 10 分钟。</p>
+          <p className={HELP_CLASS}>SSE 结束后，解析图片地址和查询原会话最多等待 300 秒（默认），且不超过生图剩余时间。</p>
         </div>
         <div className="space-y-2">
           <label className={LABEL_CLASS}>图片轮询间隔（秒）</label>
@@ -606,17 +626,17 @@ export function ImageSection() {
             placeholder="4"
             className={INPUT_CLASS}
           />
-          <p className={HELP_CLASS}>等待图片任务完成时查询上游记录的间隔，调大可减少无效请求。</p>
+          <p className={HELP_CLASS}>首次查询后仍未拿到成图时，按此间隔继续查询原会话，默认 4 秒。</p>
         </div>
         <div className="space-y-2">
           <label className={LABEL_CLASS}>首次轮询等待（秒）</label>
           <Input
-            value={String(config?.image_poll_initial_wait_secs || "")}
+            value={String(config?.image_poll_initial_wait_secs ?? "")}
             onChange={(e) => setImagePollInitialWaitSecs(e.target.value)}
             placeholder="0"
             className={INPUT_CLASS}
           />
-          <p className={HELP_CLASS}>SSE 结束后首次查询前的等待时间；网络慢或容易 429 时可设为 5-10。</p>
+          <p className={HELP_CLASS}>收到有效图片 ID 后并行取图，SSE 结束后确认结果。需要查询原会话时才等待这段时间。设为 0 表示立即查询。</p>
         </div>
         <div className="space-y-2">
           <label className={LABEL_CLASS}>单账号图片并发</label>
@@ -626,47 +646,16 @@ export function ImageSection() {
             placeholder="3"
             className={INPUT_CLASS}
           />
-          <p className={HELP_CLASS}>限制每个账号同时处理的图片请求数量，多图请求会按此上限并行。</p>
+          <p className={HELP_CLASS}>同一上游身份共享并发上限。已知额度时，并发不超过剩余额度。</p>
         </div>
-      </div>
-
-      <div className="space-y-3 rounded-xl border border-stone-200 bg-stone-50/60 p-4">
         <div className="space-y-2">
-          <label className={LABEL_CLASS}>本地保留天数</label>
-          <Input
-            value={String(config?.image_retention_days || "")}
-            onChange={(e) => setImageRetentionDays(e.target.value)}
-            placeholder="30"
-            className={INPUT_CLASS + " md:max-w-xs"}
-          />
-          <p className={HELP_CLASS}>
-            自动删除多少天前的本地图片。下面两项保护开关默认开启，避免清理把"还在用的图"也删掉造成画廊裂图或用户作品凭空消失。
-          </p>
+          <label className={LABEL_CLASS} htmlFor="image-batch-concurrency">单次多图并发</label>
+          <Input id="image-batch-concurrency" type="number" min={1} max={4} step={1}
+            value={config?.image_batch_concurrency ?? ""}
+            onChange={(e) => setImageScheduling("image_batch_concurrency", e.target.value)}
+            placeholder="3" className={INPUT_CLASS} />
+          <p className={HELP_CLASS}>一次请求生成多张图时，最多同时处理的张数。默认 3，填 1 串行，最多 4。每个账号仍受单独的并发上限约束。</p>
         </div>
-        <label className={`flex items-start gap-3 ${TILE_CLASS} text-sm text-stone-700`}>
-          <Checkbox
-            checked={Boolean(config?.cleanup_protect_gallery ?? true)}
-            onCheckedChange={(c) => setCleanupProtectGallery(Boolean(c))}
-          />
-          <div className="space-y-1">
-            <div className="font-medium">保护画廊已发布的图片</div>
-            <div className="text-xs leading-5 text-stone-500">
-              发布到画廊视为用户主动表示"这张图有保留价值"。关闭后画廊瓦片可能因 PNG 被删变成裂图。
-            </div>
-          </div>
-        </label>
-        <label className={`flex items-start gap-3 ${TILE_CLASS} text-sm text-stone-700`}>
-          <Checkbox
-            checked={Boolean(config?.cleanup_protect_user_images ?? true)}
-            onCheckedChange={(c) => setCleanupProtectUserImages(Boolean(c))}
-          />
-          <div className="space-y-1">
-            <div className="font-medium">保护用户「我的作品」</div>
-            <div className="text-xs leading-5 text-stone-500">
-              保留所有有归属密钥的图。匿名 / admin 自己生成的无归属图仍按 mtime 清理。关闭后所有过期图按一刀切删除。
-            </div>
-          </div>
-        </label>
       </div>
     </div>
   );
@@ -772,10 +761,16 @@ export function AIReviewSection() {
 export function LogSection() {
   const config = useSettingsStore((s) => s.config);
   const setLogLevel = useSettingsStore((s) => s.setLogLevel);
+  const setLogRetentionDays = useSettingsStore((s) => s.setLogRetentionDays);
   const logLevelOptions = ["debug", "info", "warning", "error"];
 
   return (
     <div className="space-y-3">
+      <label htmlFor="log-retention-days" className={LABEL_CLASS}>日志保留天数</label>
+      <Input id="log-retention-days" type="number" min={0} max={36500} step={1}
+        className={INPUT_CLASS + " md:max-w-xs"} value={config?.log_retention_days ?? 0}
+        onChange={(e) => setLogRetentionDays(e.target.value)} />
+      <p className={HELP_CLASS}>日志、已结束的图片任务和本地图片（含公共画廊和「我的作品」）共用此期限。0 表示永久保留。填写正整数后，启动时和每小时清理一次，保留最近指定天数（含今天）。待同步图片和远端副本不会被自动删除。</p>
       <label className={LABEL_CLASS}>控制台日志级别</label>
       <p className={HELP_CLASS}>不选择时使用默认 info / warning / error。</p>
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -795,4 +790,3 @@ export function LogSection() {
     </div>
   );
 }
-

@@ -6,16 +6,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	stdhttp "net/http"
 	"strings"
 
 	http "github.com/bogdanfinn/fhttp"
 )
 
-const codexResponsesModel = "gpt-5.5"
+const codexResponsesModel = "gpt-5.6-sol"
 const codexImageInstruction = "You are an image generation assistant."
 
 func isCodexImageRequest(model, resolution string) bool {
 	m := strings.ToLower(strings.TrimSpace(model))
+	if isWebImageModel(m) && m != "gpt-image-2" {
+		return false
+	}
 	return strings.Contains(m, "codex-gpt-image-2") || normalizeResolution(resolution) == "2k" || normalizeResolution(resolution) == "4k"
 }
 
@@ -101,26 +105,32 @@ func (c *UpstreamClient) codexHeaders(path, installationID string) map[string]st
 		"X-OpenAI-Target-Path":              path,
 		"X-OpenAI-Target-Route":             path,
 	}
-	if accountID := chatGPTAccountID(c.token); accountID != "" {
-		h["ChatGPT-Account-Id"] = accountID
+	if c.accountID != "" && c.token != "" {
+		h["ChatGPT-Account-Id"] = c.accountID
 	}
 	return h
 }
 
-func (c *UpstreamClient) GenerateCodexImage(ctx context.Context, prompt, model, size string, refs [][]byte) ([]upstreamImageResult, error) {
+func (c *UpstreamClient) GenerateCodexImage(ctx context.Context, prompt, model, size string, refs [][]byte) (output []upstreamImageResult, resultErr error) {
 	if strings.TrimSpace(c.token) == "" {
 		return nil, errors.New("access token is required for codex image generation")
 	}
 	path := "/backend-api/codex/responses"
 	installationID := randID(16)
 	content := []map[string]any{{"type": "input_text", "text": prompt}}
+	action := "generate"
 	for _, img := range refs {
 		if len(img) == 0 {
 			continue
 		}
+		action = "edit"
+		mimeType := stdhttp.DetectContentType(img)
+		if !strings.HasPrefix(mimeType, "image/") {
+			return nil, fmt.Errorf("invalid Codex reference image: detected %s", mimeType)
+		}
 		content = append(content, map[string]any{
 			"type":      "input_image",
-			"image_url": "data:image/png;base64," + base64.StdEncoding.EncodeToString(img),
+			"image_url": "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(img),
 			"detail":    "auto",
 		})
 	}
@@ -129,22 +139,32 @@ func (c *UpstreamClient) GenerateCodexImage(ctx context.Context, prompt, model, 
 		"input":        []map[string]any{{"role": "user", "content": content}},
 		"instructions": codexImageInstruction,
 		"tools": []map[string]any{{
-			"type":  "image_generation",
-			"model": imageGenerationModelForTool(model),
-			"size":  size,
+			"type":          "image_generation",
+			"model":         imageGenerationModelForTool(model),
+			"action":        action,
+			"size":          size,
+			"quality":       "auto",
+			"output_format": "png",
 		}},
 		"tool_choice":     map[string]any{"type": "image_generation"},
 		"stream":          true,
 		"store":           false,
 		"client_metadata": map[string]any{"x-codex-installation-id": installationID},
 	}
-	resp, err := c.do(ctx, http.MethodPost, path, c.codexHeaders(path, installationID), body, true)
-	if err != nil {
+	if err := beginImageSubmission(ctx); err != nil {
 		return nil, err
 	}
+	c.imageConversationStarted = true
+	imageTimingFrom(ctx).add("submission_attempts", 1)
+	resp, err := c.do(ctx, http.MethodPost, path, c.codexHeaders(path, installationID), body, true)
+	if err != nil {
+		return nil, imageSubmitFailure(err)
+	}
+	defer func() { resultErr = imagePhaseFailure(imageSubmitted, resultErr) }()
 	defer resp.Body.Close()
 	items := []map[string]any{}
 	completed := []map[string]any{}
+	var usage map[string]any
 	for payload := range parseSSE(resp.Body) {
 		if payload == "[DONE]" {
 			break
@@ -155,8 +175,7 @@ func (c *UpstreamClient) GenerateCodexImage(ctx context.Context, prompt, model, 
 		}
 		typ := strAny(event["type"], "")
 		if typ == "response.failed" || typ == "error" {
-			errObj, _ := event["error"].(map[string]any)
-			return nil, fmt.Errorf("codex image generation failed: %s", firstNonEmpty(strAny(errObj["message"], ""), strAny(event["message"], "")))
+			return nil, fmt.Errorf("codex image generation failed: %s", codexFailureMessage(event))
 		}
 		if typ == "response.output_item.done" {
 			if item, ok := event["item"].(map[string]any); ok && strAny(item["type"], "") == "image_generation_call" && strAny(item["result"], "") != "" {
@@ -165,6 +184,7 @@ func (c *UpstreamClient) GenerateCodexImage(ctx context.Context, prompt, model, 
 		}
 		if typ == "response.completed" {
 			if respObj, ok := event["response"].(map[string]any); ok {
+				usage, _ = respObj["usage"].(map[string]any)
 				if out, ok := respObj["output"].([]any); ok {
 					for _, raw := range out {
 						if item, ok := raw.(map[string]any); ok {
@@ -192,12 +212,28 @@ func (c *UpstreamClient) GenerateCodexImage(ctx context.Context, prompt, model, 
 		if err != nil {
 			continue
 		}
-		results = append(results, upstreamImageResult{Bytes: data, RevisedPrompt: strAny(item["revised_prompt"], prompt)})
+		results = append(results, upstreamImageResult{Bytes: data, RevisedPrompt: strAny(item["revised_prompt"], prompt), Usage: usage})
 	}
 	if len(results) == 0 {
 		return nil, errors.New("Codex image generation returned no image")
 	}
 	return results, nil
+}
+
+func codexFailureMessage(event map[string]any) string {
+	if errObj, ok := event["error"].(map[string]any); ok {
+		if message := strings.TrimSpace(strAny(errObj["message"], "")); message != "" {
+			return message
+		}
+	}
+	if response, ok := event["response"].(map[string]any); ok {
+		if errObj, ok := response["error"].(map[string]any); ok {
+			if message := strings.TrimSpace(strAny(errObj["message"], "")); message != "" {
+				return message
+			}
+		}
+	}
+	return firstNonEmpty(strAny(event["message"], ""), "upstream returned a failed response")
 }
 
 func imageGenerationModelForTool(model string) string {

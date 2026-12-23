@@ -9,6 +9,9 @@ __pycache__
 *.pyo
 *.pyd
 config.json
+.env
+.env.*
+!.env.example
 data
 static
 release

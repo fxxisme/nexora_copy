@@ -19,6 +19,7 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 
 import { cn } from "@/lib/utils";
+import { imageFileExtension, imageMimeType } from "@/lib/image-format";
 import type { ImageConversation, ImageTurnStatus, StoredImage, StoredReferenceImage } from "@/store/image-conversations";
 
 export type ImageLightboxItem = {
@@ -59,7 +60,7 @@ type ImageResultsProps = {
 
 function getStoredImageSrc(image: StoredImage) {
   if (image.b64_json) {
-    return `data:image/png;base64,${image.b64_json}`;
+    return `data:${imageMimeType(image)};base64,${image.b64_json}`;
   }
   return image.url || "";
 }
@@ -72,13 +73,17 @@ function isQuotaError(message: string | undefined | null) {
   return message.includes("额度不足");
 }
 
+function isTechnicalImageError(message: string) {
+  return /^(?:codex image generation failed:|(?:GET|POST|PUT|DELETE) \/|(?:GET|POST|PUT|DELETE) https?:\/\/)/i.test(message);
+}
+
 async function downloadStoredImage(image: StoredImage, index: number) {
   let blob: Blob;
   if (image.b64_json) {
     const binary = atob(image.b64_json);
     const bytes = new Uint8Array(binary.length);
     for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-    blob = new Blob([bytes], { type: "image/png" });
+    blob = new Blob([bytes], { type: imageMimeType(image) });
   } else if (image.url) {
     const res = await fetch(image.url);
     blob = await res.blob();
@@ -88,7 +93,7 @@ async function downloadStoredImage(image: StoredImage, index: number) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = `image-${index + 1}.png`;
+  a.download = `image-${index + 1}.${imageFileExtension(blob.type || imageMimeType(image))}`;
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
@@ -593,7 +598,7 @@ export function ImageResults({
                                   <RotateCcw className="size-3" />
                                   重试
                                 </button>
-                                {onReplyToTurn && image.error ? (
+                                {onReplyToTurn && image.error && !isTechnicalImageError(image.error) ? (
                                   <div className="relative inline-flex items-center gap-1">
                                     <button
                                       type="button"

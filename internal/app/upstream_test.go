@@ -62,9 +62,11 @@ func TestDefaultUpstreamIdentityUsesChrome146(t *testing.T) {
 	}
 }
 
-func TestBootstrapUsesDocumentHeadersOnly(t *testing.T) {
+func TestTextBootstrapUsesDocumentHeadersOnly(t *testing.T) {
 	client := &UpstreamClient{
 		token:           "access-token",
+		deviceID:        "fixture-device",
+		sessionID:       "fixture-session",
 		userAgent:       "test-agent",
 		secCHUA:         `"Microsoft Edge";v="143", "Chromium";v="143", "Not A(Brand";v="24"`,
 		secCHUAMobile:   "?0",
@@ -76,6 +78,8 @@ func TestBootstrapUsesDocumentHeadersOnly(t *testing.T) {
 			for _, name := range []string{
 				"Origin",
 				"Referer",
+				"ChatGPT-Account-Id",
+				"OAI-Did",
 				"OAI-Device-Id",
 				"OAI-Session-Id",
 				"OAI-Language",
@@ -243,7 +247,6 @@ func TestAuthenticatedChatRequirementsPrepareFinalizeWithSolver(t *testing.T) {
 
 func TestImageConversationPrepareAndSendStates(t *testing.T) {
 	var prepareTrace string
-	var browserID string
 	client := &UpstreamClient{
 		token:    "access-token",
 		timezone: "America/Los_Angeles",
@@ -252,8 +255,8 @@ func TestImageConversationPrepareAndSendStates(t *testing.T) {
 			if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
 				t.Fatalf("decode %s: %v", req.URL.Path, err)
 			}
-			if body["model"] != "auto" {
-				t.Errorf("%s model = %v, want auto", req.URL.Path, body["model"])
+			if body["model"] != "gpt-image-2" {
+				t.Errorf("%s model = %v, want gpt-image-2", req.URL.Path, body["model"])
 			}
 			name, offset, _ := (&UpstreamClient{timezone: "America/Los_Angeles"}).timezoneInfo()
 			if body["timezone"] != name || body["timezone_offset_min"] != float64(offset) {
@@ -262,27 +265,24 @@ func TestImageConversationPrepareAndSendStates(t *testing.T) {
 			switch req.URL.Path {
 			case "/backend-api/f/conversation/prepare":
 				prepareTrace = req.Header.Get("X-Oai-Turn-Trace-Id")
-				browserContext, _ := body["browser_context"].(map[string]any)
-				browserID, _ = browserContext["instance_id"].(string)
 				if prepareTrace == "" || body["parent_message_id"] != clientCreatedRoot {
 					t.Errorf("prepare trace = %q, parent = %v", prepareTrace, body["parent_message_id"])
 				}
-				if browserID == "" || body["thinking_effort"] != "standard" {
-					t.Errorf("prepare browser context = %#v, thinking = %v", browserContext, body["thinking_effort"])
+				if body["thinking_effort"] != nil || body["supports_buffering"] != true {
+					t.Errorf("prepare thinking = %v, buffering = %v", body["thinking_effort"], body["supports_buffering"])
 				}
-				if body["client_prepare_state"] != "sent" || body["client_prepare_dispatch"] != "debounced" {
+				if body["client_prepare_state"] != "success" || body["client_prepare_dispatch"] != nil {
 					t.Errorf("prepare state = %v, dispatch = %v", body["client_prepare_state"], body["client_prepare_dispatch"])
 				}
-				if _, ok := body["partial_query"]; !ok {
-					t.Error("prepare missing partial_query")
+				if _, ok := body["partial_query"]; ok || body["messages"] != nil {
+					t.Error("prepare should not include the user message")
 				}
 				return upstreamTestResponse(200, `{"conduit_token":"conduit-token"}`), nil
 			case "/backend-api/f/conversation":
-				browserContext, _ := body["browser_context"].(map[string]any)
-				if browserContext["instance_id"] != browserID || body["thinking_effort"] != "standard" {
-					t.Errorf("send browser context = %#v, thinking = %v", browserContext, body["thinking_effort"])
+				if body["thinking_effort"] != nil || body["supports_buffering"] != true {
+					t.Errorf("send thinking = %v, buffering = %v", body["thinking_effort"], body["supports_buffering"])
 				}
-				if req.Header.Get("X-Oai-Mcp-Form-Version") != "2" {
+				if req.Header.Get("X-Oai-Mcp-Form-Version") != "" {
 					t.Errorf("send MCP form version = %q", req.Header.Get("X-Oai-Mcp-Form-Version"))
 				}
 				if body["client_prepare_state"] != "success" || body["parent_message_id"] != clientCreatedRoot {
@@ -318,7 +318,7 @@ func TestImageConversationPrepareAndSendStates(t *testing.T) {
 		}),
 	}
 	cr := chatRequirements{Token: "requirements-token"}
-	conduit, err := client.prepareImage(context.Background(), "test prompt", "gpt-image-2", cr)
+	conduit, err := client.prepareImage(context.Background(), "gpt-image-2", cr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -357,8 +357,21 @@ func TestImageIDsAfterSSEPollsTextOnlyTurn(t *testing.T) {
 	state.ToolInvoked = true
 	state.TurnUseCase = "image gen"
 	_, _, err = client.imageIDsAfterSSE(context.Background(), "conversation-1", "你已达到 Free 套餐的图像生成请求上限。", state, nil, nil, imageGenerationOptions{Timeout: time.Second})
-	if err != nil || requests != 1 {
+	if err == nil || !isRateLimitErrorText(err) || requests != 1 {
 		t.Fatalf("Chinese quota message should not poll: requests=%d err=%v", requests, err)
+	}
+}
+
+func TestImagePollStopsOnLocalizedQuotaReply(t *testing.T) {
+	const message = "你的套餐目前额度不足，暂时无法创建图像，不过 明天 14:11 后 会有更多额度可用。想试试其他内容吗？"
+	requests := 0
+	client := &UpstreamClient{client: upstreamDoerFunc(func(req *http.Request) (*http.Response, error) {
+		requests++
+		return upstreamTestResponse(200, `{"current_node":"assistant","mapping":{"assistant":{"parent":"user","message":{"author":{"role":"assistant"},"content":{"parts":["`+message+`"]}}},"user":{"message":{"author":{"role":"user"}}}}}`), nil
+	})}
+	_, _, err := client.pollImageIDsWithError(context.Background(), "conversation", time.Second, time.Millisecond, 0)
+	if requests != 1 || err == nil || err.Error() != message || !shouldRetryImageAccount(err) {
+		t.Fatalf("quota poll requests=%d err=%v, want immediate quota failure", requests, err)
 	}
 }
 
@@ -383,8 +396,8 @@ func TestImagePollIgnoresPreviousTurnQuota(t *testing.T) {
 			"assistant-old":     map[string]any{"message": map[string]any{"author": map[string]any{"role": "assistant"}, "content": map[string]any{"parts": []any{"你已达到 Free 套餐的图像生成请求上限。"}}}},
 		},
 	}
-	if got := imagePollQuotaMessage(conv); got != "" {
-		t.Fatalf("previous turn quota = %q, want none", got)
+	if got := imagePollAssistantText(conv); got != "正在生成图片" || classifyImageReply(got).limit() {
+		t.Fatalf("unexpected current reply: %q", got)
 	}
 }
 
@@ -403,9 +416,11 @@ func TestImagePollRetriesTemporaryStatuses(t *testing.T) {
 			return upstreamTestResponse(200, `{"mapping":{"image":{"message":{"author":{"role":"tool"},"metadata":{"async_task_type":"image_gen"},"content":{"content_type":"multimodal_text","parts":[{"asset_pointer":"file-service://file_generated"}]}}}}}`), nil
 		}
 	})}
-	files, _, err := client.pollImageIDsWithError(context.Background(), "conversation-1", time.Second, time.Millisecond, 0)
-	if requests != 4 || len(files) != 1 || files[0] != "file_generated" || err != nil {
-		t.Fatalf("poll requests=%d files=%v err=%v, want 4 requests and generated file", requests, files, err)
+	metrics := &imageTimings{started: time.Now(), values: map[string]int64{}}
+	ctx := context.WithValue(t.Context(), imageTimingKey{}, metrics)
+	files, _, err := client.pollImageIDsWithError(ctx, "conversation-1", time.Second, time.Millisecond, 0)
+	if requests != 4 || len(files) != 1 || files[0] != "file_generated" || err != nil || metrics.values["poll_errors"] != 3 || metrics.values["poll_found"] != 1 {
+		t.Fatalf("poll requests=%d files=%v err=%v metrics=%v, want 3 errors then generated file", requests, files, err, metrics.values)
 	}
 }
 
@@ -557,6 +572,40 @@ func TestImageDownloadURLIncludesFileAndSediment(t *testing.T) {
 	}
 }
 
+func TestImageDownloadSedimentFileFallback(t *testing.T) {
+	const id = "file_00000000aaaaaaaaaaaaaaaaaaaaaaaa"
+	for _, tc := range []struct {
+		name, cid string
+		files     []string
+		want404s  int
+	}{
+		{"no conversation ID", "", nil, 0},
+		{"attachment missing", "turn", nil, 2},
+		{"both pointers", "turn", []string{id}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var attachments, files int
+			client := &UpstreamClient{client: upstreamDoerFunc(func(req *http.Request) (*http.Response, error) {
+				switch req.URL.Path {
+				case "/backend-api/files/" + id + "/download":
+					files++
+					return upstreamTestResponse(200, `{"download_url":"https://storage.example/generated.png"}`), nil
+				case "/backend-api/conversation/turn/attachment/" + id + "/download":
+					attachments++
+					return upstreamTestResponse(404, `{}`), nil
+				default:
+					t.Fatalf("unexpected path %s", req.URL.Path)
+					return nil, nil
+				}
+			})}
+			urls, err := client.resolveImageURLs(t.Context(), tc.cid, tc.files, []string{id})
+			if err != nil || len(urls) != 1 || files != 1 || attachments != tc.want404s {
+				t.Fatalf("urls=%v files=%d attachments=%d err=%v", urls, files, attachments, err)
+			}
+		})
+	}
+}
+
 func TestImageDownloadCredentialScopeAndEmptyResponse(t *testing.T) {
 	requests := 0
 	client := &UpstreamClient{token: "account-token", userAgent: "test-agent", client: upstreamDoerFunc(func(req *http.Request) (*http.Response, error) {
@@ -583,12 +632,40 @@ func TestImageDownloadCredentialScopeAndEmptyResponse(t *testing.T) {
 }
 
 func TestAuthenticatedHeadersIncludeChatGPTAccountID(t *testing.T) {
-	claim, _ := json.Marshal(map[string]any{"https://api.openai.com/auth": map[string]any{"chatgpt_account_id": "account-123"}})
-	token := "header." + base64.RawURLEncoding.EncodeToString(claim) + ".signature"
-	client := &UpstreamClient{token: token}
-	h := client.headers("/backend-api/f/conversation", nil)
-	if got := h.Get("ChatGPT-Account-Id"); got != "account-123" {
-		t.Fatalf("ChatGPT-Account-Id = %q, want account-123", got)
+	t.Setenv("CHATGPT2API_UPSTREAM_TRANSPORT", "tls-client")
+	token := codexWorkspaceTestToken("token-workspace", "free")
+	id := " account-123 "
+	client, err := NewUpstreamClientForAccount(Account{ID: 42, AccessToken: token, AccountID: &id}, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := client.bootstrapHeaders(true)
+	api := client.headers("/backend-api/f/conversation", nil)
+	for name, want := range map[string]string{
+		"Authorization": "Bearer " + token, "ChatGPT-Account-Id": "account-123",
+		"OAI-Device-Id": client.deviceID, "OAI-Did": client.deviceID, "OAI-Session-Id": client.sessionID,
+	} {
+		if home.Get(name) != want || api.Get(name) != want {
+			t.Errorf("missing or inconsistent session header %s", name)
+		}
+		if strings.Contains(traceHeaderPreview(home), want) {
+			t.Errorf("trace exposed %s", name)
+		}
+	}
+	if home.Get("X-OpenAI-Target-Route") != "" || home.Get("Sec-Fetch-Mode") != "navigate" || api.Get("Sec-Fetch-Mode") != "cors" {
+		t.Fatal("document and API request headers must stay distinct")
+	}
+	if client.codexHeaders("/backend-api/codex/responses", "test")["ChatGPT-Account-Id"] != "account-123" {
+		t.Fatal("Codex did not use the selected workspace")
+	}
+	client.accountID = ""
+	if client.headers(accountMePath, nil).Get("ChatGPT-Account-Id") != "" || client.bootstrapHeaders(true).Get("ChatGPT-Account-Id") != "" ||
+		client.codexHeaders("/backend-api/codex/responses", "test")["ChatGPT-Account-Id"] != "" {
+		t.Fatal("missing account ID was replaced with a token claim")
+	}
+	client.token = ""
+	if anon := client.bootstrapHeaders(true); anon.Get("Authorization") != "" || anon.Get("OAI-Session-Id") != "" || anon.Get("OAI-Device-Id") != "" {
+		t.Fatal("anonymous homepage inherited account headers")
 	}
 }
 
@@ -941,8 +1018,11 @@ func TestExtractFallbackImageIDsSkipsUserReferenceImages(t *testing.T) {
 		"mapping": map[string]any{
 			"node": map[string]any{
 				"message": map[string]any{
-					"author":  map[string]any{"role": "user"},
-					"content": map[string]any{"content_type": "multimodal_text", "parts": []any{map[string]any{"asset_pointer": "file-service://file-user-reference"}}},
+					"author": map[string]any{"role": "user"},
+					"content": map[string]any{"content_type": "multimodal_text", "parts": []any{
+						map[string]any{"asset_pointer": "file-service://file-user-reference"},
+						map[string]any{"asset_pointer": "sediment://file-user-reference-2"},
+					}},
 				},
 			},
 		},
@@ -980,16 +1060,13 @@ func TestImageModelSlug(t *testing.T) {
 		model string
 		want  string
 	}{
-		{model: "gpt-image-2", want: "auto"},
-		{model: "gpt-image-2.5", want: "auto"},
-		{model: "gpt-image-2.5-flare", want: "auto"},
-		{model: "gpt-image-2.5-sunburst", want: "auto"},
-		{model: "gpt-image-2.6", want: "auto"},
-		{model: "image-2.6", want: "auto"},
-		{model: "gpt-image-2.6-flare", want: "auto"},
-		{model: "gpt-image-2.6-sunburst", want: "auto"},
+		{model: "gpt-image-2", want: "gpt-image-2"},
+		{model: "gpt-image-2.5", want: "gpt-image-2.5"},
+		{model: "gpt-image-2.5-flare", want: "gpt-image-2.5-flare"},
+		{model: "gpt-image-2.5-sunburst", want: "gpt-image-2.5-sunburst"},
+		{model: "gpt-image-2.6-sunburst", want: "gpt-image-2.6-sunburst"},
+		{model: "gpt-image-2.6-flare", want: "gpt-image-2.6-flare"},
 		{model: "codex-gpt-image-2", want: "codex-gpt-image-2"},
-		{model: "codex-gpt-image-2.6", want: "codex-gpt-image-2.6"},
 	} {
 		if got := imageModelSlug(tc.model); got != tc.want {
 			t.Errorf("imageModelSlug(%q) = %q, want %q", tc.model, got, tc.want)
@@ -998,7 +1075,7 @@ func TestImageModelSlug(t *testing.T) {
 }
 
 func TestSupportedImageModels(t *testing.T) {
-	for _, model := range []string{"gpt-image-2", "gpt-image-2.5", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gpt-image-2.6", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst", "image-2.6", "plus-codex-gpt-image-2", "plus-codex-gpt-image-2.6"} {
+	for _, model := range []string{"gpt-image-2", "gpt-image-2.5", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gpt-image-2.6-sunburst", "gpt-image-2.6-flare", "plus-codex-gpt-image-2"} {
 		if !isSupportedImageModel(model) {
 			t.Errorf("isSupportedImageModel(%q) = false", model)
 		}
@@ -1007,25 +1084,6 @@ func TestSupportedImageModels(t *testing.T) {
 		if isSupportedImageModel(model) {
 			t.Errorf("isSupportedImageModel(%q) = true", model)
 		}
-	}
-}
-
-func TestAccountImageModelSlug(t *testing.T) {
-	for _, tc := range []struct {
-		name        string
-		defaultSlug string
-		want        string
-	}{
-		{name: "free", defaultSlug: "auto", want: "auto"},
-		{name: "plus", defaultSlug: "gpt-6-thinking", want: "gpt-6-thinking"},
-		{name: "unknown", want: "auto"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			client := &UpstreamClient{defaultModelSlug: tc.defaultSlug}
-			if got := client.imageModelSlug("gpt-image-2"); got != tc.want {
-				t.Fatalf("imageModelSlug(gpt-image-2) = %q, want %q", got, tc.want)
-			}
-		})
 	}
 }
 
@@ -1051,11 +1109,30 @@ func TestUpstreamConversationStateExtractsImageIDsFromPatchContext(t *testing.T)
 	if len(ev.FileIDs) != 1 || ev.FileIDs[0] != "file_00000000aaaaaaaaaaaaaaaaaaaaaaaa" {
 		t.Fatalf("FileIDs = %#v, want generated file id", ev.FileIDs)
 	}
+	if ev.Delta != "" || state.Text != "" {
+		t.Fatalf("image pointer leaked into assistant text: %q", state.Text)
+	}
+}
+
+func TestImagePatchSkipsObjectsAndKeepsText(t *testing.T) {
+	payload := `{"o":"patch","v":[{"p":"/message/content/parts/0","o":"replace","v":{"asset_pointer":"sediment://file_upload"}},{"p":"/message/content/parts/0","o":"append","v":" complete"}]}`
+	cid, message := "", "image"
+	updateImageState(payload, &cid, &message)
+	state := newUpstreamConversationState("", nil)
+	state.Text, state.CleanText = "image", "image"
+	ev, _ := state.Apply(payload)
+	if message != "image complete" || state.Text != message || ev.Delta != " complete" {
+		t.Fatalf("message=%q state=%q delta=%q", message, state.Text, ev.Delta)
+	}
+	files, sediments, err := new(UpstreamClient).imageIDsAfterSSE(t.Context(), "", "", state, []string{"file_upload", "input"}, []string{"file_upload", "input", "output"}, imageGenerationOptions{}, "input")
+	if err != nil || len(files) != 0 || len(sediments) != 1 || sediments[0] != "output" {
+		t.Fatalf("files=%v sediments=%v err=%v", files, sediments, err)
+	}
 }
 
 func TestUpstreamConversationStateSkipsUserPatchImageIDs(t *testing.T) {
 	state := newUpstreamConversationState("", nil)
-	payload := `{"o":"patch","v":{"message":{"author":{"role":"user"},"content":{"parts":[{"asset_pointer":"file-service://file_00000000aaaaaaaaaaaaaaaaaaaaaaaa"}]}}}}`
+	payload := `{"o":"patch","v":{"message":{"author":{"role":"user"},"content":{"parts":[{"asset_pointer":"file-service://file_00000000aaaaaaaaaaaaaaaaaaaaaaaa"},{"asset_pointer":"sediment://file_00000000bbbbbbbbbbbbbbbbbbbbbbbb"}]}}}}`
 	ev, _ := state.Apply(payload)
 	if len(ev.FileIDs) != 0 || len(ev.SedimentIDs) != 0 {
 		t.Fatalf("got FileIDs=%#v SedimentIDs=%#v, want empty", ev.FileIDs, ev.SedimentIDs)

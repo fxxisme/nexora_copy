@@ -13,11 +13,119 @@ func TestAccountFromRecordInfersCodexSource(t *testing.T) {
 }
 
 func TestMergeImportedTokenPreservesExistingAccountState(t *testing.T) {
-	current := Account{AccessToken: "access-token", Type: "plus", SourceType: "codex", Status: "异常", Quota: 7}
+	current := Account{AccessToken: "access-token", Type: "plus", SourceType: "codex", Status: "abnormal", Quota: 7}
 	record := map[string]any{"access_token": "access-token"}
 	mergeImportedAccount(&current, accountFromRecord("access-token", "web", record), record, false)
-	if current.Type != "plus" || current.SourceType != "codex" || current.Status != "异常" || current.Quota != 7 {
+	if current.Type != "plus" || current.SourceType != "codex" || current.Status != "abnormal" || current.Quota != 7 {
 		t.Fatalf("token-only import changed existing state: %+v", current)
+	}
+}
+
+func TestReimportSamePasswordPreservesAcceptedStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name, password, status, want string
+	}{
+		{"same password", "accepted-password", "", "confirmed"},
+		{"changed password", "different-candidate", "", "unverified"},
+		{"explicitly unverified", "accepted-password", "unverified", "unverified"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			password := "accepted-password"
+			current := Account{AccessToken: "saved-token", Password: &password, PasswordStatus: "confirmed"}
+			record := map[string]any{"password": tc.password}
+			if tc.status != "" {
+				record["password_status"] = tc.status
+			}
+			mergeImportedAccount(&current, accountFromRecord("saved-token", "web", record), record, false)
+			if current.PasswordStatus != tc.want || ptrString(current.Password) != tc.password {
+				t.Fatalf("password status=%s, want=%s", current.PasswordStatus, tc.want)
+			}
+		})
+	}
+}
+
+func TestImportFreshTokenPreservesPasswordEvidenceAcrossEmailMerge(t *testing.T) {
+	for _, tc := range []struct {
+		name, password, explicit, want string
+	}{
+		{"same password", "accepted-password", "", "confirmed"},
+		{"changed password", "new-candidate", "", "unverified"},
+		{"explicit unverified", "accepted-password", "unverified", "unverified"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			email, oldPassword := "user@example.com", "accepted-password"
+			record := map[string]any{"email": email, "password": tc.password}
+			if tc.explicit != "" {
+				record["password_status"] = tc.explicit
+			}
+			accounts := []Account{
+				{AccessToken: "old-token", Email: &email, Password: &oldPassword, PasswordStatus: "confirmed"},
+				accountFromRecord("refreshed-token", "web", record),
+			}
+			mergeImportedAccount(&accounts[0], accounts[1], record, false)
+			if accounts[0].PasswordStatus != tc.want || ptrString(accounts[0].Password) != tc.password {
+				t.Fatalf("fresh-token merge lost password evidence, want status=%s", tc.want)
+			}
+		})
+	}
+}
+
+func TestMergeImportedEmailsKeepsFreshTokenAndExistingCredentials(t *testing.T) {
+	oldEmail, newEmail := " User@Example.com ", "user@example.com"
+	password, secret := "login-password", "TOTPSECRET"
+	accounts := []Account{
+		{AccessToken: "old-token", Email: &oldEmail, Password: &password, MFASecret: &secret, MFAStatus: "enabled", GroupID: "group-1", Proxy: "direct", Status: "abnormal", Quota: 2, Success: 7},
+		{AccessToken: "new-token", Email: &newEmail, Status: "active", Type: "plus", SourceType: "codex", Quota: 20},
+	}
+	result, merged := mergeImportedEmails(accounts, 1, false)
+	if merged != 1 || len(result) != 1 {
+		t.Fatalf("merged=%d accounts=%d, want one merged account", merged, len(result))
+	}
+	got := result[0]
+	if got.AccessToken != "new-token" || got.Status != "active" || got.Type != "plus" || got.SourceType != "codex" || got.Quota != 20 {
+		t.Fatalf("fresh account data not kept: %+v", got)
+	}
+	if ptrString(got.Password) != password || ptrString(got.MFASecret) != secret || got.MFAStatus != "enabled" || got.GroupID != "group-1" || got.Proxy != "direct" || got.Success != 7 {
+		t.Fatalf("existing account data not kept: %+v", got)
+	}
+}
+
+func TestMergeImportedEmailsKeepsExistingAccountWhenNewTokenRefreshFails(t *testing.T) {
+	email := "user@example.com"
+	accounts := []Account{
+		{AccessToken: "old-token", Email: &email, Status: "active"},
+		{AccessToken: "new-token", Email: &email, Status: "abnormal"},
+	}
+	result, merged := mergeImportedEmails(accounts, 1, true)
+	if merged != 1 || len(result) != 1 || result[0].AccessToken != "old-token" || result[0].Status != "active" {
+		t.Fatalf("failed import replaced existing account: merged=%d accounts=%+v", merged, result)
+	}
+}
+
+func TestMergeImportedEmailsDoesNotGuessEmailForTokenOnlyFailure(t *testing.T) {
+	email := "user@example.com"
+	accounts := []Account{{AccessToken: "old-token", Email: &email}, {AccessToken: "new-token"}}
+	result, merged := mergeImportedEmails(accounts, 1, true)
+	if merged != 0 || len(result) != 2 {
+		t.Fatalf("unknown email should not be merged: merged=%d accounts=%+v", merged, result)
+	}
+}
+
+func TestMergeImportedEmailsUsesTokenAfterOAuthRefresh(t *testing.T) {
+	email := "user@example.com"
+	accounts := []Account{{AccessToken: "old-token", Email: &email}, {AccessToken: "rotated-token", Email: &email, Status: "active"}}
+	result, merged := mergeImportedEmails(accounts, 1, false)
+	if merged != 1 || len(result) != 1 || result[0].AccessToken != "rotated-token" {
+		t.Fatalf("rotated token not used for merge: merged=%d accounts=%+v", merged, result)
+	}
+}
+
+func TestRefreshPreservesImportedCodexSource(t *testing.T) {
+	account := accountFromRecord("access-token", "codex", map[string]any{"access_token": "access-token"})
+	info := Account{Type: "Plus", SourceType: "web", Status: "active", Quota: 120}
+	mergeRefreshedAccount(&account, info)
+	if account.SourceType != "codex" || account.Type != "Plus" || account.Quota != 120 {
+		t.Fatalf("refreshed account source/type/quota = %q/%q/%d", account.SourceType, account.Type, account.Quota)
 	}
 }
 

@@ -25,7 +25,7 @@ func TestAccountProxyAssignmentRoutingAndPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	account := Account{AccessToken: "token", Proxy: assignment}
+	account := Account{AccessToken: "token", Email: emailIdentityTestPtr("token@example.com"), Proxy: assignment}
 	if err := store.SaveAccounts([]Account{account}); err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +60,7 @@ func TestAccountProxyUpdateAndImportPreserveAssignment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SaveAccounts([]Account{{AccessToken: "token", Status: "正常"}}); err != nil {
+	if err := store.SaveAccounts([]Account{{AccessToken: "token", Email: emailIdentityTestPtr("token@example.com"), Status: "active"}}); err != nil {
 		t.Fatal(err)
 	}
 	s := &Server{store: store, cfg: Config{AuthKey: "test-key"}}
@@ -72,11 +72,11 @@ func TestAccountProxyUpdateAndImportPreserveAssignment(t *testing.T) {
 		s.handleAccountsUpdate(recorder, req)
 		return recorder
 	}
-	groupAssignment, _ := json.Marshal(map[string]string{"access_token": "token", "proxy": "group:" + group.ID})
+	groupAssignment, _ := json.Marshal(map[string]string{"email": "token@example.com", "proxy": "group:" + group.ID})
 	if response := update(string(groupAssignment)); response.Code != http.StatusOK {
 		t.Fatalf("update status = %d: %s", response.Code, response.Body.String())
 	}
-	if response := update(`{"access_token":"token","proxy":"group:missing"}`); response.Code != http.StatusBadRequest {
+	if response := update(`{"email":"token@example.com","proxy":"group:missing"}`); response.Code != http.StatusBadRequest {
 		t.Fatalf("invalid update status = %d", response.Code)
 	}
 	account := store.LoadAccounts()[0]
@@ -84,7 +84,7 @@ func TestAccountProxyUpdateAndImportPreserveAssignment(t *testing.T) {
 	if account.Proxy != "group:"+group.ID {
 		t.Fatalf("token-only import removed proxy assignment: %q", account.Proxy)
 	}
-	if response := update(`{"access_token":"token","proxy":""}`); response.Code != http.StatusOK || store.LoadAccounts()[0].Proxy != "" {
+	if response := update(`{"email":"token@example.com","proxy":""}`); response.Code != http.StatusOK || store.LoadAccounts()[0].Proxy != "" {
 		t.Fatalf("clear assignment failed: status=%d", response.Code)
 	}
 }
@@ -99,6 +99,37 @@ func TestNormalizeProxyURL(t *testing.T) {
 		if got, err := normalizeProxyURL(raw); err == nil {
 			t.Errorf("normalizeProxyURL(%q) unexpectedly accepted as %q", raw, got)
 		}
+	}
+}
+
+func TestNormalizeProxyURLAcceptsSOCKSNodeFormats(t *testing.T) {
+	tests := map[string]string{
+		"http://127.0.0.1:7897":                   "http://127.0.0.1:7897",
+		"socks://proxy.example:35086:user:pass":   "socks5://user:pass@proxy.example:35086",
+		"socks5h://proxy.example:35087:user:pass": "socks5h://user:pass@proxy.example:35087",
+		"socks://user:pass@proxy.example:35086":   "socks5://user:pass@proxy.example:35086",
+	}
+	for raw, want := range tests {
+		got, err := normalizeProxyURL(raw)
+		if err != nil || got != want {
+			t.Errorf("normalizeProxyURL(%q) = %q, %v; want %q", raw, got, err, want)
+		}
+	}
+}
+
+func TestSaveProxyGroupNormalizesSOCKSNodeFormats(t *testing.T) {
+	store := NewStore(filepath.Join(t.TempDir(), "data"))
+	defer store.Close()
+	group, err := store.SaveProxyGroup(proxyGroupInput{Name: "mixed", Nodes: []proxyNodeInput{
+		{URL: "http://127.0.0.1:7897"},
+		{URL: "socks://proxy.example:35086:user:pass"},
+		{URL: "socks5h://proxy.example:35087:user:pass"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(group.Nodes) != 3 || group.Nodes[1].URL != "socks5://user:pass@proxy.example:35086" || group.Nodes[2].URL != "socks5h://user:pass@proxy.example:35087" {
+		t.Fatal("proxy group did not save canonical SOCKS URLs")
 	}
 }
 
@@ -417,7 +448,7 @@ func TestProxyDefaultsRejectUnknownGroup(t *testing.T) {
 func TestAccountProxyStorageRejectsMissingGroup(t *testing.T) {
 	store := NewStore(filepath.Join(t.TempDir(), "data"))
 	defer store.Close()
-	if err := store.SaveAccounts([]Account{{AccessToken: "token", Proxy: "group:missing"}}); err == nil {
+	if err := store.SaveAccounts([]Account{{AccessToken: "token", Email: emailIdentityTestPtr("token@example.com"), Proxy: "group:missing"}}); err == nil {
 		t.Fatal("stored account with missing proxy group")
 	}
 	if accounts := store.LoadAccounts(); len(accounts) != 0 {
@@ -449,7 +480,7 @@ func TestConcurrentProxyGroupReferenceAndDelete(t *testing.T) {
 					_, err := store.SaveAccountGroup(accountGroupInput{Name: owner, Proxy: "group:" + group.ID})
 					saved <- err
 				default:
-					saved <- store.SaveAccounts([]Account{{AccessToken: "token", Proxy: "group:" + group.ID}})
+					saved <- store.SaveAccounts([]Account{{AccessToken: "token", Email: emailIdentityTestPtr("token@example.com"), Proxy: "group:" + group.ID}})
 				}
 			}()
 			go func() {

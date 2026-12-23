@@ -10,7 +10,7 @@ COPY VERSION /app/VERSION
 COPY web ./
 RUN NEXT_PUBLIC_APP_VERSION="$(cat /app/VERSION)" npm run build -- --webpack
 
-FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS go-build
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS go-build
 ARG TARGETARCH
 WORKDIR /src
 COPY go.mod go.sum ./
@@ -20,8 +20,11 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH:-amd64} go build -trimpath -ldf
 
 FROM alpine:3.20 AS app
 WORKDIR /app
-RUN apk add --no-cache ca-certificates tzdata && \
-    adduser -D -H app && mkdir -p /app/data /app/web_dist && chown -R app:app /app
+RUN apk add --no-cache ca-certificates tzdata \
+    && adduser -D -H app && mkdir -p /app/data /app/web_dist \
+    && ln -s data/config.json /app/config.json \
+    && ln -s data/.env /app/.env \
+    && chown -R app:app /app
 COPY --from=go-build /out/nexora /app/nexora
 COPY --from=web-build /app/web/out /app/web_dist
 COPY VERSION ./

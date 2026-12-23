@@ -44,6 +44,19 @@ func TestLocalSentinelIdentityAndTokenValidation(t *testing.T) {
 	}
 }
 
+func TestChromeSentinelStartsWithIsolatedProfile(t *testing.T) {
+	if os.Getenv("NEXORA_TEST_CHROME") != "1" {
+		t.Skip("set NEXORA_TEST_CHROME=1 for the local Chrome startup fixture")
+	}
+	solver := &browserSentinelSolver{userAgent: upstreamUserAgent()}
+	defer solver.close()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := solver.ensurePage(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestLiveLocalSentinelHandshake(t *testing.T) {
 	if os.Getenv("CHATGPT2API_LIVE_SENTINEL") != "1" {
 		t.Skip("set CHATGPT2API_LIVE_SENTINEL=1 for an upstream handshake")
@@ -124,7 +137,7 @@ func TestLiveLocalSentinelConversation(t *testing.T) {
 	if os.Getenv("CHATGPT2API_LIVE_ACCOUNT_DIAG") == "1" {
 		diagCtx, diagCancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer diagCancel()
-		payload, err := client.getJSON(diagCtx, "GET", "/backend-api/accounts/check/v4-2023-04-27?timezone_offset_min=-480", nil, nil)
+		payload, err := client.getJSON(diagCtx, "GET", client.accountCheckURL(), nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

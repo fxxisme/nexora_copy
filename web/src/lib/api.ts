@@ -1,22 +1,22 @@
 import { httpRequest, request } from "@/lib/request";
+import { readImportProgress } from "@/lib/account-import";
 import webConfig from "@/constants/common-env";
 import { getStoredAuthKey } from "@/store/auth";
 
 export type AccountType = string;
-export type AccountStatus = "正常" | "限流" | "异常" | "禁用";
+export type AccountStatus = "active" | "limited" | "abnormal" | "banned" | "disabled";
+export type AccountStatusReason =
+  | "account_deactivated" | "identity_verification" | "authorization_invalid"
+  | "invalid_client" | "image_quota_exhausted" | "rate_limited" | "model_unavailable";
 export type ImageModel =
   | "gpt-image-2"
   | "gpt-image-2.5"
   | "gpt-image-2.5-flare"
   | "gpt-image-2.5-sunburst"
-  | "gpt-image-2.6"
-  | "gpt-image-2.6-flare"
   | "gpt-image-2.6-sunburst"
+  | "gpt-image-2.6-flare"
   | "codex-gpt-image-2"
-  | "codex-gpt-image-2.6"
-  | `${string}-codex-gpt-image-2`
-  | `${string}-codex-gpt-image-2.6`
-  | string;
+  | `${string}-codex-gpt-image-2`;
 
 export type PromptLibraryItem = {
   id: string;
@@ -102,19 +102,26 @@ export async function updatePromptSource(sourceId: string, enabled: boolean) {
 }
 export type AuthRole = "admin" | "user";
 export type AccountTier = "free" | "premium";
+export type AccountSourceType = "web" | "codex";
 
 export type Account = {
+  id?: number;
+  image_inflight?: number;
   access_token: string;
   group_id?: string;
   proxy?: string;
   type: AccountType;
-  source_type?: "web" | "codex" | string;
+  source_type?: AccountSourceType;
   export_type?: string;
   is_signup_token?: boolean;
   status: AccountStatus;
+  status_reason?: AccountStatusReason;
   quota: number;
   initial_quota?: number;
+  image_quota_baseline?: number | null;
   image_quota_unknown?: boolean;
+  quota_confirmed_at?: string;
+  last_confirmed_quota?: number;
   trial_state?: "eligible" | "discount" | "subscribed" | "not-eligible" | "unknown";
   trial_promo_id?: string;
   trial_promo_label?: string;
@@ -132,29 +139,72 @@ export type Account = {
   restore_at?: string | null;
   success: number;
   fail: number;
+  window_success?: number;
+  window_fail?: number;
+  window_started_at?: string;
+  window_reset_at?: string;
   last_used_at?: string | null;
+  last_refresh_at?: string;
+  last_refresh_error?: string;
+  last_success_at?: string;
+  consecutive_failures?: number;
+  last_error?: string;
+  last_error_at?: string;
   mailbox?: Record<string, unknown> | null;
   password?: string | null;
+  password_status?: "confirmed" | "unverified";
+  registration_completed?: boolean;
   refresh_token?: string | null;
+  has_refresh_token?: boolean;
+  refresh_token_issue?: "missing" | "invalid" | "retry";
   id_token?: string | null;
   created_at?: string | null;
+  updated_at?: string | null;
 };
 
 export type AccountImportRecord = Record<string, unknown> & {
   access_token?: string;
   accessToken?: string;
+  source_type?: AccountSourceType;
+};
+
+export type PendingRegisterAccount = {
+  email: string;
+  status: "pending" | "banned";
+  state: string;
+  updated_at: string;
+  password_saved: boolean;
+  password_status?: "confirmed" | "unverified";
+  recovery_status?: "pending" | "account_deactivated" | "identity_verification" | "registration_disallowed" | "mfa_secret_missing";
+  recovery_hint?: string;
 };
 
 type AccountListResponse = {
   items: Account[];
+  pending_registrations?: PendingRegisterAccount[];
+};
+
+export type Model = {
+  id: string;
+};
+
+export type ModelListResponse = {
+  object: "list";
+  data: Model[];
 };
 
 type AccountMutationResponse = {
+  progress_id?: string;
+  total?: number;
   items: Account[];
+  pending_registrations?: PendingRegisterAccount[];
   added?: number;
   skipped?: number;
+  duplicates?: number;
+  merged?: number;
   removed?: number;
   refreshed?: number;
+  quota_unknown?: number;
   signup_tokens?: number;
   errors?: Array<{ access_token: string; error: string }>;
 };
@@ -162,17 +212,33 @@ type AccountMutationResponse = {
 type AccountRefreshResponse = {
   items: Account[];
   refreshed: number;
-  errors: Array<{ access_token: string; error: string }>;
+  quota_unknown: number;
+  failed: number;
+  processed: number;
+  errors: Array<{ email: string; error: string }>;
 };
 
 export type AccountRefreshProgress = {
+  import?: {
+    added: number;
+    existing: number;
+    duplicates: number;
+    invalid: number;
+    merged: number;
+    rt_provided?: number;
+    rt_written?: number;
+    error?: string;
+  };
   progress_id: string;
   total: number;
   processed: number;
   refreshed: number;
+  partial?: number;
+  partial_items?: Array<{ account: string; error: string; code: "rt_missing" | "rt_invalid" | "rt_retry" }>;
+  quota_unknown: number;
   failed: number;
   done: boolean;
-  errors: Array<{ account: string; error: string }>;
+  errors: Array<{ account: string; error: string; code?: "invalid_format" | "identity_conflict" }>;
 };
 
 type AccountUpdateResponse = {
@@ -193,25 +259,46 @@ export type SettingsConfig = {
     prompt?: string;
   };
   refresh_account_interval_minute?: number | string;
-  image_retention_days?: number | string;
-  cleanup_protect_gallery?: boolean;
-  cleanup_protect_user_images?: boolean;
+  log_retention_days?: number | string;
+  image_account_remote_preflight?: boolean;
+  image_success_cooldown_secs?: number | string;
+  image_candidate_limit?: number | string;
+  image_account_retries?: number | string;
+  image_queue_timeout_secs?: number | string;
+  image_result_timeout_secs?: number | string;
+  image_batch_concurrency?: number | string;
   image_poll_timeout_secs?: number | string;
+  image_upload_timeout_secs?: number | string;
   image_poll_interval_secs?: number | string;
   image_poll_initial_wait_secs?: number | string;
   image_account_concurrency?: number | string;
+  image_storage?: ImageStorageSettings;
   auto_remove_invalid_accounts?: boolean;
   auto_remove_rate_limited_accounts?: boolean;
   log_levels?: string[];
   backup?: BackupSettings;
   backup_state?: BackupState;
-  image_storage_mode?: "local" | "webdav" | "both" | string;
-  webdav_url?: string;
-  webdav_username?: string;
-  webdav_password?: string;
-  webdav_root_path?: string;
-  image_storage_public_base_url?: string;
   [key: string]: unknown;
+};
+
+export type ImageStorageSettings = {
+  enabled: boolean;
+  compress_reference_before_upload?: boolean;
+  compress_generated_before_upload?: boolean;
+  /** @deprecated Older servers returned a single switch for both uploads. */
+  compress_before_upload?: boolean;
+  mode: "local" | "webdav" | "both" | "r2" | "r2_both";
+  webdav_url: string;
+  webdav_username: string;
+  webdav_password: string;
+  webdav_root_path: string;
+  public_base_url: string;
+  r2_endpoint: string;
+  r2_bucket: string;
+  r2_access_key_id: string;
+  r2_secret_access_key: string;
+  r2_prefix: string;
+  r2_public_url: string;
 };
 
 export type BackupInclude = {
@@ -282,6 +369,9 @@ export type BackupDetail = {
 
 export type ManagedImage = {
   rel: string;
+  request_id?: string;
+  has_log?: boolean;
+  image_id?: string;
   path?: string;
   name: string;
   date: string;
@@ -296,7 +386,7 @@ export type ManagedImage = {
   // 后端在 list_images 里打的标记：true 表示该 owner_id 落在 admin 集合里。
   // 前端用它把 badge 显示成"管理员"，避免暴露具体 admin 密钥 id。
   is_admin_owner?: boolean;
-  // 生成时记下来的 prompt 原文（image_prompts.json）。老数据为空字符串。
+  // 来自对应调用日志的原始提示词；日志清理后为空。
   // 给"我的作品"页一键复用 / 发布画廊用；为空时前端弹窗手填。
   prompt?: string;
 };
@@ -321,9 +411,10 @@ export type DashboardRange = "24h" | "7d" | "30d";
 export type DashboardResponse = {
   accounts: {
     total: number;
-    statuses: Record<string, number>;
+    statuses: Record<AccountStatus, number>;
     remaining_quota: number;
     unknown_quota: number;
+    unlimited: number;
   };
   range: DashboardRange;
   buckets: Array<{ time: string; success: number; failed: number; models: Record<string, number> }>;
@@ -344,12 +435,13 @@ export type ImageResponse = {
 
 export type ImageTask = {
   id: string;
-  status: "queued" | "running" | "success" | "partial_success" | "error" | "canceled";
+  status: "pending" | "queued" | "running" | "success" | "partial_success" | "error" | "canceled";
   terminal?: boolean;
   mode: "generate" | "edit";
   model?: ImageModel;
   size?: string;
   resolution?: string;
+  quality?: string;
   stage_code?: string;
   stage_label?: string;
   requested_count?: number;
@@ -360,7 +452,7 @@ export type ImageTask = {
   elapsed_ms?: number;
   created_at: string;
   updated_at: string;
-  data?: Array<{ b64_json?: string; url?: string; revised_prompt?: string }>;
+  data?: Array<{ b64_json?: string; url?: string; image_rel?: string; revised_prompt?: string }>;
   error?: string;
 };
 
@@ -467,6 +559,13 @@ export type RegisterConfig = {
     providers: Array<Record<string, unknown>>;
   };
   proxy: string;
+  proxy_api?: {
+    enabled: boolean;
+    mode?: "api" | "session" | "rotating";
+    url: string;
+    protocol: string;
+    template?: string;
+  };
   total: number;
   threads: number;
   mode: "total" | "quota" | "available";
@@ -478,9 +577,13 @@ export type RegisterConfig = {
     job_id?: string;
     job_kind?: string;
     success: number;
+    partial?: number;
+    repair_total?: number;
     fail: number;
     done: number;
     running: number;
+    queued?: number;
+    pending_repair_count?: number;
     threads: number;
     elapsed_seconds?: number;
     avg_seconds?: number;
@@ -502,6 +605,20 @@ export type RegisterConfig = {
     task: number;
     reason: string;
   }>;
+  pending_passwords?: Array<{
+    email: string;
+    password: string;
+    password_status?: "confirmed" | "unverified";
+    mfa_secret?: string;
+    mfa_status?: "enabled" | "pending" | "failed";
+    state: string;
+    updated_at: string;
+  }>;
+  recovery_emails?: Array<{
+    email: string;
+    step: string;
+    updated_at: string;
+  }>;
 };
 
 export async function login(authKey: string) {
@@ -520,11 +637,96 @@ export async function fetchAccounts() {
   return httpRequest<AccountListResponse>("/api/accounts");
 }
 
-export async function fetchAccountMFACode(accessToken: string) {
+export type AccountHealthStats = {
+  total: number; active: number; unlimited: number; remaining_quota: number; uncounted_quota: number;
+  available: number; in_use: number; free_slots: number; used_slots: number; unknown: number;
+  queued: number; account_queued: number; proxy_queued: number; task_queued: number;
+  refresh_failed: number; success: number; completed: number;
+};
+
+export function fetchAccountHealth() {
+  return httpRequest<AccountHealthStats>("/api/accounts/health");
+}
+
+export function fetchSelectedAccounts(emails: string[]) {
+  return httpRequest<{ items: Account[] }>("/api/accounts/selected", {
+    method: "POST", body: { emails },
+  });
+}
+
+export type AccountQuery = {
+  health?: string;
+  page: number; page_size: number; status: AccountStatus | "all"; type: string; group_id: string;
+  trial: string; q: string; from_ms?: number; until_ms?: number;
+};
+export type AccountPage = {
+  items: Account[]; page: number; page_size: number; total: number;
+  repair_running?: boolean;
+  groups: Record<string, number>; types: string[];
+  summary: Record<"total" | "active" | "limited" | "abnormal" | "banned" | "disabled" | "quota" | "pendingQuota" | "unlimited", number>;
+};
+export type AccountStats = Pick<AccountPage, "summary" | "groups" | "types">;
+export async function fetchAccountPage(body: AccountQuery, cached?: AccountStats): Promise<AccountPage> {
+  if (!cached) return httpRequest<AccountPage>("/api/accounts/query", { method: "POST", body: { ...body, compact: true } });
+  const page = await httpRequest<Omit<AccountPage, keyof AccountStats>>("/api/accounts/query", {
+    method: "POST", body: { ...body, compact: true, skip_stats: true },
+  });
+  return { ...cached, ...page };
+}
+export function fetchAccountEmails(filters?: AccountQuery) {
+  return httpRequest<{ emails: string[] }>("/api/accounts/query", {
+    method: "POST", body: { ...filters, emails_only: true, all_statuses: !filters },
+  });
+}
+
+export async function fetchModels() {
+  return httpRequest<ModelListResponse>("/v1/models");
+}
+
+export async function fetchAccountMFACode(email: string) {
   return httpRequest<{ code: string; expires_in: number }>("/api/accounts/mfa/code", {
     method: "POST",
-    body: { access_token: accessToken },
+    body: { email },
   });
+}
+
+export function previewAccounts(tokens: string[], sourceType?: AccountSourceType, accountRecords: AccountImportRecord[] = []) {
+  return httpRequest<{
+    summary: NonNullable<AccountRefreshProgress["import"]>;
+    unknown: number;
+    unidentified_email: number;
+    format_errors: number;
+    identity_conflicts: number;
+    errors: AccountRefreshProgress["errors"];
+  }>("/api/accounts/import?preview=1", {
+    method: "POST", body: { tokens, source_type: sourceType, account_records: accountRecords },
+  });
+}
+
+export type AccountImportStream = {
+  initial: AccountRefreshProgress;
+  updates: AsyncGenerator<AccountRefreshProgress>;
+};
+
+export async function createAccounts(tokens: string[], sourceType?: AccountSourceType, accountRecords: AccountImportRecord[] = []): Promise<AccountMutationResponse & { stream?: AccountImportStream }> {
+  const response = await request.post<ReadableStream<Uint8Array>>(
+    "/api/accounts/import?compact=1&async=1&stream=1",
+    { tokens, source_type: sourceType, account_records: accountRecords },
+    { adapter: "fetch", responseType: "stream" },
+  );
+  if (!response.data) throw new Error("未收到导入进度");
+  // Servers predating streamed progress respond with a single JSON object.
+  if (!String(response.headers["content-type"]).includes("application/x-ndjson")) {
+    return new Response(response.data).json();
+  }
+  const updates = readImportProgress(response.data);
+  const first = await updates.next();
+  if (first.done) throw new Error("未收到导入进度");
+  const initial = first.value;
+  return {
+    progress_id: initial.progress_id, total: initial.total, signup_tokens: initial.signup_tokens,
+    items: [], stream: { initial, updates },
+  };
 }
 
 export type OAuthLoginStartResponse = {
@@ -548,31 +750,28 @@ export async function finishOAuthLogin(sessionId: string, callback: string) {
   });
 }
 
-export async function createAccounts(tokens: string[], sourceType = "web", accountRecords: AccountImportRecord[] = []) {
-  return httpRequest<AccountMutationResponse>("/api/accounts", {
-    method: "POST",
-    body: { tokens, source_type: sourceType, account_records: accountRecords },
-  });
-}
-
-export async function deleteAccounts(tokens: string[]) {
-  return httpRequest<AccountMutationResponse>("/api/accounts", {
+export async function deleteAccounts(emails: string[]) {
+  return httpRequest<AccountMutationResponse>("/api/accounts?compact=1", {
     method: "DELETE",
-    body: { tokens },
+    body: { emails },
   });
 }
 
-export async function refreshAccounts(accessTokens: string[]) {
+export function deleteUnidentifiedAccount(id: number) {
+  return httpRequest<{ removed: number }>(`/api/accounts/unidentified/${id}`, { method: "DELETE" });
+}
+
+export async function refreshAccounts(emails: string[]) {
   return httpRequest<AccountRefreshResponse>("/api/accounts/refresh", {
     method: "POST",
-    body: { access_tokens: accessTokens },
+    body: { emails },
   });
 }
 
-export async function startAccountRefresh(accessTokens: string[]) {
+export async function startAccountRefresh(emails: string[]) {
   return httpRequest<{ progress_id: string; total: number }>("/api/accounts/refresh/start", {
     method: "POST",
-    body: { access_tokens: accessTokens },
+    body: { emails },
   });
 }
 
@@ -580,29 +779,78 @@ export async function fetchAccountRefreshProgress(progressId: string) {
   return httpRequest<AccountRefreshProgress>(`/api/accounts/refresh/progress/${encodeURIComponent(progressId)}`);
 }
 
+export type CodexAuthCredential = {
+  email: string;
+  password: string;
+  mfa_secret: string;
+  proxy?: string;
+  name?: string;
+};
+
+export type CodexAuthBatchItem = {
+  index: number;
+  email: string;
+  name?: string;
+  status: "queued" | "success" | "failed";
+  error?: string;
+};
+
+export type CodexAuthBatchProgress = {
+  progress_id: string;
+  total: number;
+  processed: number;
+  succeeded: number;
+  failed: number;
+  done: boolean;
+  items: CodexAuthBatchItem[];
+};
+
+export async function startCodexAuthBatch(accounts: CodexAuthCredential[], concurrency = 3, mode: "codex" | "web" = "codex") {
+  return httpRequest<{ progress_id: string; total: number }>("/api/codex-auth/batch/start", {
+    method: "POST",
+    body: { accounts, concurrency, mode },
+  });
+}
+
+export async function fetchCodexAuthBatchProgress(progressId: string) {
+  return httpRequest<CodexAuthBatchProgress>(`/api/codex-auth/batch/${encodeURIComponent(progressId)}`);
+}
+
+export async function importWebAuthBatch(progressId: string) {
+  return httpRequest<{ added: number; updated: number; total: number }>(`/api/codex-auth/batch/${encodeURIComponent(progressId)}/import`, {
+    method: "POST",
+  });
+}
+
+export function getCodexAuthBatchExportUrl(progressId: string) {
+  return `/api/codex-auth/batch/${encodeURIComponent(progressId)}/export`;
+}
+
 export async function updateAccount(
-  accessToken: string,
+  email: string,
   updates: {
     type?: AccountType;
     status?: AccountStatus;
     quota?: number;
     proxy?: string;
     group_id?: string;
+    password?: string;
+    mfa_secret?: string;
   },
 ) {
-  return httpRequest<AccountUpdateResponse>("/api/accounts/update", {
+  return httpRequest<AccountUpdateResponse>("/api/accounts/update?compact=1", {
     method: "POST",
     body: {
-      access_token: accessToken,
+      email,
       ...updates,
     },
   });
 }
 
-export async function updateAccountsGroup(accessTokens: string[], groupID: string) {
-  return httpRequest<{ updated: number; items: Account[] }>("/api/accounts/update", {
+export async function updateAccountsGroup(emails: string[], groupID: string) {
+  return httpRequest<{ updated: number; items: Account[] }>("/api/accounts/update?compact=1", {
     method: "POST",
-    body: { access_tokens: accessTokens, group_id: groupID },
+    body: { emails, group_id: groupID },
   });
 }
 
@@ -627,14 +875,14 @@ export async function deleteAccountGroup(id: string) {
   return httpRequest<{ deleted_id: string }>(`/api/account-groups/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
-export async function updateAccountsStatus(accessTokens: string[], status: "正常" | "禁用") {
-  return httpRequest<{ updated: number; items: Account[] }>("/api/accounts/update", {
+export async function updateAccountsStatus(emails: string[], status: "active" | "disabled") {
+  return httpRequest<{ updated: number; items: Account[] }>("/api/accounts/update?compact=1", {
     method: "POST",
-    body: { access_tokens: accessTokens, status },
+    body: { emails, status },
   });
 }
 
-export async function generateImage(prompt: string, model?: ImageModel, size?: string, resolution?: string) {
+export async function generateImage(prompt: string, model?: ImageModel, size?: string, resolution?: string, quality?: string) {
   return httpRequest<ImageResponse>(
     "/v1/images/generations",
     {
@@ -644,6 +892,7 @@ export async function generateImage(prompt: string, model?: ImageModel, size?: s
         ...(model ? { model } : {}),
         ...(size ? { size } : {}),
         ...(resolution ? { resolution } : {}),
+        ...(quality ? { quality } : {}),
         n: 1,
         response_format: "b64_json",
       },
@@ -651,7 +900,7 @@ export async function generateImage(prompt: string, model?: ImageModel, size?: s
   );
 }
 
-export async function editImage(files: File | File[], prompt: string, model?: ImageModel, size?: string, resolution?: string) {
+export async function editImage(files: File | File[], prompt: string, model?: ImageModel, size?: string, resolution?: string, quality?: string) {
   const formData = new FormData();
   const uploadFiles = Array.isArray(files) ? files : [files];
 
@@ -668,6 +917,9 @@ export async function editImage(files: File | File[], prompt: string, model?: Im
   if (resolution) {
     formData.append("resolution", resolution);
   }
+  if (quality) {
+    formData.append("quality", quality);
+  }
   formData.append("n", "1");
 
   return httpRequest<ImageResponse>(
@@ -679,33 +931,26 @@ export async function editImage(files: File | File[], prompt: string, model?: Im
   );
 }
 
-export type AvailableImageModel = {
-  id: string;
-  name: string;
-  desc: string;
-  sourceType?: string;
-};
-
-export async function fetchImageModels(): Promise<AvailableImageModel[]> {
-  const resp = await httpRequest<{ items: AvailableImageModel[] }>("/api/image/models");
-  return resp?.items || [];
-}
-
 export async function createImageGenerationTask(
   clientTaskId: string,
   prompt: string,
   model?: ImageModel,
   size?: string,
   resolution?: string,
+  quality?: string,
+  signal?: AbortSignal,
 ) {
   return httpRequest<ImageTask>("/api/image-tasks/generations", {
     method: "POST",
+    signal,
+    timeout: 30_000,
     body: {
       client_task_id: clientTaskId,
       prompt,
       ...(model ? { model } : {}),
       ...(size ? { size } : {}),
       ...(resolution ? { resolution } : {}),
+      ...(quality ? { quality } : {}),
     },
   });
 }
@@ -717,6 +962,8 @@ export async function createImageEditTask(
   model?: ImageModel,
   size?: string,
   resolution?: string,
+  quality?: string,
+  signal?: AbortSignal,
 ) {
   const formData = new FormData();
   const uploadFiles = Array.isArray(files) ? files : [files];
@@ -735,25 +982,34 @@ export async function createImageEditTask(
   if (resolution) {
     formData.append("resolution", resolution);
   }
+  if (quality) {
+    formData.append("quality", quality);
+  }
 
   return httpRequest<ImageTask>("/api/image-tasks/edits", {
     method: "POST",
     body: formData,
+    signal,
+    timeout: 120_000,
   });
 }
 
-export async function fetchImageTasks(ids: string[]) {
+export async function fetchImageTasks(ids: string[], signal?: AbortSignal) {
   const params = new URLSearchParams();
   if (ids.length > 0) {
     params.set("ids", ids.join(","));
   }
-  return httpRequest<ImageTaskListResponse>(`/api/image-tasks${params.toString() ? `?${params.toString()}` : ""}`);
+  return httpRequest<ImageTaskListResponse>(`/api/image-tasks${params.toString() ? `?${params.toString()}` : ""}`, {
+    signal,
+    timeout: 15_000,
+  });
 }
 
 export async function cancelImageTasks(ids: string[]) {
   return httpRequest<ImageTaskCancelResponse>("/api/image-tasks/cancel", {
     method: "POST",
     body: { ids },
+    timeout: 15_000,
   });
 }
 
@@ -768,15 +1024,17 @@ export async function updateSettingsConfig(settings: SettingsConfig) {
   });
 }
 
-export async function testImageStorage(params?: {
-  webdav_url?: string;
-  webdav_username?: string;
-  webdav_password?: string;
-  webdav_root_path?: string;
-}) {
-  return httpRequest<{ ok: boolean; error?: string; status?: number }>("/api/image-storage/test", {
+export async function testImageStorage(settings: ImageStorageSettings) {
+  return httpRequest<{ result: { ok: boolean; error?: string } }>("/api/image-storage/test", {
     method: "POST",
-    body: params || {},
+    body: settings,
+  });
+}
+
+export async function syncImageStorage() {
+  return httpRequest<{ result: { uploaded: number; skipped: number; failed: number; thumbnails_uploaded?: number; thumbnails_failed?: number } }>("/api/image-storage/sync", {
+    method: "POST",
+    body: {},
   });
 }
 
@@ -817,29 +1075,33 @@ export function getBackupDownloadUrl(key: string) {
   return `/api/backups/download?${params.toString()}`;
 }
 
-export async function fetchManagedImages(filters: { start_date?: string; end_date?: string; owner?: string }) {
+type ImageFilters = { start_date?: string; end_date?: string; owner?: string; tags?: string[]; request_id?: string };
+type ImagePage = { items: ManagedImage[]; total: number; page: number; page_size: number; has_more: boolean };
+
+function imageParams(filters: ImageFilters & { page?: number; page_size?: number }) {
   const params = new URLSearchParams();
   if (filters.start_date) params.set("start_date", filters.start_date);
   if (filters.end_date) params.set("end_date", filters.end_date);
   if (filters.owner) params.set("owner", filters.owner);
-  return httpRequest<{ items: ManagedImage[]; groups: Array<{ date: string; items: ManagedImage[] }> }>(
-    `/api/images${params.toString() ? `?${params.toString()}` : ""}`,
-  );
+  if (filters.request_id) params.set("request_id", filters.request_id);
+  if (filters.page) params.set("page", String(filters.page));
+  if (filters.page_size) params.set("page_size", String(filters.page_size));
+  for (const tag of filters.tags ?? []) params.append("tag", tag);
+  return params;
 }
 
-/**
- * 拉登录用户自己的图。后端按 identity.id 自动过滤 image_owners.json：
- *  - user 角色：只返回 owner == 自己的图
- *  - admin 角色：返回所有 admin 生成的图（owner=__admin__ 桶）
- * 给 web "我的作品" 页用，跟 Android 端 listMyImages 同一接口。
- */
-export async function fetchMyWorks(filters: { start_date?: string; end_date?: string } = {}) {
-  const params = new URLSearchParams();
-  if (filters.start_date) params.set("start_date", filters.start_date);
-  if (filters.end_date) params.set("end_date", filters.end_date);
-  return httpRequest<{ items: ManagedImage[]; groups: Array<{ date: string; items: ManagedImage[] }> }>(
-    `/api/me/images${params.toString() ? `?${params.toString()}` : ""}`,
-  );
+export function fetchManagedImages(filters: ImageFilters & { page: number; page_size: number }) {
+  return httpRequest<ImagePage>(`/api/images?${imageParams(filters)}`);
+}
+
+export function fetchMatchingImagePaths(filters: ImageFilters) {
+  const params = imageParams(filters);
+  params.set("paths_only", "true");
+  return httpRequest<{ paths: string[] }>(`/api/images?${params}`);
+}
+
+export function fetchMyWorks(filters: { start_date?: string; end_date?: string; page?: number; page_size?: number } = {}) {
+  return httpRequest<ImagePage>(`/api/me/images?${imageParams(filters)}`);
 }
 
 export async function fetchImageOwners() {
@@ -893,12 +1155,60 @@ export async function deleteImageTag(tag: string) {
   });
 }
 
-export async function fetchSystemLogs(filters: { type?: string; start_date?: string; end_date?: string }) {
+export type SystemLogFilters = { type?: string; start_date?: string; end_date?: string; q?: string; request_id?: string; error_code?: string };
+
+export function imageRequestIdFromSearch(search: string) {
+  const imageRequest = search.match(/(?:^|\/)(?:task_)?(\d{14}[a-f0-9]{26})(?:-[1-9]\d*(?:\.(?:png|jpe?g|webp|gif))?)?(?:[?#].*)?$/);
+  return imageRequest?.[1];
+}
+
+function logParams(filters: SystemLogFilters) {
   const params = new URLSearchParams();
   if (filters.type) params.set("type", filters.type);
   if (filters.start_date) params.set("start_date", filters.start_date);
   if (filters.end_date) params.set("end_date", filters.end_date);
-  return httpRequest<{ items: SystemLog[] }>(`/api/logs${params.toString() ? `?${params.toString()}` : ""}`);
+  if (filters.error_code) params.set("error_code", filters.error_code);
+  const search = filters.q?.trim() ?? "";
+  const imageRequest = imageRequestIdFromSearch(search);
+  if (filters.request_id) params.set("request_id", filters.request_id);
+  else if (imageRequest) params.set("request_id", imageRequest);
+  else if (/^[a-f0-9]{32}$/.test(search)) params.set("request_id", search);
+  else if (search) params.set("q", search);
+  return params;
+}
+
+export async function fetchSystemLogs(filters: SystemLogFilters & { page?: number; page_size?: number; cursor?: string; direction?: "prev" | "next" }) {
+  const params = logParams(filters);
+  if (filters.page) params.set("page", String(filters.page));
+  if (filters.page_size) params.set("page_size", String(filters.page_size));
+  if (filters.cursor) params.set("cursor", filters.cursor);
+  if (filters.direction) params.set("direction", filters.direction);
+  return httpRequest<{ items: SystemLog[]; total: number; page: number; page_size: number; first_seq?: string; last_seq?: string }>(`/api/logs${params.toString() ? `?${params.toString()}` : ""}`);
+}
+
+export async function fetchSystemLogIds(filters: SystemLogFilters) {
+  const params = logParams(filters);
+  params.set("ids_only", "true");
+  return httpRequest<{ ids: string[] }>(`/api/logs?${params.toString()}`);
+}
+
+export type ImageTimingStats = {
+  scanned: number;
+  requests: number;
+  truncated: boolean;
+  stages: Record<string, { samples: number; p50_ms: number; p95_ms: number }>;
+  cache_hits: number;
+  cache_misses: number;
+  cache_stores: number;
+  version_mismatches: number;
+  versions_checked: number;
+};
+
+export async function fetchImageTimingStats(filters: SystemLogFilters, status: string) {
+  const params = logParams(filters);
+  params.set("image_timing_stats", "true");
+  if (status !== "all") params.set("status", status);
+  return httpRequest<ImageTimingStats>(`/api/logs?${params.toString()}`);
 }
 
 export async function deleteSystemLogs(ids: string[]) {
@@ -912,8 +1222,8 @@ export async function fetchUserKeys() {
   return httpRequest<{ items: UserKey[] }>("/api/auth/users");
 }
 
-export async function fetchMyIdentity() {
-  return httpRequest<{ identity: AuthIdentity }>("/api/auth/me");
+export async function fetchMyIdentity(signal?: AbortSignal) {
+  return httpRequest<{ identity: AuthIdentity }>("/api/auth/me", { signal, timeout: 15_000 });
 }
 
 export type UserKeyCreatePayload = {
@@ -1029,8 +1339,16 @@ export async function resetRegister() {
   return httpRequest<{ register: RegisterConfig }>("/api/register/reset", { method: "POST" });
 }
 
-export async function repairAbnormalAccounts() {
-  return httpRequest<{ register: RegisterConfig }>("/api/register/repair-abnormal", { method: "POST" });
+export const accountRepairStartedKey = "accounts.repairStartedAt";
+
+export async function startRegisterRepair() {
+  const data = await httpRequest<{ register: RegisterConfig }>("/api/register/repair", { method: "POST" });
+  try {
+    window.localStorage.setItem(accountRepairStartedKey, String(Date.now()));
+  } catch {
+    // Other tabs also check on focus when browser storage is unavailable.
+  }
+  return data;
 }
 
 // ── CPA (CLIProxyAPI) ──────────────────────────────────────────────
@@ -1306,8 +1624,16 @@ export async function testProxyGroup(payload: { id?: string; node_id?: string; u
   }>("/api/proxy/groups/test", { method: "POST", body: payload });
 }
 
-export async function importProxyNodes(payload: { text: string; existing_urls: string[] }) {
+export async function importProxyNodes(payload: { residential?: boolean; text: string; existing_urls: string[] }) {
   return httpRequest<ProxyNodeImportResult>("/api/proxy/nodes/import", { method: "POST", body: payload });
+}
+
+export type RegisterMihomoOptions = { controller: string; secret: string; config_path: string; group: string; port_start: number };
+export function readRegisterMihomoGroups(options: RegisterMihomoOptions) {
+  return httpRequest<{ groups: Array<{ name: string; nodes: number; members: number }>; controller: string; config_path: string }>("/api/register/mihomo/groups", { method: "POST", body: options });
+}
+export function applyRegisterMihomo(options: RegisterMihomoOptions) {
+  return httpRequest<{ group: ProxyGroup; proxy: string }>("/api/register/mihomo/apply", { method: "POST", body: options });
 }
 
 /* ───────── 公共画廊 ───────── */
@@ -1375,7 +1701,7 @@ export async function publishGalleryItem(body: {
 }
 
 /**
- * 批量查"哪些 rel 发过画廊"。给"我的作品"页 / admin 图片管理页 reload 时
+ * 批量查"哪些 rel 发过画廊"。给"我的作品"页 / 管理员日志图片视图 reload 时
  * 一次播种 publishStates，否则刷新后角标会丢（state 是前端 Map，重 mount 即清空）。
  *
  * 后端只返回查到记录的 rel，未发布的 rel 不在 items key 里。
@@ -1419,9 +1745,9 @@ export type ChatAccountType = string;
 export type ChatAccountTypeItem = ChatAccountType | { type?: string; label?: string };
 
 export type ChatStreamEvent =
-  | { type: "conversation.id"; conversation_id: string; upstream_conversation_id?: string; message_id?: string; current_node?: string; upstream_account_token?: string }
+  | { type: "conversation.id"; conversation_id: string; upstream_conversation_id?: string; message_id?: string; current_node?: string }
   | { type: "delta"; text: string; conversation_id?: string; upstream_conversation_id?: string; message_id?: string; current_node?: string }
-  | { type: "done"; conversation_id?: string; upstream_conversation_id?: string; message_id?: string; current_node?: string; upstream_account_token?: string }
+  | { type: "done"; conversation_id?: string; upstream_conversation_id?: string; message_id?: string; current_node?: string }
   | { type: "error"; message: string };
 
 export type ChatConversation = {
@@ -1429,12 +1755,16 @@ export type ChatConversation = {
   title: string;
   messages: ChatPersistedMessage[];
   upstream_conversation_id: string;
-  created_at: number;
-  updated_at: number;
+  created_at: string | number;
+  updated_at: string | number;
 };
 
 export async function listChatConversations() {
-  return httpRequest<{ items: ChatConversation[] }>("/api/chat/conversations");
+  return httpRequest<{ items: Omit<ChatConversation, "messages">[] }>("/api/chat/conversations?summary=true");
+}
+
+export function fetchChatConversation(id: string) {
+  return httpRequest<{ item: ChatConversation }>(`/api/chat/conversations/${encodeURIComponent(id)}`);
 }
 
 export async function fetchChatAccountTypes() {
@@ -1478,17 +1808,16 @@ function normalizeChatStreamEvent(payload: unknown): ChatStreamEvent | null {
   const upstreamConversationId = typeof item.upstream_conversation_id === "string" ? item.upstream_conversation_id : undefined;
   const messageId = typeof item.message_id === "string" ? item.message_id : undefined;
   const currentNode = typeof item.current_node === "string" ? item.current_node : undefined;
-  const upstreamAccountToken = typeof item.upstream_account_token === "string" ? item.upstream_account_token : undefined;
 
   if (type === "conversation.id") {
-    return { type: "conversation.id", conversation_id: conversationId || upstreamConversationId || "", upstream_conversation_id: upstreamConversationId, message_id: messageId, current_node: currentNode, upstream_account_token: upstreamAccountToken };
+    return { type: "conversation.id", conversation_id: conversationId || upstreamConversationId || "", upstream_conversation_id: upstreamConversationId, message_id: messageId, current_node: currentNode };
   }
   if (type === "delta" || type === "conversation.delta") {
     const text = typeof item.delta === "string" ? item.delta : typeof item.text === "string" ? item.text : "";
     return { type: "delta", text, conversation_id: conversationId, upstream_conversation_id: upstreamConversationId, message_id: messageId, current_node: currentNode };
   }
   if (type === "done" || type === "conversation.done") {
-    return { type: "done", conversation_id: conversationId, upstream_conversation_id: upstreamConversationId, message_id: messageId, current_node: currentNode, upstream_account_token: upstreamAccountToken };
+    return { type: "done", conversation_id: conversationId, upstream_conversation_id: upstreamConversationId, message_id: messageId, current_node: currentNode };
   }
   if (type === "error" || type === "conversation.error") {
     const message = typeof item.message === "string" ? item.message : typeof item.error === "string" ? item.error : "对话失败";
@@ -1501,7 +1830,10 @@ export async function* streamChat(
   body: {
     model: string;
     messages: ChatStreamMessage[];
+    size?: string;
+    resolution?: string;
     conversation_id?: string;
+    conversation_local_id?: string;
     force_switch_account?: boolean;
     account_type?: ChatAccountType;
   },
@@ -1562,5 +1894,3 @@ export async function* streamChat(
     try { reader.releaseLock(); } catch { /* noop */ }
   }
 }
-
-
